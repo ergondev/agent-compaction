@@ -229,6 +229,7 @@ pub fn write_upstream_request(
         if is_hop_by_hop(name, &extra_hop)
             || name.eq_ignore_ascii_case("host")
             || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("expect")
         {
             continue;
         }
@@ -338,7 +339,9 @@ pub fn stream_response_to_client(
 
     let mut out = format!("{} {} {}\r\n", head.version, head.status_code, head.reason);
     for (name, value) in &head.headers {
-        if is_hop_by_hop(name, &extra_hop) {
+        if is_hop_by_hop(name, &extra_hop)
+            || (upstream_chunked && name.eq_ignore_ascii_case("content-length"))
+        {
             continue;
         }
         out.push_str(name);
@@ -480,6 +483,7 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
 }
 
 fn stream_chunked_body<R: BufRead>(reader: &mut R, client: &mut TcpStream) -> io::Result<()> {
+    let mut buf = [0u8; 8192];
     loop {
         let mut size_line = String::new();
         let n = reader.read_line(&mut size_line)?;
@@ -502,13 +506,16 @@ fn stream_chunked_body<R: BufRead>(reader: &mut R, client: &mut TcpStream) -> io
             }
             break;
         }
-        let mut chunk = vec![0u8; chunk_size];
-        reader.read_exact(&mut chunk)?;
+        client.write_all(format!("{chunk_size:x}\r\n").as_bytes())?;
+        let mut remaining = chunk_size;
+        while remaining > 0 {
+            let to_read = remaining.min(buf.len());
+            reader.read_exact(&mut buf[..to_read])?;
+            client.write_all(&buf[..to_read])?;
+            remaining -= to_read;
+        }
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf)?;
-
-        client.write_all(format!("{chunk_size:x}\r\n").as_bytes())?;
-        client.write_all(&chunk)?;
         client.write_all(b"\r\n")?;
         client.flush()?;
     }
@@ -543,4 +550,117 @@ fn is_hop_by_hop(name: &str, extra_connection_tokens: &[String]) -> bool {
             | "transfer-encoding"
             | "upgrade"
     ) || extra_connection_tokens.iter().any(|t| t == &lower)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn write_upstream_request_strips_expect_header() {
+        let (mut writer, mut reader) = tcp_pair();
+        let upstream = UpstreamUrl::parse("http://127.0.0.1:8080").unwrap();
+        let req = HttpRequest {
+            method: "POST".to_owned(),
+            target: "/v1/chat".to_owned(),
+            version: "HTTP/1.1".to_owned(),
+            headers: vec![
+                ("Host".to_owned(), "localhost:4000".to_owned()),
+                ("Expect".to_owned(), "100-continue".to_owned()),
+                ("expect".to_owned(), "100-continue".to_owned()),
+                ("X-Custom".to_owned(), "ok".to_owned()),
+            ],
+            body: b"hello".to_vec(),
+        };
+
+        let reader_handle = thread::spawn(move || {
+            let mut out = String::new();
+            reader.read_to_string(&mut out).unwrap();
+            out
+        });
+
+        write_upstream_request(&mut writer, &upstream, &req, &req.body).unwrap();
+        drop(writer);
+
+        let raw = reader_handle.join().unwrap();
+        assert!(!raw.to_ascii_lowercase().contains("expect:"));
+        assert!(raw.contains("X-Custom: ok\r\n"));
+        assert!(raw.ends_with("\r\n\r\nhello"));
+    }
+
+    #[test]
+    fn stream_chunked_body_copies_large_chunk_in_slices() {
+        let (mut writer, reader) = tcp_pair();
+        let payload: Vec<u8> = (0..(32 * 1024 + 123)).map(|i| (i % 251) as u8).collect();
+        let mut wire = format!("{:x}\r\n", payload.len()).into_bytes();
+        wire.extend_from_slice(&payload);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+
+        let reader_handle = thread::spawn(move || {
+            let mut buf_reader = BufReader::new(reader);
+            read_chunked_body(&mut buf_reader, payload.len() + 1024).unwrap()
+        });
+
+        let mut cursor = io::Cursor::new(wire);
+        stream_chunked_body(&mut cursor, &mut writer).unwrap();
+        drop(writer);
+
+        let received = reader_handle.join().unwrap();
+        assert_eq!(received.len(), 32 * 1024 + 123);
+        assert!(
+            received
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == (i % 251) as u8)
+        );
+    }
+
+    #[test]
+    fn stream_response_to_client_strips_content_length_when_chunked() {
+        let (mut upstream_writer, upstream_reader) = tcp_pair();
+        let (mut client_writer, mut client_reader) = tcp_pair();
+
+        upstream_writer
+            .write_all(b"5\r\nhello\r\n0\r\n\r\n")
+            .unwrap();
+        drop(upstream_writer);
+
+        let head = HttpResponseHead {
+            version: "HTTP/1.1".to_owned(),
+            status_code: 200,
+            reason: "OK".to_owned(),
+            headers: vec![
+                ("Transfer-Encoding".to_owned(), "chunked".to_owned()),
+                ("Content-Length".to_owned(), "999".to_owned()),
+                ("Content-Type".to_owned(), "text/plain".to_owned()),
+            ],
+        };
+
+        let reader_handle = thread::spawn(move || {
+            let mut out = Vec::new();
+            client_reader.read_to_end(&mut out).unwrap();
+            out
+        });
+
+        let mut upstream_buf = BufReader::new(upstream_reader);
+        stream_response_to_client(&mut client_writer, &head, &mut upstream_buf, false).unwrap();
+        drop(client_writer);
+
+        let raw = String::from_utf8(reader_handle.join().unwrap()).unwrap();
+        let (head_part, body_part) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(!head_part.to_ascii_lowercase().contains("content-length:"));
+        assert!(head_part.contains("Transfer-Encoding: chunked\r\n"));
+        assert!(head_part.contains("Content-Type: text/plain\r\n"));
+        assert_eq!(body_part, "5\r\nhello\r\n0\r\n\r\n");
+    }
 }
