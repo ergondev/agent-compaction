@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value};
@@ -12,7 +13,13 @@ use crate::hooks::{
     CompactionOutcome, CompactionTrigger, HOOK_SCHEMA_VERSION_V1, HookDiscoveryConfig, HookEvent,
     HookRunner, PostCompactInput, PreCompactInput, ProviderKind, SkillRef, discover_hooks,
 };
-use crate::skills::{SkillPinStore, format_skill_reload_blocks};
+use crate::proxy::{
+    DEFAULT_INLINE_WAIT_MS, DEFAULT_MAX_COMPACT_BYTES, DEFAULT_TARGET_TOKENS,
+    DEFAULT_THRESHOLD_TOKENS, ProxyConfig, ProxyServer, UpstreamUrl,
+};
+use crate::reload::{ReloadOutputFormat, StateStore, build_reload_output, render_reload_text};
+use crate::skills::SkillPinStore;
+use crate::telemetry::TelemetrySink;
 
 /// Standalone context-compaction engine and layered hook runner for AI coding agents.
 #[derive(Debug, Parser)]
@@ -30,9 +37,9 @@ pub struct Cli {
 pub enum Commands {
     /// Run a compaction pass with PreCompact and PostCompact hooks.
     Compact(CompactArgs),
-    /// Run a transparent provider wire proxy (skeleton).
+    /// Run the loopback HTTP compaction proxy.
     Proxy(ProxyArgs),
-    /// Format active skills into post-compact reload blocks.
+    /// Manage pinned skills, persist STATE_CONTEXT, and emit post-compact reload blocks.
     Reload(ReloadArgs),
     /// Inspect or dry-run configured PreCompact/PostCompact hooks.
     Hooks(HooksArgs),
@@ -60,7 +67,7 @@ pub struct CompactArgs {
     #[arg(long, default_value = "session-local")]
     pub session_id: String,
 
-    #[arg(long, default_value_t = 120_000)]
+    #[arg(long, default_value_t = DEFAULT_TARGET_TOKENS)]
     pub target_tokens: u64,
 
     #[arg(long)]
@@ -76,30 +83,81 @@ pub struct CompactArgs {
     /// Include compaction statistics alongside the compacted payload in the JSON output.
     #[arg(long)]
     pub stats: bool,
+
+    /// Optional append-only JSONL telemetry log file (or `$AGENT_COMPACTION_LOG`).
+    #[arg(long)]
+    pub log_file: Option<PathBuf>,
+
+    /// Schema identifier for JSONL telemetry events (default `agent-compaction/v1`).
+    #[arg(long)]
+    pub log_schema: Option<String>,
 }
 
 #[derive(Debug, Args)]
 pub struct ProxyArgs {
-    /// Listen address for the local compaction proxy.
-    #[arg(long, default_value = "127.0.0.1:8787")]
+    /// Listen address (`host:port`) for the loopback compaction proxy.
+    #[arg(long, default_value = "127.0.0.1:0")]
     pub listen: String,
 
-    /// Upstream provider API base URL.
+    /// Upstream HTTP provider API base URL (e.g. `http://127.0.0.1:8080`).
     #[arg(long)]
-    pub upstream: Option<String>,
+    pub upstream: String,
 
-    /// Provider wire format to intercept.
+    /// Default provider identifier when not inferred from wire format.
     #[arg(long, default_value = "generic")]
     pub provider: ProviderKind,
 
-    /// Target token budget for automatic compaction.
-    #[arg(long, default_value_t = 120_000)]
+    /// Estimated token threshold that triggers automatic compaction.
+    #[arg(long, default_value_t = DEFAULT_THRESHOLD_TOKENS)]
+    pub threshold_tokens: u64,
+
+    /// Target token budget after compaction.
+    #[arg(long, default_value_t = DEFAULT_TARGET_TOKENS)]
     pub target_tokens: u64,
+
+    /// Maximum inline wait time in milliseconds before failing open.
+    #[arg(long, default_value_t = DEFAULT_INLINE_WAIT_MS)]
+    pub inline_wait_ms: u64,
+
+    /// Maximum request body size in bytes eligible for compaction inspection.
+    #[arg(long, default_value_t = DEFAULT_MAX_COMPACT_BYTES)]
+    pub max_compact_bytes: usize,
+
+    /// Optional rehydration token budget passed to PostCompact hooks.
+    #[arg(long)]
+    pub rehydrate_budget_tokens: Option<u64>,
+
+    /// Active skill pin in `name=path` form (repeatable).
+    #[arg(long = "skill")]
+    pub skills: Vec<String>,
+
+    /// Directory for per-session pinned skills and STATE_CONTEXT (or `$AGENT_COMPACTION_STATE_DIR`).
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+
+    /// Optional append-only JSONL telemetry log file (or `$AGENT_COMPACTION_LOG`).
+    #[arg(long)]
+    pub log_file: Option<PathBuf>,
+
+    /// Schema identifier for JSONL telemetry events (default `agent-compaction/v1`).
+    #[arg(long)]
+    pub log_schema: Option<String>,
 }
 
 #[derive(Debug, Args)]
 pub struct ReloadArgs {
-    /// Optional JSON skill-pin store file.
+    #[command(subcommand)]
+    pub action: Option<ReloadAction>,
+
+    /// Directory for per-session pinned skills and STATE_CONTEXT (or `$AGENT_COMPACTION_STATE_DIR`).
+    #[arg(long, global = true)]
+    pub state_dir: Option<PathBuf>,
+
+    /// Session or thread identifier for persisted reload state.
+    #[arg(long, default_value = "default", global = true)]
+    pub session_id: String,
+
+    /// Optional standalone JSON skill-pin store file.
     #[arg(long)]
     pub store: Option<PathBuf>,
 
@@ -110,6 +168,43 @@ pub struct ReloadArgs {
     /// Maximum token budget for emitted reload blocks.
     #[arg(long)]
     pub budget_tokens: Option<u64>,
+
+    /// Output format: `json` (`PostCompactOutput`) or `text` (raw `<reloaded_skill>` blocks).
+    #[arg(long, default_value = "json")]
+    pub format: ReloadOutputFormat,
+
+    /// Read a v1 `PostCompactInput` JSON payload from stdin (for `hooks.d/post-compact/` drop-ins).
+    #[arg(long)]
+    pub hook_stdin: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReloadAction {
+    /// Pin a skill to a session's persisted state.
+    Pin {
+        /// Skill name.
+        name: String,
+        /// Path to `SKILL.md`.
+        path: String,
+    },
+    /// Unpin a skill from a session's persisted state.
+    Unpin {
+        /// Skill name to remove.
+        name: String,
+    },
+    /// List pinned skills for a session.
+    List,
+    /// Persist `STATE_CONTEXT` JSON for a session.
+    SetState {
+        /// Inline JSON string for `STATE_CONTEXT`.
+        #[arg(long)]
+        json: Option<String>,
+        /// Path to a JSON file for `STATE_CONTEXT`.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Print persisted `STATE_CONTEXT` JSON for a session.
+    GetState,
 }
 
 #[derive(Debug, Args)]
@@ -149,8 +244,8 @@ pub fn run(cli: Cli) -> Result<String, String> {
 
     match cli.command {
         Commands::Compact(args) => run_compact(args, &discovery_cfg),
-        Commands::Proxy(args) => run_proxy(args),
-        Commands::Reload(args) => run_reload(args),
+        Commands::Proxy(args) => run_proxy(args, &discovery_cfg),
+        Commands::Reload(args) => run_reload(args, &discovery_cfg),
         Commands::Hooks(args) => run_hooks(args, &discovery_cfg),
     }
 }
@@ -193,17 +288,23 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
     let runner = HookRunner::from_config(discovery_cfg);
     let encode_adapter = resolve_adapter(detected_format, args.provider, &decoded.envelope);
     let engine = CompactionEngine::with_salience_defaults(runner, adapter);
+    let telemetry = TelemetrySink::from_options(args.log_file, args.log_schema);
+
+    let session_id = args.session_id;
+    let model = args.model;
+    let trigger = args.trigger;
+    let provider = args.provider;
 
     let result = engine.compact(CompactionRequest {
         compaction_id: None,
-        session_id: args.session_id,
+        session_id: session_id.clone(),
         thread_id: None,
         parent_thread_id: None,
         run_id: None,
         project: None,
-        provider: args.provider,
-        model: args.model,
-        trigger: args.trigger,
+        provider,
+        model: model.clone(),
+        trigger,
         tokens_before: args.tokens_before,
         target_tokens: effective_target,
         cwd: std::env::current_dir()
@@ -215,6 +316,10 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
         rehydrate_budget_tokens: args.rehydrate_budget_tokens,
         messages: decoded.messages,
     });
+
+    if let Some(sink) = telemetry {
+        let _ = sink.record_result(session_id, provider, model, trigger, &result);
+    }
 
     let compacted_payload = encode_adapter
         .encode_payload(decoded.envelope, result.messages)
@@ -232,6 +337,9 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
                 "tokens_after": result.tokens_after,
                 "overhead_tokens": decoded.overhead_tokens,
                 "duration_ms": result.duration_ms,
+                "protected_count": result.protected_count,
+                "dropped_count": result.dropped_count,
+                "rehydrated_count": result.rehydrate_blocks.len(),
                 "compacted_summary": result.compacted_summary,
                 "rehydrate_blocks": result.rehydrate_blocks,
                 "reload_skills": result.reload_skills,
@@ -244,34 +352,159 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
     }
 }
 
-fn run_proxy(args: ProxyArgs) -> Result<String, String> {
-    let payload = serde_json::json!({
-        "status": "not_implemented",
-        "message": "Transparent HTTP wire proxy mode is scheduled for a subsequent milestone.",
-        "listen": args.listen,
-        "upstream": args.upstream,
-        "provider": args.provider,
-        "target_tokens": args.target_tokens,
-    });
-    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+fn run_proxy(args: ProxyArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<String, String> {
+    let upstream = UpstreamUrl::parse(&args.upstream)?;
+    let active_skills = parse_skill_args(&args.skills)?;
+    let telemetry = TelemetrySink::from_options(args.log_file, args.log_schema).map(Arc::new);
+    let state_store = StateStore::resolve(args.state_dir, discovery_cfg.config_dir.as_deref());
+
+    let mut cfg = ProxyConfig::new(args.listen, upstream);
+    cfg.provider = args.provider;
+    cfg.threshold_tokens = args.threshold_tokens;
+    cfg.target_tokens = args.target_tokens;
+    cfg.inline_wait_ms = args.inline_wait_ms;
+    cfg.max_compact_bytes = args.max_compact_bytes;
+    cfg.rehydrate_budget_tokens = args.rehydrate_budget_tokens;
+    cfg.active_skills = active_skills;
+    cfg.hook_discovery = discovery_cfg.clone();
+    cfg.telemetry = telemetry;
+    cfg.state_store = state_store;
+
+    ProxyServer::serve(cfg).map_err(|e| format!("proxy server error: {e}"))?;
+    Ok(String::new())
 }
 
-fn run_reload(args: ReloadArgs) -> Result<String, String> {
-    let mut store = match &args.store {
+fn run_reload(args: ReloadArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<String, String> {
+    let resolved_store =
+        StateStore::resolve(args.state_dir.clone(), discovery_cfg.config_dir.as_deref());
+
+    if let Some(action) = args.action {
+        let store = resolved_store.ok_or_else(|| {
+            "unable to resolve state directory; pass --state-dir or set AGENT_COMPACTION_STATE_DIR"
+                .to_owned()
+        })?;
+        return match action {
+            ReloadAction::Pin { name, path } => {
+                let state = store
+                    .pin_skill(&args.session_id, SkillRef::new(name, path))
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_string_pretty(&state).map_err(|e| e.to_string())
+            }
+            ReloadAction::Unpin { name } => {
+                let removed = store
+                    .unpin_skill(&args.session_id, &name)
+                    .map_err(|e| e.to_string())?;
+                let out = serde_json::json!({
+                    "session_id": args.session_id,
+                    "skill": name,
+                    "removed": removed,
+                });
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            }
+            ReloadAction::List => {
+                let skills = store
+                    .list_skills(&args.session_id)
+                    .map_err(|e| e.to_string())?;
+                let out = serde_json::json!({
+                    "session_id": args.session_id,
+                    "pinned_skills": skills,
+                });
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            }
+            ReloadAction::SetState { json, file } => {
+                let raw = match (json, file) {
+                    (Some(inline), _) => inline,
+                    (None, Some(path)) => fs::read_to_string(&path).map_err(|e| {
+                        format!("failed to read state file '{}': {e}", path.display())
+                    })?,
+                    (None, None) => {
+                        return Err("set-state requires either --json or --file".to_owned());
+                    }
+                };
+                let value: Value =
+                    serde_json::from_str(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
+                let state = store
+                    .set_state_context(&args.session_id, Some(value))
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_string_pretty(&state).map_err(|e| e.to_string())
+            }
+            ReloadAction::GetState => {
+                let ctx = store
+                    .get_state_context(&args.session_id)
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_string_pretty(&ctx).map_err(|e| e.to_string())
+            }
+        };
+    }
+
+    // Default emit mode: merge optional PostCompactInput stdin, persisted session state,
+    // legacy --store, and explicit --skill flags.
+    let hook_input: Option<PostCompactInput> = if args.hook_stdin {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed to read hook stdin: {e}"))?;
+        if buf.trim().is_empty() {
+            None
+        } else {
+            serde_json::from_str::<PostCompactInput>(&buf).ok()
+        }
+    } else {
+        None
+    };
+
+    let effective_session_id = hook_input
+        .as_ref()
+        .and_then(|h| h.thread_id.clone())
+        .or_else(|| hook_input.as_ref().map(|h| h.session_id.clone()))
+        .unwrap_or_else(|| args.session_id.clone());
+
+    let effective_budget = args
+        .budget_tokens
+        .or_else(|| hook_input.as_ref().and_then(|h| h.rehydrate_budget_tokens));
+
+    let mut skills_store = match &args.store {
         Some(path) => SkillPinStore::load(path).map_err(|e| e.to_string())?,
         None => SkillPinStore::new(),
     };
 
-    for skill in parse_skill_args(&args.skills)? {
-        store.pin(skill);
+    let mut state_context: Option<Value> = None;
+    if let Some(store) = resolved_store
+        && (args.state_dir.is_some()
+            || std::env::var(crate::reload::ENV_AGENT_COMPACTION_STATE_DIR).is_ok()
+            || args.hook_stdin)
+    {
+        let session = store
+            .load_session(&effective_session_id)
+            .map_err(|e| e.to_string())?;
+        for skill in session.pinned_skills {
+            skills_store.pin(skill);
+        }
+        state_context = session.state_context;
     }
 
-    let blocks = format_skill_reload_blocks(store.list(), args.budget_tokens);
-    let payload = serde_json::json!({
-        "reload_skills": store.list(),
-        "rehydrate_blocks": blocks,
-    });
-    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+    if let Some(input) = &hook_input {
+        for skill in &input.active_skills {
+            skills_store.pin(skill.clone());
+        }
+    }
+
+    for skill in parse_skill_args(&args.skills)? {
+        skills_store.pin(skill);
+    }
+
+    let output = build_reload_output(
+        skills_store.list(),
+        state_context.as_ref(),
+        effective_budget,
+    );
+
+    match args.format {
+        ReloadOutputFormat::Json => {
+            serde_json::to_string_pretty(&output).map_err(|e| e.to_string())
+        }
+        ReloadOutputFormat::Text => Ok(render_reload_text(&output)),
+    }
 }
 
 fn run_hooks(args: HooksArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<String, String> {

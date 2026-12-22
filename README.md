@@ -1,41 +1,116 @@
 # agent-compaction
 
-Unified, standalone Rust context-compaction engine for AI coding agents across providers and harnesses.
+Standalone Rust context-compaction engine, loopback HTTP compaction proxy, post-compact skill reloader, and layered `PreCompact` / `PostCompact` hook runner for AI coding agents.
 
 ## Features
 
-- **Layered Hook Contract (`v1`)**: Runs `PreCompact` and `PostCompact` hooks discovered from `$AGENT_COMPACTION_HOOKS` and executable drop-ins in `<config_dir>/hooks.d/{pre-compact,post-compact}/` in lexicographical order.
-- **Fail-Open Execution**: Enforces a bounded per-hook timeout (default `2000` ms) and fails open on timeout, non-zero exit, or invalid JSON output.
-- **Per-Hook Metadata Isolation**: Stores `metadata` returned by each `PreCompact` hook keyed by hook name and passes only that hook's own `metadata` back in `PostCompact`.
-- **Safe Deferral & Overflow Handling**: `decision: "defer"` skips non-overflow compactions and is ignored on hard `overflow`. `PostCompact` fires for every outcome (`applied`, `fallback`, `deferred`, `error`), while `rehydrate_blocks` and `reload_skills` apply only when context changed (`applied` or `fallback`).
-- **Unified Active-Skill Model**: Tracks active `SKILL.md` references, protects skill messages, and formats post-compact reload blocks.
-- **Modular Core Engine**: Pluggable `WireAdapter`, `CompactionStrategy`, and deterministic `OverflowFallback` traits wired end-to-end with `HookRunner`.
+- **Multi-Provider Wire Adapters**: Auto-detects and losslessly round-trips Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, Gemini (`contents` / `request.contents`), and JSONL transcripts while preserving atomic tool call/result pairs.
+- **Salience Engine & Deterministic Overflow Fallback**: Scores older turns, protects active `SKILL.md` spans and mutating tool calls, preserves error lines when truncating tool outputs, folds short narration, and falls back deterministically under hard overflow.
+- **Loopback HTTP Compaction Proxy**: Forwards requests and streams SSE responses transparently, compacts payloads above a token threshold, splices cached compacted prefixes across consecutive turns, enforces a bounded inline wait ceiling (failing open on timeout), and retries once on upstream context-overflow errors (`400`/`413`/`422`).
+- **Post-Compact Skill Reload & `STATE_CONTEXT`**: Persists per-session pinned skills and `STATE_CONTEXT` JSON, reads `SKILL.md` files safely with UTF-8 and size bounds, and formats budget-capped `<reloaded_skill>` blocks as plain text or `PostCompactOutput` JSON.
+- **Layered Hook Contract (`v1`)**: Runs `PreCompact` and `PostCompact` hooks in lexicographical order with bounded timeouts, fail-open semantics, and per-hook `metadata` isolation.
+- **Structured JSONL Telemetry**: Optional append-only JSONL event sink recording every compaction attempt with configurable schema version.
 
-## CLI Overview
+## Installation and Build
 
 ```bash
-# Compact a JSON message transcript with PreCompact/PostCompact hooks
-agent-compaction compact --provider claude --model sonnet --trigger auto --target-tokens 120000 --input transcript.json
-
-# Start the provider wire proxy (skeleton)
-agent-compaction proxy --listen 127.0.0.1:8787 --provider generic
-
-# Format active skills into post-compact reload blocks
-agent-compaction reload --skill my-skill=/path/to/SKILL.md --budget-tokens 4000
-
-# Inspect or dry-run configured hooks
-agent-compaction hooks list
-agent-compaction hooks test --event pre-compact
+cargo build --release
 ```
 
-## Hook Discovery
+The compiled binary is at `target/release/agent-compaction`.
 
-Hooks are discovered from two sources and executed in lexicographical order by hook name:
+## CLI Usage
 
-1. `$AGENT_COMPACTION_HOOKS`: Either inline JSON or a path to a JSON file containing a `hooks` array (or a top-level array) of hook definitions (`name`, `event`, `command`, `args`, optional `timeout_ms`).
-2. Executable files inside `<config_dir>/hooks.d/pre-compact/` and `<config_dir>/hooks.d/post-compact/`.
+### `compact`
 
-`<config_dir>` resolves from `$AGENT_COMPACTION_CONFIG_DIR`, then `$XDG_CONFIG_HOME/agent-compaction`, then `$HOME/.config/agent-compaction`.
+Compact a JSON or JSONL conversation payload from a file or stdin:
+
+```bash
+agent-compaction compact \
+  --input transcript.json \
+  --format auto \
+  --provider claude \
+  --model sonnet \
+  --trigger auto \
+  --target-tokens 120000 \
+  --skill my-skill=/path/to/SKILL.md \
+  --stats
+```
+
+### `proxy`
+
+Start the loopback HTTP compaction proxy in front of an upstream HTTP endpoint:
+
+```bash
+agent-compaction proxy \
+  --listen 127.0.0.1:8787 \
+  --upstream http://127.0.0.1:9000 \
+  --threshold-tokens 200000 \
+  --target-tokens 120000 \
+  --inline-wait-ms 6000 \
+  --log-file ./compaction.jsonl
+```
+
+### `reload`
+
+Manage per-session pinned skills and `STATE_CONTEXT`, or emit post-compact reload blocks:
+
+```bash
+# Pin, list, and unpin skills for a session
+agent-compaction reload pin --state-dir ./state --session-id s1 my-skill /path/to/SKILL.md
+agent-compaction reload list --state-dir ./state --session-id s1
+agent-compaction reload unpin --state-dir ./state --session-id s1 my-skill
+
+# Persist STATE_CONTEXT JSON
+agent-compaction reload set-state --state-dir ./state --session-id s1 --json '{"task":"phase3"}'
+agent-compaction reload get-state --state-dir ./state --session-id s1
+
+# Emit PostCompactOutput JSON (default) or raw <reloaded_skill> text blocks
+agent-compaction reload --state-dir ./state --session-id s1 --budget-tokens 4000 --format json
+agent-compaction reload --state-dir ./state --session-id s1 --budget-tokens 4000 --format text
+```
+
+To use `agent-compaction reload` directly as a drop-in hook in `<config_dir>/hooks.d/post-compact/`, wrap it in an executable script invoking `agent-compaction reload --hook-stdin --format json`.
+
+### `hooks`
+
+Inspect discovered hooks or dry-run them with a sample `v1` payload:
+
+```bash
+agent-compaction hooks list
+agent-compaction hooks test --event pre-compact
+agent-compaction hooks test --event post-compact --outcome applied
+```
+
+## Supported Wire Formats
+
+| Format | CLI `--format` | Auto-Detection Markers |
+| --- | --- | --- |
+| Anthropic Messages | `anthropic` | `anthropic_version`, `system` + `max_tokens`, or Anthropic content blocks (`tool_use`, `tool_result`, `thinking`, `image.source`) |
+| OpenAI Chat Completions | `openai-chat` | `messages` with `tool_calls`, `tool_call_id`, or `tool`/`developer` roles |
+| OpenAI Responses | `openai-responses` | `input` array or Responses item `type` (`function_call`, `function_call_output`, etc.) |
+| Gemini | `gemini` | Top-level `contents` or nested `request.contents` with `parts` |
+| JSONL Transcript | `transcript` | JSONL lines or messages with `uuid`/`parentUuid` or `toolUses`/`toolResults` |
+| Generic | `generic` | Plain JSON message array or object with `messages` |
+
+## `v1` Hook Contract
+
+Hooks are discovered from `$AGENT_COMPACTION_HOOKS` (inline JSON or path to a JSON file) and executable drop-ins in `<config_dir>/hooks.d/pre-compact/` and `<config_dir>/hooks.d/post-compact/`. Hooks execute in lexicographical order with a default timeout of `2000` ms and fail open on timeout, non-zero exit, or invalid JSON.
+
+- **`PreCompact` stdin** (`schema_version: 1`, `event: "pre_compact"`): receives `compaction_id`, `session_id`, `provider`, `model`, `trigger`, `tokens_before`, `target_tokens`, `active_skills`, and `messages`.
+- **`PreCompact` stdout** (all fields optional): `decision` (`"allow"` or `"defer"`), `reason`, `protect_indices`, `protect_tool_use_ids`, `pinned_context`, and per-hook `metadata`. `decision: "defer"` skips non-overflow compactions and is ignored on `overflow`.
+- **`PostCompact` stdin** (`schema_version: 1`, `event: "post_compact"`): fires for every outcome (`applied`, `fallback`, `deferred`, `error`) and passes back only that hook's own `metadata` object from `PreCompact`.
+- **`PostCompact` stdout** (all fields optional): `rehydrate_blocks` and `reload_skills`, applied only when context was modified (`applied` or `fallback`).
+
+## Environment Variables
+
+| Variable | Purpose |
+| --- | --- |
+| `AGENT_COMPACTION_HOOKS` | Inline JSON or path to a JSON file defining `PreCompact`/`PostCompact` hooks |
+| `AGENT_COMPACTION_CONFIG_DIR` | Overrides `<config_dir>` (defaults to `$XDG_CONFIG_HOME/agent-compaction` or `$HOME/.config/agent-compaction`) |
+| `AGENT_COMPACTION_STATE_DIR` | Directory for per-session pinned skills and `STATE_CONTEXT` persistence |
+| `AGENT_COMPACTION_LOG` | Path to append-only structured JSONL telemetry log file |
+| `AGENT_COMPACTION_LOG_SCHEMA` | Schema identifier written to each JSONL event (default `agent-compaction/v1`, e.g. `t3.compaction/v1`) |
 
 ## Development
 
