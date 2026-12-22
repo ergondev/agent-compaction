@@ -405,12 +405,17 @@ fn write_port_file_atomic(port_file: &Path, port: u16) -> io::Result<()> {
         None => PathBuf::from(tmp_name),
     };
 
-    let mut file = fs::File::create(&tmp_path)?;
-    writeln!(file, "{port}")?;
-    file.sync_all()?;
-    drop(file);
-
-    fs::rename(&tmp_path, port_file)
+    let result = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        writeln!(file, "{port}")?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, port_file)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
 }
 
 fn run_accept_loop(listener: TcpListener, state: Arc<ProxyState>, shutdown: Arc<AtomicBool>) {
@@ -1050,6 +1055,37 @@ fn record_telemetry(
             ctx.model.clone(),
             trigger,
             result,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_port_file_atomic_cleans_up_temp_file_on_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "agent-compaction-port-test-{}-{}",
+            std::process::id(),
+            PORT_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let target_dir = base.join("target_is_dir");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        let err = write_port_file_atomic(&target_dir, 4000).unwrap_err();
+        assert!(!err.to_string().is_empty());
+
+        let leftovers: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        let _ = fs::remove_dir_all(&base);
+        assert!(
+            leftovers.is_empty(),
+            "expected no temp files left behind, found: {leftovers:?}"
         );
     }
 }

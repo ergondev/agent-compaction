@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +19,9 @@ pub const MAX_SSE_PEEK_BYTES: usize = 64 * 1024;
 
 /// Maximum number of initial SSE events inspected before flushing to the client.
 const MAX_SSE_PEEK_EVENTS: usize = 4;
+
+/// Maximum length of a chunked transfer-encoding size or trailer line (8 KiB).
+const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
 
 /// Builds a rustls `ClientConfig` using Mozilla WebPKI roots plus an optional PEM CA bundle.
 pub fn build_tls_client_config(ca_cert_path: Option<&Path>) -> Result<Arc<ClientConfig>, String> {
@@ -71,7 +74,35 @@ impl UpstreamStream {
         tls_config: Option<&Arc<ClientConfig>>,
         timeout: Option<Duration>,
     ) -> io::Result<Self> {
-        let tcp = TcpStream::connect(upstream.connect_addr())?;
+        let tcp = match timeout {
+            Some(dur) => {
+                let addr_str = upstream.connect_addr();
+                let addrs = addr_str.to_socket_addrs()?;
+                let mut last_err = None;
+                let mut connected = None;
+                for addr in addrs {
+                    match TcpStream::connect_timeout(&addr, dur) {
+                        Ok(stream) => {
+                            connected = Some(stream);
+                            break;
+                        }
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+                match connected {
+                    Some(stream) => stream,
+                    None => {
+                        return Err(last_err.unwrap_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("could not resolve upstream address '{addr_str}'"),
+                            )
+                        }));
+                    }
+                }
+            }
+            None => TcpStream::connect(upstream.connect_addr())?,
+        };
         let _ = tcp.set_nodelay(true);
         if let Some(dur) = timeout {
             let _ = tcp.set_read_timeout(Some(dur));
@@ -652,12 +683,18 @@ impl<R: BufRead> Read for ChunkedDecoder<R> {
             if self.need_crlf {
                 let mut crlf = [0u8; 2];
                 self.reader.read_exact(&mut crlf)?;
+                if crlf != *b"\r\n" {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid chunk terminator",
+                    ));
+                }
                 self.need_crlf = false;
             }
 
-            let mut size_line = String::new();
-            let n = self.reader.read_line(&mut size_line)?;
-            if n == 0 {
+            let size_line =
+                read_bounded_line(&mut self.reader, MAX_CHUNK_LINE_BYTES, "chunk size line")?;
+            if size_line.is_empty() {
                 self.done = true;
                 return Ok(0);
             }
@@ -667,8 +704,12 @@ impl<R: BufRead> Read for ChunkedDecoder<R> {
             })?;
             if chunk_size == 0 {
                 loop {
-                    let mut trailer = String::new();
-                    if self.reader.read_line(&mut trailer)? == 0 || trailer.trim().is_empty() {
+                    let trailer = read_bounded_line(
+                        &mut self.reader,
+                        MAX_CHUNK_LINE_BYTES,
+                        "chunk trailer line",
+                    )?;
+                    if trailer.is_empty() || trailer.trim().is_empty() {
                         break;
                     }
                 }
@@ -710,8 +751,12 @@ pub fn peek_sse_for_overflow<R: BufRead>(
             if buffered.len() >= max_bytes {
                 break;
             }
+            let remaining_budget = max_bytes - buffered.len();
             let mut line = Vec::new();
-            let n = reader.read_until(b'\n', &mut line)?;
+            let n = reader
+                .by_ref()
+                .take(remaining_budget as u64)
+                .read_until(b'\n', &mut line)?;
             if n == 0 {
                 break;
             }
@@ -753,11 +798,26 @@ pub fn stream_sse_after_peek<R: Read>(
         write_stream_slice(client, buffered, use_chunked)?;
     }
 
+    let mut limit = if !use_chunked {
+        head.content_length()
+            .map(|total| total.saturating_sub(buffered.len()))
+    } else {
+        None
+    };
+
     let mut buf = [0u8; 8192];
     loop {
-        let n = remaining.read(&mut buf)?;
+        let max_read = match limit {
+            Some(0) => break,
+            Some(r) => buf.len().min(r),
+            None => buf.len(),
+        };
+        let n = remaining.read(&mut buf[..max_read])?;
         if n == 0 {
             break;
+        }
+        if let Some(r) = limit.as_mut() {
+            *r -= n;
         }
         write_stream_slice(client, &buf[..n], use_chunked)?;
     }
@@ -851,6 +911,26 @@ fn is_sse_preamble_event(event_bytes: &[u8]) -> bool {
                 Some("response.created" | "response.in_progress")
             )
         })
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    label: &str,
+) -> io::Result<String> {
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} exceeds {max_bytes} bytes"),
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid {label}: {e}")))
 }
 
 fn read_headers<R: BufRead>(reader: &mut R) -> io::Result<Vec<(String, String)>> {
@@ -1090,5 +1170,73 @@ mod tests {
         assert!(head_part.contains("Transfer-Encoding: chunked\r\n"));
         assert!(head_part.contains("Content-Type: text/plain\r\n"));
         assert_eq!(body_part, "5\r\nhello\r\n0\r\n\r\n");
+    }
+
+    #[test]
+    fn peek_sse_for_overflow_bounds_oversized_line_without_newline() {
+        let oversized = vec![b'a'; 1024];
+        let mut reader = BufReader::new(io::Cursor::new(oversized));
+        let outcome = peek_sse_for_overflow(&mut reader, 64).unwrap();
+        match outcome {
+            SsePeekOutcome::Forward(buf) => assert_eq!(buf.len(), 64),
+            SsePeekOutcome::OverflowDetected => panic!("expected Forward"),
+        }
+    }
+
+    #[test]
+    fn chunked_decoder_rejects_non_crlf_terminator() {
+        let wire = b"5\r\nhelloXX0\r\n\r\n";
+        let mut decoder = ChunkedDecoder::new(BufReader::new(io::Cursor::new(&wire[..])));
+        let mut out = Vec::new();
+        let err = decoder.read_to_end(&mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("invalid chunk terminator"));
+    }
+
+    #[test]
+    fn chunked_decoder_rejects_oversized_header_line() {
+        let mut wire = vec![b'0'; MAX_CHUNK_LINE_BYTES + 16];
+        wire.extend_from_slice(b"\r\n");
+        let mut decoder = ChunkedDecoder::new(BufReader::new(io::Cursor::new(wire)));
+        let mut out = Vec::new();
+        let err = decoder.read_to_end(&mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("chunk size line"));
+    }
+
+    #[test]
+    fn stream_sse_after_peek_stops_at_content_length_without_eof() {
+        let (mut upstream_writer, upstream_reader) = tcp_pair();
+        let (mut client_writer, mut client_reader) = tcp_pair();
+
+        let head = HttpResponseHead {
+            version: "HTTP/1.1".to_owned(),
+            status_code: 200,
+            reason: "OK".to_owned(),
+            headers: vec![
+                ("Content-Type".to_owned(), "text/event-stream".to_owned()),
+                ("Content-Length".to_owned(), "11".to_owned()),
+            ],
+        };
+
+        let buffered = b"data:";
+        // Write the remaining 6 bytes and deliberately keep upstream_writer open (no EOF).
+        upstream_writer.write_all(b" hello").unwrap();
+        upstream_writer.flush().unwrap();
+
+        let reader_handle = thread::spawn(move || {
+            let mut out = Vec::new();
+            client_reader.read_to_end(&mut out).unwrap();
+            out
+        });
+
+        let mut upstream_buf = BufReader::new(upstream_reader);
+        stream_sse_after_peek(&mut client_writer, &head, buffered, &mut upstream_buf).unwrap();
+        drop(client_writer);
+        drop(upstream_writer);
+
+        let raw = String::from_utf8(reader_handle.join().unwrap()).unwrap();
+        let (_, body_part) = raw.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body_part, "data: hello");
     }
 }
