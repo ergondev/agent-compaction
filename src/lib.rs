@@ -2,5 +2,8 @@ pub mod adapters;
 pub mod cli;
 pub mod engine;
 pub mod hooks;
+pub mod proxy;
+pub mod reload;
 pub mod scoring;
 pub mod skills;
+pub mod telemetry;

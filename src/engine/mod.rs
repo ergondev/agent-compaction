@@ -319,6 +319,10 @@ pub struct CompactionResult {
     pub tokens_before: u64,
     pub tokens_after: u64,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub protected_count: usize,
+    #[serde(default)]
+    pub dropped_count: usize,
     pub compacted_summary: Option<String>,
     pub messages: Vec<Value>,
     pub rehydrate_blocks: Vec<RehydrateBlock>,
@@ -408,79 +412,115 @@ impl CompactionEngine {
 
         let pre_report = self.hook_runner.run_pre_compact(&pre_input);
 
-        let (outcome, reason, mut out_messages, tokens_after, compacted_summary) =
-            if pre_report.deferred && request.trigger != CompactionTrigger::Overflow {
-                (
-                    CompactionOutcome::Deferred,
-                    pre_report
-                        .defer_reason
-                        .clone()
-                        .or_else(|| Some("deferred by pre_compact hook".to_owned())),
-                    request.messages.clone(),
-                    tokens_before,
-                    None,
-                )
-            } else {
-                let mut protect_indices: BTreeSet<usize> =
-                    pre_report.protect_indices.iter().copied().collect();
-                let mut protect_tool_use_ids: HashSet<String> =
-                    pre_report.protect_tool_use_ids.iter().cloned().collect();
+        let messages_before = request.messages.len();
 
-                // Unified active-skill protection (0.9.3 parity) across all passes.
-                let skill_protection =
-                    detect_protected_skill_spans(&request.messages, &request.active_skills);
-                protect_indices.extend(skill_protection.protected_indices);
-                protect_tool_use_ids.extend(skill_protection.protected_tool_ids);
+        let (
+            outcome,
+            reason,
+            mut out_messages,
+            tokens_after,
+            compacted_summary,
+            protected_count,
+            dropped_count,
+        ) = if pre_report.deferred && request.trigger != CompactionTrigger::Overflow {
+            (
+                CompactionOutcome::Deferred,
+                pre_report
+                    .defer_reason
+                    .clone()
+                    .or_else(|| Some("deferred by pre_compact hook".to_owned())),
+                request.messages.clone(),
+                tokens_before,
+                None,
+                0,
+                0,
+            )
+        } else {
+            let mut protect_indices: BTreeSet<usize> =
+                pre_report.protect_indices.iter().copied().collect();
+            let mut protect_tool_use_ids: HashSet<String> =
+                pre_report.protect_tool_use_ids.iter().cloned().collect();
 
-                let plan = CompactionPlan {
-                    provider: request.provider,
-                    model: &request.model,
-                    trigger: request.trigger,
-                    target_tokens: request.target_tokens,
-                    messages: &request.messages,
-                    protect_indices: &protect_indices,
-                    protect_tool_use_ids: &protect_tool_use_ids,
-                    pinned_context: &pre_report.pinned_context,
-                };
+            // Unified active-skill protection (0.9.3 parity) across all passes.
+            let skill_protection =
+                detect_protected_skill_spans(&request.messages, &request.active_skills);
+            protect_indices.extend(skill_protection.protected_indices);
+            protect_tool_use_ids.extend(skill_protection.protected_tool_ids);
 
-                match self.strategy.compact(&plan) {
-                    Ok(output) => (
+            let protected_count = request
+                .messages
+                .iter()
+                .enumerate()
+                .filter(|(idx, msg)| {
+                    protect_indices.contains(idx)
+                        || message_matches_protected_tool_id(msg, &protect_tool_use_ids)
+                })
+                .count();
+
+            let plan = CompactionPlan {
+                provider: request.provider,
+                model: &request.model,
+                trigger: request.trigger,
+                target_tokens: request.target_tokens,
+                messages: &request.messages,
+                protect_indices: &protect_indices,
+                protect_tool_use_ids: &protect_tool_use_ids,
+                pinned_context: &pre_report.pinned_context,
+            };
+
+            match self.strategy.compact(&plan) {
+                Ok(output) => {
+                    let dropped = messages_before.saturating_sub(output.messages.len());
+                    (
                         CompactionOutcome::Applied,
                         None,
                         output.messages,
                         output.tokens_after,
                         output.compacted_summary,
-                    ),
-                    Err(primary_err) => {
-                        if let Some(fallback) = &self.fallback {
-                            match fallback.fallback(&plan) {
-                                Ok(fb_output) => (
+                        protected_count,
+                        dropped,
+                    )
+                }
+                Err(primary_err) => {
+                    if let Some(fallback) = &self.fallback {
+                        match fallback.fallback(&plan) {
+                            Ok(fb_output) => {
+                                let dropped =
+                                    messages_before.saturating_sub(fb_output.messages.len());
+                                (
                                     CompactionOutcome::Fallback,
                                     Some(primary_err.to_string()),
                                     fb_output.messages,
                                     fb_output.tokens_after,
                                     fb_output.compacted_summary,
-                                ),
-                                Err(fb_err) => (
-                                    CompactionOutcome::Error,
-                                    Some(format!("{primary_err}; fallback: {fb_err}")),
-                                    request.messages.clone(),
-                                    tokens_before,
-                                    None,
-                                ),
+                                    protected_count,
+                                    dropped,
+                                )
                             }
-                        } else {
-                            (
+                            Err(fb_err) => (
                                 CompactionOutcome::Error,
-                                Some(primary_err.to_string()),
+                                Some(format!("{primary_err}; fallback: {fb_err}")),
                                 request.messages.clone(),
                                 tokens_before,
                                 None,
-                            )
+                                protected_count,
+                                0,
+                            ),
                         }
+                    } else {
+                        (
+                            CompactionOutcome::Error,
+                            Some(primary_err.to_string()),
+                            request.messages.clone(),
+                            tokens_before,
+                            None,
+                            protected_count,
+                            0,
+                        )
                     }
                 }
-            };
+            }
+        };
 
         let duration_ms = start.elapsed().as_millis() as u64;
 
@@ -537,6 +577,8 @@ impl CompactionEngine {
             tokens_before,
             tokens_after,
             duration_ms,
+            protected_count,
+            dropped_count,
             compacted_summary,
             messages: out_messages,
             rehydrate_blocks,

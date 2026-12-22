@@ -140,8 +140,30 @@ fn cli_subcommands_execute_cleanly() {
     let hooks_test_json: Value = serde_json::from_str(&hooks_test_out).expect("hooks test json");
     assert!(hooks_test_json["executions"].is_array());
 
-    let proxy_cli = Cli::parse_from(["agent-compaction", "proxy", "--provider", "gemini"]);
-    let proxy_out = cli::run(proxy_cli).expect("proxy cli");
-    let proxy_json: Value = serde_json::from_str(&proxy_out).expect("proxy json");
-    assert_eq!(proxy_json["status"], "not_implemented");
+    let proxy_cli = Cli::try_parse_from([
+        "agent-compaction",
+        "proxy",
+        "--listen",
+        "127.0.0.1:0",
+        "--upstream",
+        "http://127.0.0.1:9999",
+        "--provider",
+        "gemini",
+        "--threshold-tokens",
+        "50000",
+        "--target-tokens",
+        "30000",
+        "--inline-wait-ms",
+        "2500",
+    ])
+    .expect("proxy cli parse");
+    match proxy_cli.command {
+        agent_compaction::cli::Commands::Proxy(args) => {
+            assert_eq!(args.upstream, "http://127.0.0.1:9999");
+            assert_eq!(args.threshold_tokens, 50_000);
+            assert_eq!(args.target_tokens, 30_000);
+            assert_eq!(args.inline_wait_ms, 2_500);
+        }
+        other => panic!("expected Proxy command, got {other:?}"),
+    }
 }
