@@ -428,26 +428,30 @@ fn render_groups(
     actions: &[GroupAction],
     abridge_chars: usize,
 ) -> Vec<Value> {
-    let mut out = Vec::new();
+    let mut out: Vec<(usize, Value)> = Vec::new();
     for (group, action) in groups.iter().zip(actions.iter()) {
         match action {
             GroupAction::Keep => {
                 for &idx in &group.indices {
-                    out.push(messages[idx].clone());
+                    out.push((idx, messages[idx].clone()));
                 }
             }
             GroupAction::Abridge => {
                 for &idx in &group.indices {
-                    out.push(abridge_message(&messages[idx], abridge_chars));
+                    out.push((idx, abridge_message(&messages[idx], abridge_chars)));
                 }
             }
             GroupAction::DropResultOnly => {
-                out.extend(degrade_mutating_group_results(messages, &group.indices));
+                let degraded = degrade_mutating_group_results(messages, &group.indices);
+                for (&idx, msg) in group.indices.iter().zip(degraded) {
+                    out.push((idx, msg));
+                }
             }
             GroupAction::Drop => {}
         }
     }
-    out
+    out.sort_by_key(|(idx, _)| *idx);
+    out.into_iter().map(|(_, msg)| msg).collect()
 }
 
 fn collect_protected_rendered_indices(
@@ -456,26 +460,23 @@ fn collect_protected_rendered_indices(
     actions: &[GroupAction],
     abridge_chars: usize,
 ) -> BTreeSet<usize> {
-    let mut protected = BTreeSet::new();
-    let mut cursor = 0usize;
+    let _ = (messages, abridge_chars);
+    let mut entries: Vec<(usize, bool)> = Vec::new();
     for (group, action) in groups.iter().zip(actions.iter()) {
-        let count = match action {
-            GroupAction::Keep => group.indices.len(),
-            GroupAction::Abridge => group.indices.len(),
-            GroupAction::DropResultOnly => {
-                degrade_mutating_group_results(messages, &group.indices).len()
-            }
-            GroupAction::Drop => 0,
-        };
-        if group.protected || group.in_recent_tail {
-            for offset in 0..count {
-                protected.insert(cursor + offset);
-            }
+        if *action == GroupAction::Drop {
+            continue;
         }
-        let _ = abridge_chars;
-        cursor += count;
+        let is_protected = group.protected || group.in_recent_tail;
+        for &idx in &group.indices {
+            entries.push((idx, is_protected));
+        }
     }
-    protected
+    entries.sort_by_key(|(idx, _)| *idx);
+    entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(rendered_idx, (_, is_protected))| is_protected.then_some(rendered_idx))
+        .collect()
 }
 
 fn build_group_preview(messages: &[Value], group: &AtomicGroup) -> String {

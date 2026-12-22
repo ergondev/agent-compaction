@@ -271,6 +271,7 @@ pub fn fold_short_narration(
     let mut out = Vec::with_capacity(n);
     let mut run_start: Option<usize> = None;
     let mut run_count: usize = 0;
+    let mut run_is_gemini = false;
 
     for (idx, msg) in messages.into_iter().enumerate() {
         let foldable = idx < fold_limit
@@ -280,20 +281,23 @@ pub fn fold_short_narration(
         if foldable {
             if run_start.is_none() {
                 run_start = Some(idx);
+                run_is_gemini = msg.get("role").and_then(Value::as_str) == Some("model")
+                    || msg.get("parts").is_some();
             }
             run_count += 1;
         } else {
             if run_count > 0 {
-                out.push(make_folded_narration_marker(run_count));
+                out.push(make_folded_narration_marker(run_count, run_is_gemini));
                 run_start = None;
                 run_count = 0;
+                run_is_gemini = false;
             }
             out.push(msg);
         }
     }
 
     if run_count > 0 {
-        out.push(make_folded_narration_marker(run_count));
+        out.push(make_folded_narration_marker(run_count, run_is_gemini));
     }
 
     out
@@ -365,11 +369,19 @@ fn extract_plain_assistant_text(msg: &Value) -> Option<String> {
     msg.get("text").and_then(Value::as_str).map(str::to_owned)
 }
 
-fn make_folded_narration_marker(count: usize) -> Value {
-    serde_json::json!({
-        "role": "assistant",
-        "content": format!("[compacted: folded {count} short narration message(s)]")
-    })
+fn make_folded_narration_marker(count: usize, is_gemini: bool) -> Value {
+    let text = format!("[compacted: folded {count} short narration message(s)]");
+    if is_gemini {
+        serde_json::json!({
+            "role": "model",
+            "parts": [{ "text": text }]
+        })
+    } else {
+        serde_json::json!({
+            "role": "assistant",
+            "content": text
+        })
+    }
 }
 
 fn take_utf8_prefix(s: &str, max_bytes: usize) -> &str {

@@ -280,7 +280,7 @@ fn estimate_string_value_tokens(s: &str) -> u64 {
 }
 
 pub(crate) fn is_base64_data_uri(s: &str) -> bool {
-    s.starts_with("data:") && s.len() > 256 && s[..s.len().min(96)].contains(";base64,")
+    s.starts_with("data:") && s.len() > 256 && s.find(";base64,").is_some_and(|i| i < 96)
 }
 
 fn is_inline_media_object(map: &Map<String, Value>) -> bool {

@@ -325,3 +325,69 @@ fn deterministic_overflow_fallback_fits_target_tokens_with_valid_pairs() {
     );
     assert!(out.compacted_summary.is_some());
 }
+
+#[test]
+fn interleaved_openai_responses_calls_preserve_original_order() {
+    let messages = vec![
+        json!({ "type": "function_call", "call_id": "c1", "name": "read_file", "arguments": "{\"path\":\"a.rs\"}" }),
+        json!({ "type": "function_call", "call_id": "c2", "name": "read_file", "arguments": "{\"path\":\"b.rs\"}" }),
+        json!({ "type": "function_call_output", "call_id": "c1", "output": "contents a" }),
+        json!({ "type": "function_call_output", "call_id": "c2", "output": "contents b" }),
+    ];
+
+    let protect_indices = BTreeSet::new();
+    let protect_ids = HashSet::new();
+    let plan = CompactionPlan {
+        provider: ProviderKind::Codex,
+        model: "gpt-5",
+        trigger: CompactionTrigger::Manual,
+        target_tokens: 10_000,
+        messages: &messages,
+        protect_indices: &protect_indices,
+        protect_tool_use_ids: &protect_ids,
+        pinned_context: &[],
+    };
+
+    let strategy = SalienceCompactionStrategy::with_heuristic(SalienceConfig {
+        preserve_recent: 4,
+        ..SalienceConfig::default()
+    });
+    let out = strategy.compact(&plan).expect("compact");
+    let order: Vec<(&str, &str)> = out
+        .messages
+        .iter()
+        .map(|m| {
+            (
+                m["type"].as_str().unwrap_or(""),
+                m["call_id"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            ("function_call", "c1"),
+            ("function_call", "c2"),
+            ("function_call_output", "c1"),
+            ("function_call_output", "c2"),
+        ]
+    );
+}
+
+#[test]
+fn gemini_model_short_narration_folds_in_gemini_format() {
+    let messages = vec![
+        json!({ "role": "model", "parts": [{ "text": "Checking step one." }] }),
+        json!({ "role": "model", "parts": [{ "text": "Checking step two." }] }),
+        json!({ "role": "user", "parts": [{ "text": "Final user prompt." }] }),
+    ];
+
+    let protected = BTreeSet::new();
+    let folded = fold_short_narration(messages, &protected, 1, 400);
+    assert_eq!(folded.len(), 2);
+    assert_eq!(folded[0]["role"], "model");
+    assert!(folded[0].get("content").is_none());
+    let text = folded[0]["parts"][0]["text"].as_str().unwrap_or("");
+    assert!(text.contains("folded 2 short narration message(s)"));
+    assert_eq!(folded[1]["role"], "user");
+}

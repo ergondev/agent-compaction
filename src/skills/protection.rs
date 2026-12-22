@@ -151,10 +151,11 @@ pub fn detect_protected_skill_spans(
                     .get("functionResponse")
                     .and_then(|fr| fr.get("name"))
                     .and_then(Value::as_str)
-                    && pending_idless_gemini_names
+                    && let Some(pos) = pending_idless_gemini_names
                         .iter()
-                        .any(|(call_idx, name)| *call_idx < idx && name == fr_name)
+                        .position(|(call_idx, name)| *call_idx < idx && name == fr_name)
                 {
+                    pending_idless_gemini_names.remove(pos);
                     result.protected_indices.insert(idx);
                 }
             }

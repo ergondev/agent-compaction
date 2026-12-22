@@ -305,3 +305,16 @@ fn compaction_never_orphans_tool_use_or_tool_result_pairs() {
         .expect("encode");
     assert!(encoded["messages"].is_array());
 }
+
+#[test]
+fn base64_data_uri_check_handles_multibyte_utf8_past_byte_96() {
+    // Place a 4-byte emoji spanning byte index 96 so slicing `s[..96]` would panic.
+    let mut s = String::from("data:");
+    s.push_str(&"a".repeat(89)); // 5 + 89 = 94 bytes
+    s.push('😀'); // bytes 94..98 (spans byte 96)
+    s.push_str(&"b".repeat(200));
+    assert!(s.len() > 256);
+
+    let tokens = estimate_value_tokens(&json!(s));
+    assert!(tokens > 0);
+}

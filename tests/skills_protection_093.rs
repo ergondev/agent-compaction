@@ -193,3 +193,51 @@ fn skill_spans_survive_salience_compaction_narration_folding_and_overflow_fallba
             .any(|m| m.to_string().contains(&skill_result_body))
     );
 }
+
+#[test]
+fn idless_gemini_function_response_consumes_pending_skill_match() {
+    let messages = vec![
+        json!({
+            "role": "model",
+            "parts": [{
+                "functionCall": {
+                    "name": "read_file",
+                    "args": { "path": "/repo/skills/alpha/SKILL.md" }
+                }
+            }]
+        }),
+        json!({
+            "role": "user",
+            "parts": [{
+                "functionResponse": {
+                    "name": "read_file",
+                    "response": { "content": "skill instructions" }
+                }
+            }]
+        }),
+        json!({
+            "role": "model",
+            "parts": [{
+                "functionCall": {
+                    "name": "read_file",
+                    "args": { "path": "/repo/src/main.rs" }
+                }
+            }]
+        }),
+        json!({
+            "role": "user",
+            "parts": [{
+                "functionResponse": {
+                    "name": "read_file",
+                    "response": { "content": "fn main() {}" }
+                }
+            }]
+        }),
+    ];
+
+    let set = detect_protected_skill_spans(&messages, &[]);
+    assert!(set.is_protected(0));
+    assert!(set.is_protected(1));
+    assert!(!set.is_protected(2));
+    assert!(!set.is_protected(3));
+}
