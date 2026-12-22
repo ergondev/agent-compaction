@@ -21,6 +21,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 pub enum HookStatus {
     Ok,
     TimedOut,
+    IoError { error: String },
     NonZeroExit { code: Option<i32>, stderr: String },
     InvalidJson { error: String },
     SpawnFailed { error: String },
@@ -266,30 +267,42 @@ fn run_hook_process(
         })
     });
 
-    let exit_status = loop {
+    enum WaitOutcome {
+        Exited(std::process::ExitStatus),
+        TimedOut,
+        IoError(String),
+    }
+
+    let wait_outcome = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+            Ok(Some(status)) => break WaitOutcome::Exited(status),
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break None;
+                    break WaitOutcome::TimedOut;
                 }
                 thread::sleep(POLL_INTERVAL);
             }
-            Err(_) => {
+            Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                break WaitOutcome::IoError(err.to_string());
             }
         }
     };
 
     let duration_ms = start.elapsed().as_millis() as u64;
 
-    let Some(status) = exit_status else {
-        // Detach reader threads on timeout so grandchildren inheriting pipes cannot stall the caller.
-        return (HookStatus::TimedOut, None, duration_ms);
+    let status = match wait_outcome {
+        WaitOutcome::Exited(status) => status,
+        WaitOutcome::TimedOut => {
+            // Detach reader threads on timeout so grandchildren inheriting pipes cannot stall the caller.
+            return (HookStatus::TimedOut, None, duration_ms);
+        }
+        WaitOutcome::IoError(error) => {
+            return (HookStatus::IoError { error }, None, duration_ms);
+        }
     };
 
     let stdout_text = stdout_handle

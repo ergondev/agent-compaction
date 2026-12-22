@@ -1,3 +1,5 @@
+pub mod protection;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -8,6 +10,10 @@ use thiserror::Error;
 
 pub use crate::hooks::SkillRef;
 use crate::hooks::{PinnedContext, RehydrateBlock};
+pub use protection::{
+    SkillProtectionSet, contains_skill_marker, detect_protected_skill_spans, is_skill_md_path,
+    is_skill_protected_message, is_skill_read_tool_name, is_skill_tool_name, strip_mcp_tool_prefix,
+};
 
 /// Errors produced by skill pin storage operations.
 #[derive(Debug, Error)]

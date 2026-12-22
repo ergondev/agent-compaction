@@ -78,10 +78,28 @@ fn cli_subcommands_execute_cleanly() {
         "manual",
         "--skill",
         "rust=/skills/rust/SKILL.md",
+        "--stats",
     ]);
     let compact_out = cli::run(compact_cli).expect("compact cli");
     let compact_json: Value = serde_json::from_str(&compact_out).expect("compact json");
     assert_eq!(compact_json["outcome"], "applied");
+    assert!(compact_json["payload"].is_array());
+    assert!(compact_json["stats"]["tokens_after"].is_u64());
+
+    // Default (without --stats) outputs the compacted payload directly.
+    let compact_payload_cli = Cli::parse_from([
+        "agent-compaction",
+        "--config-dir",
+        dir.path().to_str().expect("utf8 path"),
+        "compact",
+        "--input",
+        transcript.to_str().expect("utf8 path"),
+        "--format",
+        "auto",
+    ]);
+    let payload_out = cli::run(compact_payload_cli).expect("compact payload cli");
+    let payload_json: Value = serde_json::from_str(&payload_out).expect("payload json");
+    assert!(payload_json.is_array());
 
     let reload_cli = Cli::parse_from([
         "agent-compaction",

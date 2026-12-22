@@ -1,0 +1,393 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::thread;
+
+use serde_json::json;
+
+use agent_compaction::engine::{
+    CompactionError, CompactionPlan, CompactionStrategy, DeterministicOverflowFallback,
+    OverflowFallback, TailKeepStrategy, message_matches_protected_tool_id,
+};
+use agent_compaction::hooks::{CompactionTrigger, HookStatus, PinnedContext, ProviderKind};
+use agent_compaction::scoring::{
+    FnScoreCache, HttpSalienceScorer, REASK_MARGIN, SalienceCompactionStrategy, SalienceConfig,
+    SalienceScorer, ScaleCalibrator, ScoreRequest, abridge_message, fnv1a_64, fold_short_narration,
+    is_mutating_tool_name, truncate_tool_result_preserving_failures,
+};
+
+#[test]
+fn pr1_nit_pinned_context_cost_subtracted_from_target_tokens() {
+    let pinned = vec![PinnedContext {
+        id: "pin-1".to_owned(),
+        text: "P".repeat(200),
+    }];
+    let messages = vec![
+        json!({"role": "user", "content": "A".repeat(160)}),
+        json!({"role": "assistant", "content": "B".repeat(160)}),
+        json!({"role": "user", "content": "C".repeat(160)}),
+    ];
+
+    let protect_indices = BTreeSet::new();
+    let protect_ids = HashSet::new();
+    let target_tokens = 120;
+    let plan = CompactionPlan {
+        provider: ProviderKind::Generic,
+        model: "test",
+        trigger: CompactionTrigger::Manual,
+        target_tokens,
+        messages: &messages,
+        protect_indices: &protect_indices,
+        protect_tool_use_ids: &protect_ids,
+        pinned_context: &pinned,
+    };
+
+    let out = TailKeepStrategy.compact(&plan).expect("compact");
+    assert!(
+        out.tokens_after <= target_tokens,
+        "total output ({}) including pinned_context must stay <= target_tokens ({target_tokens})",
+        out.tokens_after
+    );
+    assert_eq!(out.messages[0]["pinned"], true);
+}
+
+#[test]
+fn pr1_nit_protect_tool_use_ids_uses_exact_id_boundaries() {
+    let msg = json!({
+        "role": "assistant",
+        "content": [
+            {"type": "tool_use", "id": "toolu_123", "name": "bash", "input": {"cmd": "ls"}}
+        ]
+    });
+
+    let mut only_short = HashSet::new();
+    only_short.insert("toolu_1".to_owned());
+    assert!(
+        !message_matches_protected_tool_id(&msg, &only_short),
+        "toolu_1 must NOT over-match toolu_123"
+    );
+
+    let mut exact = HashSet::new();
+    exact.insert("toolu_123".to_owned());
+    assert!(message_matches_protected_tool_id(&msg, &exact));
+}
+
+#[test]
+fn pr1_nit_hook_status_io_error_is_distinct_from_timed_out() {
+    let io_err = HookStatus::IoError {
+        error: "ECHILD".to_owned(),
+    };
+    let timed_out = HookStatus::TimedOut;
+    assert_ne!(io_err, timed_out);
+
+    let serialized = serde_json::to_value(&io_err).expect("serialize");
+    assert_eq!(serialized["status"], "io_error");
+    assert_eq!(serialized["error"], "ECHILD");
+    let roundtrip: HookStatus = serde_json::from_value(serialized).expect("deserialize");
+    assert_eq!(roundtrip, io_err);
+}
+
+#[test]
+fn fn_score_cache_respects_reask_margin_and_bounds() {
+    let mut cache = FnScoreCache::new(2);
+    let k1 = fnv1a_64("clear keep");
+    let k2 = fnv1a_64("near keep threshold");
+    let k3 = fnv1a_64("clear drop");
+
+    cache.insert(k1, 0.90);
+    cache.insert(k2, 0.50 + REASK_MARGIN * 0.5); // within REASK_MARGIN of 0.5
+
+    assert_eq!(cache.get_reusable(k1, 0.5, 0.2), Some(0.90));
+    assert_eq!(cache.get_reusable(k2, 0.5, 0.2), None);
+
+    // Inserting a 3rd entry evicts the oldest (k1) because max_entries == 2.
+    cache.insert(k3, 0.02);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.get_raw(k1), None);
+    assert_eq!(cache.get_reusable(k3, 0.5, 0.2), Some(0.02));
+}
+
+#[test]
+fn http_salience_scorer_roundtrips_against_local_tcp_server() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let mut req_buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                        let content_len: usize = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("Content-Length:")
+                                    .or_else(|| l.strip_prefix("content-length:"))
+                                    .and_then(|v| v.trim().parse().ok())
+                            })
+                            .unwrap_or(0);
+                        if req_buf.len() >= pos + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let body = r#"{"scores":{"g0":0.88,"g1":0.12}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).expect("write response");
+        let _ = stream.flush();
+    });
+
+    let scorer = HttpSalienceScorer::new(format!("http://{addr}/score")).with_api_key("test-key");
+    let scores = scorer
+        .score(&ScoreRequest {
+            goal: "fix tests".to_owned(),
+            candidates: Vec::new(),
+        })
+        .expect("http score");
+    handle.join().expect("server thread");
+
+    assert_eq!(scores.get("g0"), Some(&0.88));
+    assert_eq!(scores.get("g1"), Some(&0.12));
+}
+
+#[test]
+fn mutating_tool_protection_degrades_to_drop_result_only() {
+    assert!(is_mutating_tool_name("Edit"));
+    assert!(is_mutating_tool_name("Write"));
+    assert!(is_mutating_tool_name("mcp__fs__edit_file"));
+    assert!(!is_mutating_tool_name("read_file"));
+
+    struct LowScorer;
+    impl SalienceScorer for LowScorer {
+        fn score(&self, req: &ScoreRequest) -> Result<HashMap<String, f64>, CompactionError> {
+            Ok(req
+                .candidates
+                .iter()
+                .map(|c| (c.id.clone(), 0.05))
+                .collect())
+        }
+    }
+
+    let messages = vec![
+        json!({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t_edit", "name": "Edit", "input": {"file_path": "src/lib.rs"}}]
+        }),
+        json!({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t_edit", "content": "OK ".repeat(300)}]
+        }),
+        json!({"role": "user", "content": "latest prompt"}),
+    ];
+
+    let strategy = SalienceCompactionStrategy::new(
+        Box::new(LowScorer),
+        SalienceConfig {
+            preserve_recent: 1,
+            ..SalienceConfig::default()
+        },
+    );
+
+    let protect_indices = BTreeSet::new();
+    let protect_ids = HashSet::new();
+    let plan = CompactionPlan {
+        provider: ProviderKind::Claude,
+        model: "claude-sonnet",
+        trigger: CompactionTrigger::Auto,
+        target_tokens: 500,
+        messages: &messages,
+        protect_indices: &protect_indices,
+        protect_tool_use_ids: &protect_ids,
+        pinned_context: &[],
+    };
+
+    let out = strategy.compact(&plan).expect("compact");
+    // Mutating Edit tool_use must still be present, while its tool_result was degraded to a marker.
+    assert!(
+        out.messages
+            .iter()
+            .any(|m| m.to_string().contains("t_edit") && m.to_string().contains("Edit"))
+    );
+    assert!(out.messages.iter().any(|m| {
+        m.to_string()
+            .contains("[compacted: dropped tool result for Edit]")
+    }));
+}
+
+#[test]
+fn failure_line_retention_narration_folding_and_no_user_stubbing() {
+    let long_output = format!(
+        "{}\nerror[E0308]: mismatched types in src/main.rs:12\nFAIL tests/unit.rs\n{}",
+        "ok line\n".repeat(100),
+        "trailing info\n".repeat(100)
+    );
+    let truncated = truncate_tool_result_preserving_failures(&long_output, 250);
+    assert!(truncated.contains("error[E0308]: mismatched types"));
+    assert!(truncated.contains("FAIL tests/unit.rs"));
+
+    // User text is never stubbed, even when abridged.
+    let user_msg = json!({"role": "user", "content": "Please keep my exact intent."});
+    let abridged_user = abridge_message(&user_msg, 10);
+    assert_eq!(abridged_user["content"], "Please keep my exact intent.");
+
+    // Short assistant narration folding collapses boring narration but keeps errors/URLs/questions.
+    let narration_msgs = vec![
+        json!({"role": "assistant", "content": "Let me look into that."}),
+        json!({"role": "assistant", "content": "Checking the next file now."}),
+        json!({"role": "assistant", "content": "See https://example.com/pr/2 for details."}),
+        json!({"role": "assistant", "content": "Should we keep this?"}),
+        json!({"role": "assistant", "content": "Recent tail message."}),
+    ];
+    let folded = fold_short_narration(narration_msgs, &BTreeSet::new(), 1, 400);
+    assert_eq!(folded.len(), 4);
+    assert!(
+        folded[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("folded 2 short narration")
+    );
+    assert!(
+        folded[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("https://example.com/pr/2")
+    );
+    assert!(
+        folded[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Should we keep this?")
+    );
+}
+
+#[test]
+fn scale_calibrator_adjusts_estimates_from_provider_usage() {
+    let mut cal = ScaleCalibrator::new();
+    assert_eq!(cal.calibrate(1_000), 1_000);
+
+    // Provider reports actual usage is 1.5x our raw estimate.
+    cal.observe(1_000, 1_500);
+    assert_eq!(cal.observations(), 1);
+    assert_eq!(cal.calibrate(1_000), 1_500);
+
+    cal.observe(1_000, 1_500);
+    assert_eq!(cal.calibrate(2_000), 3_000);
+}
+
+#[test]
+fn deterministic_overflow_fallback_fits_target_tokens_with_valid_pairs() {
+    let mut messages = Vec::new();
+    for i in 0..10 {
+        messages.push(json!({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": format!("t_{i}"), "name": "search", "input": {"q": i}}]
+        }));
+        messages.push(json!({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": format!("t_{i}"), "content": "R".repeat(600)}]
+        }));
+    }
+
+    let protect_indices = BTreeSet::new();
+    let protect_ids = HashSet::new();
+    let target_tokens = 300;
+    let plan = CompactionPlan {
+        provider: ProviderKind::Claude,
+        model: "claude-sonnet",
+        trigger: CompactionTrigger::Overflow,
+        target_tokens,
+        messages: &messages,
+        protect_indices: &protect_indices,
+        protect_tool_use_ids: &protect_ids,
+        pinned_context: &[],
+    };
+
+    let out = DeterministicOverflowFallback
+        .fallback(&plan)
+        .expect("fallback");
+    assert!(
+        out.tokens_after <= target_tokens,
+        "fallback tokens ({}) must fit target_tokens ({target_tokens})",
+        out.tokens_after
+    );
+    assert!(out.compacted_summary.is_some());
+}
+
+#[test]
+fn interleaved_openai_responses_calls_preserve_original_order() {
+    let messages = vec![
+        json!({ "type": "function_call", "call_id": "c1", "name": "read_file", "arguments": "{\"path\":\"a.rs\"}" }),
+        json!({ "type": "function_call", "call_id": "c2", "name": "read_file", "arguments": "{\"path\":\"b.rs\"}" }),
+        json!({ "type": "function_call_output", "call_id": "c1", "output": "contents a" }),
+        json!({ "type": "function_call_output", "call_id": "c2", "output": "contents b" }),
+    ];
+
+    let protect_indices = BTreeSet::new();
+    let protect_ids = HashSet::new();
+    let plan = CompactionPlan {
+        provider: ProviderKind::Codex,
+        model: "gpt-5",
+        trigger: CompactionTrigger::Manual,
+        target_tokens: 10_000,
+        messages: &messages,
+        protect_indices: &protect_indices,
+        protect_tool_use_ids: &protect_ids,
+        pinned_context: &[],
+    };
+
+    let strategy = SalienceCompactionStrategy::with_heuristic(SalienceConfig {
+        preserve_recent: 4,
+        ..SalienceConfig::default()
+    });
+    let out = strategy.compact(&plan).expect("compact");
+    let order: Vec<(&str, &str)> = out
+        .messages
+        .iter()
+        .map(|m| {
+            (
+                m["type"].as_str().unwrap_or(""),
+                m["call_id"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            ("function_call", "c1"),
+            ("function_call", "c2"),
+            ("function_call_output", "c1"),
+            ("function_call_output", "c2"),
+        ]
+    );
+}
+
+#[test]
+fn gemini_model_short_narration_folds_in_gemini_format() {
+    let messages = vec![
+        json!({ "role": "model", "parts": [{ "text": "Checking step one." }] }),
+        json!({ "role": "model", "parts": [{ "text": "Checking step two." }] }),
+        json!({ "role": "user", "parts": [{ "text": "Final user prompt." }] }),
+    ];
+
+    let protected = BTreeSet::new();
+    let folded = fold_short_narration(messages, &protected, 1, 400);
+    assert_eq!(folded.len(), 2);
+    assert_eq!(folded[0]["role"], "model");
+    assert!(folded[0].get("content").is_none());
+    let text = folded[0]["parts"][0]["text"].as_str().unwrap_or("");
+    assert!(text.contains("folded 2 short narration message(s)"));
+    assert_eq!(folded[1]["role"], "user");
+}
