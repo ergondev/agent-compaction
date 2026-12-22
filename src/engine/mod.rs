@@ -1,0 +1,458 @@
+use std::collections::{BTreeSet, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::hooks::{
+    CompactionOutcome, CompactionTrigger, HOOK_SCHEMA_VERSION_V1, HookEvent, HookRunner,
+    PinnedContext, PostCompactInput, PostCompactReport, PreCompactInput, PreCompactReport,
+    ProviderKind, RehydrateBlock, SkillRef,
+};
+use crate::skills::estimate_tokens_str;
+
+static COMPACTION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Errors returned by wire adapters, compaction strategies, or overflow fallbacks.
+#[derive(Debug, Error)]
+pub enum CompactionError {
+    #[error("wire adapter error: {0}")]
+    WireAdapter(String),
+    #[error("compaction strategy failed: {0}")]
+    StrategyFailed(String),
+    #[error("overflow fallback failed: {0}")]
+    FallbackFailed(String),
+}
+
+/// Translates provider-specific wire payloads to/from canonical JSON messages.
+pub trait WireAdapter: Send + Sync {
+    fn provider(&self) -> ProviderKind;
+
+    fn decode_messages(&self, raw: Value) -> Result<Vec<Value>, CompactionError>;
+
+    fn encode_messages(&self, messages: Vec<Value>) -> Result<Value, CompactionError>;
+
+    fn estimate_tokens(&self, messages: &[Value]) -> u64 {
+        messages
+            .iter()
+            .map(|msg| estimate_tokens_str(&msg.to_string()))
+            .sum()
+    }
+}
+
+/// Default provider-agnostic wire adapter operating on JSON message arrays.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GenericWireAdapter {
+    provider: ProviderKind,
+}
+
+impl GenericWireAdapter {
+    pub fn new(provider: ProviderKind) -> Self {
+        Self { provider }
+    }
+}
+
+impl WireAdapter for GenericWireAdapter {
+    fn provider(&self) -> ProviderKind {
+        self.provider
+    }
+
+    fn decode_messages(&self, raw: Value) -> Result<Vec<Value>, CompactionError> {
+        match raw {
+            Value::Array(items) => Ok(items),
+            Value::Object(mut obj) => match obj.remove("messages") {
+                Some(Value::Array(items)) => Ok(items),
+                _ => Err(CompactionError::WireAdapter(
+                    "expected a JSON array or object with a 'messages' array".to_owned(),
+                )),
+            },
+            _ => Err(CompactionError::WireAdapter(
+                "expected a JSON array or object with a 'messages' array".to_owned(),
+            )),
+        }
+    }
+
+    fn encode_messages(&self, messages: Vec<Value>) -> Result<Value, CompactionError> {
+        Ok(Value::Array(messages))
+    }
+}
+
+/// Inputs supplied to a `CompactionStrategy` or `OverflowFallback`.
+#[derive(Debug, Clone)]
+pub struct CompactionPlan<'a> {
+    pub provider: ProviderKind,
+    pub model: &'a str,
+    pub trigger: CompactionTrigger,
+    pub target_tokens: u64,
+    pub messages: &'a [Value],
+    pub protect_indices: &'a BTreeSet<usize>,
+    pub protect_tool_use_ids: &'a HashSet<String>,
+    pub pinned_context: &'a [PinnedContext],
+}
+
+/// Output produced by a `CompactionStrategy` or `OverflowFallback`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategyOutput {
+    pub messages: Vec<Value>,
+    pub tokens_after: u64,
+    pub compacted_summary: Option<String>,
+}
+
+/// Pluggable primary compaction strategy (e.g. model-assisted summarization or pruning).
+pub trait CompactionStrategy: Send + Sync {
+    fn compact(&self, plan: &CompactionPlan<'_>) -> Result<StrategyOutput, CompactionError>;
+}
+
+/// Deterministic fallback invoked when the primary strategy fails.
+pub trait OverflowFallback: Send + Sync {
+    fn fallback(&self, plan: &CompactionPlan<'_>) -> Result<StrategyOutput, CompactionError>;
+}
+
+/// Built-in deterministic strategy that preserves protected messages and keeps the newest
+/// messages fitting within `target_tokens`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TailKeepStrategy;
+
+impl CompactionStrategy for TailKeepStrategy {
+    fn compact(&self, plan: &CompactionPlan<'_>) -> Result<StrategyOutput, CompactionError> {
+        Ok(compact_tail_preserving_protected(plan))
+    }
+}
+
+/// Built-in deterministic overflow fallback that preserves protected messages and trims
+/// oldest unprotected history until within `target_tokens`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DeterministicOverflowFallback;
+
+impl OverflowFallback for DeterministicOverflowFallback {
+    fn fallback(&self, plan: &CompactionPlan<'_>) -> Result<StrategyOutput, CompactionError> {
+        Ok(compact_tail_preserving_protected(plan))
+    }
+}
+
+fn compact_tail_preserving_protected(plan: &CompactionPlan<'_>) -> StrategyOutput {
+    let mut keep_indices = BTreeSet::new();
+    let mut used_tokens: u64 = 0;
+
+    // Always preserve protected indices and messages carrying protected tool_use IDs.
+    for (idx, msg) in plan.messages.iter().enumerate() {
+        if plan.protect_indices.contains(&idx)
+            || message_matches_protected_tool_id(msg, plan.protect_tool_use_ids)
+        {
+            keep_indices.insert(idx);
+            used_tokens = used_tokens.saturating_add(estimate_tokens_str(&msg.to_string()));
+        }
+    }
+
+    // Fill remaining token budget from newest to oldest.
+    for (idx, msg) in plan.messages.iter().enumerate().rev() {
+        if keep_indices.contains(&idx) {
+            continue;
+        }
+        let cost = estimate_tokens_str(&msg.to_string());
+        if used_tokens.saturating_add(cost) <= plan.target_tokens {
+            keep_indices.insert(idx);
+            used_tokens = used_tokens.saturating_add(cost);
+        }
+    }
+
+    let kept_count = keep_indices.len();
+    let dropped_count = plan.messages.len().saturating_sub(kept_count);
+
+    let mut messages = Vec::with_capacity(kept_count + plan.pinned_context.len());
+    for pin in plan.pinned_context {
+        messages.push(serde_json::json!({
+            "role": "system",
+            "id": pin.id,
+            "content": pin.text,
+            "pinned": true,
+        }));
+    }
+    for idx in keep_indices {
+        messages.push(plan.messages[idx].clone());
+    }
+
+    let tokens_after: u64 = messages
+        .iter()
+        .map(|m| estimate_tokens_str(&m.to_string()))
+        .sum();
+
+    let summary = if dropped_count > 0 {
+        Some(format!(
+            "Compacted {dropped_count} earlier message(s); retained {kept_count} message(s)."
+        ))
+    } else {
+        None
+    };
+
+    StrategyOutput {
+        messages,
+        tokens_after,
+        compacted_summary: summary,
+    }
+}
+
+fn message_matches_protected_tool_id(msg: &Value, protected_ids: &HashSet<String>) -> bool {
+    if protected_ids.is_empty() {
+        return false;
+    }
+    let text = msg.to_string();
+    protected_ids.iter().any(|id| text.contains(id))
+}
+
+/// Request passed to `CompactionEngine::compact`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactionRequest {
+    pub compaction_id: Option<String>,
+    pub session_id: String,
+    pub thread_id: Option<String>,
+    pub parent_thread_id: Option<String>,
+    pub run_id: Option<String>,
+    pub project: Option<String>,
+    pub provider: ProviderKind,
+    pub model: String,
+    pub trigger: CompactionTrigger,
+    pub tokens_before: Option<u64>,
+    pub target_tokens: u64,
+    pub cwd: Option<String>,
+    pub transcript_path: Option<String>,
+    #[serde(default)]
+    pub issue_ids: Vec<String>,
+    #[serde(default)]
+    pub active_skills: Vec<SkillRef>,
+    #[serde(default)]
+    pub rehydrate_budget_tokens: Option<u64>,
+    #[serde(default)]
+    pub messages: Vec<Value>,
+}
+
+/// Full result returned by `CompactionEngine::compact`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactionResult {
+    pub compaction_id: String,
+    pub outcome: CompactionOutcome,
+    pub reason: Option<String>,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    pub duration_ms: u64,
+    pub compacted_summary: Option<String>,
+    pub messages: Vec<Value>,
+    pub rehydrate_blocks: Vec<RehydrateBlock>,
+    pub reload_skills: Vec<SkillRef>,
+    pub pre_compact_report: PreCompactReport,
+    pub post_compact_report: PostCompactReport,
+}
+
+/// End-to-end compaction pipeline integrating `PreCompact`, strategy/fallback, and `PostCompact`.
+pub struct CompactionEngine {
+    hook_runner: HookRunner,
+    adapter: Box<dyn WireAdapter>,
+    strategy: Box<dyn CompactionStrategy>,
+    fallback: Option<Box<dyn OverflowFallback>>,
+}
+
+impl CompactionEngine {
+    pub fn new(
+        hook_runner: HookRunner,
+        adapter: Box<dyn WireAdapter>,
+        strategy: Box<dyn CompactionStrategy>,
+        fallback: Option<Box<dyn OverflowFallback>>,
+    ) -> Self {
+        Self {
+            hook_runner,
+            adapter,
+            strategy,
+            fallback,
+        }
+    }
+
+    pub fn with_defaults(hook_runner: HookRunner, provider: ProviderKind) -> Self {
+        Self::new(
+            hook_runner,
+            Box::new(GenericWireAdapter::new(provider)),
+            Box::new(TailKeepStrategy),
+            Some(Box::new(DeterministicOverflowFallback)),
+        )
+    }
+
+    pub fn hook_runner(&self) -> &HookRunner {
+        &self.hook_runner
+    }
+
+    pub fn compact(&self, request: CompactionRequest) -> CompactionResult {
+        let start = Instant::now();
+        let compaction_id = request
+            .compaction_id
+            .clone()
+            .unwrap_or_else(generate_compaction_id);
+
+        let tokens_before = request
+            .tokens_before
+            .unwrap_or_else(|| self.adapter.estimate_tokens(&request.messages));
+
+        let pre_input = PreCompactInput {
+            schema_version: HOOK_SCHEMA_VERSION_V1,
+            event: HookEvent::PreCompact,
+            compaction_id: compaction_id.clone(),
+            session_id: request.session_id.clone(),
+            thread_id: request.thread_id.clone(),
+            parent_thread_id: request.parent_thread_id.clone(),
+            run_id: request.run_id.clone(),
+            project: request.project.clone(),
+            provider: request.provider,
+            model: request.model.clone(),
+            trigger: request.trigger,
+            tokens_before,
+            target_tokens: request.target_tokens,
+            cwd: request.cwd.clone(),
+            transcript_path: request.transcript_path.clone(),
+            issue_ids: request.issue_ids.clone(),
+            active_skills: request.active_skills.clone(),
+            messages: request.messages.clone(),
+        };
+
+        let pre_report = self.hook_runner.run_pre_compact(&pre_input);
+
+        let (outcome, reason, mut out_messages, tokens_after, compacted_summary) =
+            if pre_report.deferred && request.trigger != CompactionTrigger::Overflow {
+                (
+                    CompactionOutcome::Deferred,
+                    pre_report
+                        .defer_reason
+                        .clone()
+                        .or_else(|| Some("deferred by pre_compact hook".to_owned())),
+                    request.messages.clone(),
+                    tokens_before,
+                    None,
+                )
+            } else {
+                let protect_indices: BTreeSet<usize> =
+                    pre_report.protect_indices.iter().copied().collect();
+                let protect_tool_use_ids: HashSet<String> =
+                    pre_report.protect_tool_use_ids.iter().cloned().collect();
+
+                let plan = CompactionPlan {
+                    provider: request.provider,
+                    model: &request.model,
+                    trigger: request.trigger,
+                    target_tokens: request.target_tokens,
+                    messages: &request.messages,
+                    protect_indices: &protect_indices,
+                    protect_tool_use_ids: &protect_tool_use_ids,
+                    pinned_context: &pre_report.pinned_context,
+                };
+
+                match self.strategy.compact(&plan) {
+                    Ok(output) => (
+                        CompactionOutcome::Applied,
+                        None,
+                        output.messages,
+                        output.tokens_after,
+                        output.compacted_summary,
+                    ),
+                    Err(primary_err) => {
+                        if let Some(fallback) = &self.fallback {
+                            match fallback.fallback(&plan) {
+                                Ok(fb_output) => (
+                                    CompactionOutcome::Fallback,
+                                    Some(primary_err.to_string()),
+                                    fb_output.messages,
+                                    fb_output.tokens_after,
+                                    fb_output.compacted_summary,
+                                ),
+                                Err(fb_err) => (
+                                    CompactionOutcome::Error,
+                                    Some(format!("{primary_err}; fallback: {fb_err}")),
+                                    request.messages.clone(),
+                                    tokens_before,
+                                    None,
+                                ),
+                            }
+                        } else {
+                            (
+                                CompactionOutcome::Error,
+                                Some(primary_err.to_string()),
+                                request.messages.clone(),
+                                tokens_before,
+                                None,
+                            )
+                        }
+                    }
+                }
+            };
+
+        let duration_ms = start.elapsed().as_millis() as u64;
+
+        let post_input = PostCompactInput {
+            schema_version: HOOK_SCHEMA_VERSION_V1,
+            event: HookEvent::PostCompact,
+            compaction_id: compaction_id.clone(),
+            session_id: request.session_id,
+            thread_id: request.thread_id,
+            parent_thread_id: request.parent_thread_id,
+            run_id: request.run_id,
+            project: request.project,
+            provider: request.provider,
+            model: request.model,
+            trigger: request.trigger,
+            outcome,
+            reason: reason.clone(),
+            tokens_before,
+            tokens_after,
+            duration_ms,
+            cwd: request.cwd,
+            transcript_path: request.transcript_path,
+            compacted_summary: compacted_summary.clone(),
+            rehydrate_budget_tokens: request.rehydrate_budget_tokens,
+            active_skills: request.active_skills,
+            metadata: serde_json::Map::new(),
+        };
+
+        let post_report = self
+            .hook_runner
+            .run_post_compact(&post_input, &pre_report.metadata_by_hook);
+
+        let (rehydrate_blocks, reload_skills) = if outcome.modified_context() {
+            for block in &post_report.rehydrate_blocks {
+                out_messages.push(serde_json::json!({
+                    "role": block.role,
+                    "id": block.id,
+                    "content": block.text,
+                    "rehydrated": true,
+                }));
+            }
+            (
+                post_report.rehydrate_blocks.clone(),
+                post_report.reload_skills.clone(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        CompactionResult {
+            compaction_id,
+            outcome,
+            reason,
+            tokens_before,
+            tokens_after,
+            duration_ms,
+            compacted_summary,
+            messages: out_messages,
+            rehydrate_blocks,
+            reload_skills,
+            pre_compact_report: pre_report,
+            post_compact_report: post_report,
+        }
+    }
+}
+
+pub fn generate_compaction_id() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = COMPACTION_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("cmp_01{millis:012x}{seq:04x}")
+}

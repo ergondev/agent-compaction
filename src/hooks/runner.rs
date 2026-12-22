@@ -1,0 +1,314 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::discovery::{DiscoveredHooks, HookDefinition, HookDiscoveryConfig, discover_hooks};
+use super::schema::{
+    CompactionTrigger, HookDecision, HookEvent, PinnedContext, PostCompactInput, PostCompactOutput,
+    PreCompactInput, PreCompactOutput, RehydrateBlock, SkillRef,
+};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Execution status for a single hook invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum HookStatus {
+    Ok,
+    TimedOut,
+    NonZeroExit { code: Option<i32>, stderr: String },
+    InvalidJson { error: String },
+    SpawnFailed { error: String },
+}
+
+/// Diagnostic record for one executed hook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookExecutionRecord {
+    pub name: String,
+    pub event: HookEvent,
+    pub status: HookStatus,
+    pub duration_ms: u64,
+}
+
+/// Aggregated result of running all `PreCompact` hooks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PreCompactReport {
+    pub deferred: bool,
+    pub defer_reason: Option<String>,
+    pub defer_ignored_on_overflow: bool,
+    pub protect_indices: Vec<usize>,
+    pub protect_tool_use_ids: Vec<String>,
+    pub pinned_context: Vec<PinnedContext>,
+    pub metadata_by_hook: BTreeMap<String, Map<String, Value>>,
+    pub executions: Vec<HookExecutionRecord>,
+}
+
+/// Aggregated result of running all `PostCompact` hooks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PostCompactReport {
+    pub rehydrate_blocks: Vec<RehydrateBlock>,
+    pub reload_skills: Vec<SkillRef>,
+    pub executions: Vec<HookExecutionRecord>,
+}
+
+/// Executes discovered `PreCompact` and `PostCompact` hooks under the v1 contract.
+#[derive(Debug, Clone, Default)]
+pub struct HookRunner {
+    hooks: DiscoveredHooks,
+}
+
+impl HookRunner {
+    pub fn new(hooks: DiscoveredHooks) -> Self {
+        Self { hooks }
+    }
+
+    pub fn from_config(config: &HookDiscoveryConfig) -> Self {
+        Self::new(discover_hooks(config))
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_config(&HookDiscoveryConfig::from_env())
+    }
+
+    pub fn discovered(&self) -> &DiscoveredHooks {
+        &self.hooks
+    }
+
+    /// Runs all `PreCompact` hooks in lexicographical order with fail-open semantics.
+    pub fn run_pre_compact(&self, input: &PreCompactInput) -> PreCompactReport {
+        let mut report = PreCompactReport::default();
+        let mut protected_idx_set = BTreeSet::new();
+        let mut seen_tool_ids = HashSet::new();
+
+        let payload = match serde_json::to_vec(input) {
+            Ok(bytes) => bytes,
+            Err(_) => return report,
+        };
+
+        for hook in &self.hooks.pre_compact {
+            let (status, stdout_opt, duration_ms) = run_hook_process(hook, &payload);
+            let mut final_status = status;
+
+            if matches!(final_status, HookStatus::Ok)
+                && let Some(stdout) = stdout_opt
+            {
+                let trimmed = stdout.trim();
+                if !trimmed.is_empty() {
+                    match serde_json::from_str::<PreCompactOutput>(trimmed) {
+                        Ok(output) => {
+                            if output.decision == Some(HookDecision::Defer) {
+                                if input.trigger == CompactionTrigger::Overflow {
+                                    report.defer_ignored_on_overflow = true;
+                                } else {
+                                    report.deferred = true;
+                                    if report.defer_reason.is_none() {
+                                        report.defer_reason = output.reason.clone();
+                                    }
+                                }
+                            }
+
+                            for idx in output.protect_indices {
+                                protected_idx_set.insert(idx);
+                            }
+
+                            for tool_id in output.protect_tool_use_ids {
+                                if seen_tool_ids.insert(tool_id.clone()) {
+                                    report.protect_tool_use_ids.push(tool_id);
+                                }
+                            }
+
+                            report.pinned_context.extend(output.pinned_context);
+
+                            if let Some(meta) = output.metadata {
+                                report.metadata_by_hook.insert(hook.name.clone(), meta);
+                            }
+                        }
+                        Err(err) => {
+                            final_status = HookStatus::InvalidJson {
+                                error: err.to_string(),
+                            };
+                        }
+                    }
+                }
+            }
+
+            report.executions.push(HookExecutionRecord {
+                name: hook.name.clone(),
+                event: HookEvent::PreCompact,
+                status: final_status,
+                duration_ms,
+            });
+        }
+
+        report.protect_indices = protected_idx_set.into_iter().collect();
+        report
+    }
+
+    /// Runs all `PostCompact` hooks in lexicographical order with strict per-hook
+    /// metadata isolation.
+    ///
+    /// Fires for every outcome (`applied`, `fallback`, `deferred`, `error`), while
+    /// returning `rehydrate_blocks` and `reload_skills` ONLY when `outcome` is
+    /// `applied` or `fallback`.
+    pub fn run_post_compact(
+        &self,
+        base_input: &PostCompactInput,
+        metadata_by_hook: &BTreeMap<String, Map<String, Value>>,
+    ) -> PostCompactReport {
+        let mut report = PostCompactReport::default();
+        let mut seen_skills = HashSet::new();
+        let allow_rehydration = base_input.outcome.modified_context();
+
+        for hook in &self.hooks.post_compact {
+            let mut hook_input = base_input.clone();
+            hook_input.metadata = metadata_by_hook
+                .get(&hook.name)
+                .cloned()
+                .unwrap_or_default();
+
+            let payload = match serde_json::to_vec(&hook_input) {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+
+            let (status, stdout_opt, duration_ms) = run_hook_process(hook, &payload);
+            let mut final_status = status;
+
+            if matches!(final_status, HookStatus::Ok)
+                && let Some(stdout) = stdout_opt
+            {
+                let trimmed = stdout.trim();
+                if !trimmed.is_empty() {
+                    match serde_json::from_str::<PostCompactOutput>(trimmed) {
+                        Ok(output) => {
+                            if allow_rehydration {
+                                report.rehydrate_blocks.extend(output.rehydrate_blocks);
+                                for skill in output.reload_skills {
+                                    if seen_skills.insert(skill.clone()) {
+                                        report.reload_skills.push(skill);
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            final_status = HookStatus::InvalidJson {
+                                error: err.to_string(),
+                            };
+                        }
+                    }
+                }
+            }
+
+            report.executions.push(HookExecutionRecord {
+                name: hook.name.clone(),
+                event: HookEvent::PostCompact,
+                status: final_status,
+                duration_ms,
+            });
+        }
+
+        report
+    }
+}
+
+fn run_hook_process(
+    hook: &HookDefinition,
+    stdin_payload: &[u8],
+) -> (HookStatus, Option<String>, u64) {
+    let start = Instant::now();
+    let timeout = Duration::from_millis(hook.timeout_ms.max(1));
+
+    let mut child = match Command::new(&hook.command)
+        .args(&hook.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            return (
+                HookStatus::SpawnFailed {
+                    error: err.to_string(),
+                },
+                None,
+                start.elapsed().as_millis() as u64,
+            );
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload = stdin_payload.to_vec();
+        thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+            let _ = stdin.flush();
+        });
+    }
+
+    let stdout_handle = child.stdout.take().map(|mut stdout| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(POLL_INTERVAL);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let duration_ms = start.elapsed().as_millis() as u64;
+
+    let Some(status) = exit_status else {
+        // Detach reader threads on timeout so grandchildren inheriting pipes cannot stall the caller.
+        return (HookStatus::TimedOut, None, duration_ms);
+    };
+
+    let stdout_text = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        return (
+            HookStatus::NonZeroExit {
+                code: status.code(),
+                stderr: stderr_text.trim().to_owned(),
+            },
+            None,
+            duration_ms,
+        );
+    }
+
+    (HookStatus::Ok, Some(stdout_text), duration_ms)
+}
