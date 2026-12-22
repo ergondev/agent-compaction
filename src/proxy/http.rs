@@ -1,5 +1,12 @@
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 /// Default maximum request body size eligible for JSON inspection/compaction (64 MiB).
 pub const DEFAULT_MAX_COMPACT_BYTES: usize = 64 * 1024 * 1024;
@@ -7,9 +14,120 @@ pub const DEFAULT_MAX_COMPACT_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum error response body size buffered when checking for upstream overflow errors (1 MiB).
 pub const MAX_OVERFLOW_ERROR_BODY_BYTES: usize = 1024 * 1024;
 
-/// Parsed HTTP upstream base URL (`http://host[:port][/base_path]`).
+/// Maximum initial SSE bytes peeked before flushing to the client (64 KiB).
+pub const MAX_SSE_PEEK_BYTES: usize = 64 * 1024;
+
+/// Maximum number of initial SSE events inspected before flushing to the client.
+const MAX_SSE_PEEK_EVENTS: usize = 4;
+
+/// Builds a rustls `ClientConfig` using Mozilla WebPKI roots plus an optional PEM CA bundle.
+pub fn build_tls_client_config(ca_cert_path: Option<&Path>) -> Result<Arc<ClientConfig>, String> {
+    let mut root_store = RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    if let Some(path) = ca_cert_path {
+        let file = File::open(path)
+            .map_err(|e| format!("failed to open CA cert '{}': {e}", path.display()))?;
+        let mut reader = BufReader::new(file);
+        let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("failed to parse PEM CA cert '{}': {e}", path.display()))?;
+        if certs.is_empty() {
+            return Err(format!(
+                "CA cert file '{}' contains no PEM certificates",
+                path.display()
+            ));
+        }
+        let (added, _) = root_store.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err(format!(
+                "CA cert file '{}' contains no valid X.509 certificates",
+                path.display()
+            ));
+        }
+    }
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to configure TLS protocol versions: {e}"))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+
+    Ok(Arc::new(config))
+}
+
+/// Abstract upstream transport supporting both plaintext HTTP and rustls HTTPS.
+pub enum UpstreamStream {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl UpstreamStream {
+    /// Connects to `upstream` over plaintext TCP or TLS depending on `upstream.tls`.
+    pub fn connect(
+        upstream: &UpstreamUrl,
+        tls_config: Option<&Arc<ClientConfig>>,
+        timeout: Option<Duration>,
+    ) -> io::Result<Self> {
+        let tcp = TcpStream::connect(upstream.connect_addr())?;
+        let _ = tcp.set_nodelay(true);
+        if let Some(dur) = timeout {
+            let _ = tcp.set_read_timeout(Some(dur));
+            let _ = tcp.set_write_timeout(Some(dur));
+        }
+
+        if upstream.tls {
+            let cfg = match tls_config {
+                Some(c) => Arc::clone(c),
+                None => build_tls_client_config(None)
+                    .map_err(|e| io::Error::other(format!("TLS config error: {e}")))?,
+            };
+            let server_name = ServerName::try_from(upstream.host.clone()).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid TLS server name '{}': {e}", upstream.host),
+                )
+            })?;
+            let conn = ClientConnection::new(cfg, server_name)
+                .map_err(|e| io::Error::other(format!("TLS handshake init failed: {e}")))?;
+            Ok(Self::Tls(Box::new(StreamOwned::new(conn, tcp))))
+        } else {
+            Ok(Self::Plain(tcp))
+        }
+    }
+}
+
+impl Read for UpstreamStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for UpstreamStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+/// Parsed HTTP or HTTPS upstream base URL (`http(s)://host[:port][/base_path]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamUrl {
+    pub tls: bool,
     pub host: String,
     pub port: u16,
     pub base_path: String,
@@ -19,13 +137,13 @@ pub struct UpstreamUrl {
 impl UpstreamUrl {
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
-        let rest = if let Some(stripped) = trimmed.strip_prefix("http://") {
-            stripped
-        } else if trimmed.starts_with("https://") {
-            return Err("https:// upstream is not supported by the built-in loopback HTTP proxy; use an http:// upstream or local TLS terminator".to_owned());
+        let (tls, default_port, rest) = if let Some(stripped) = trimmed.strip_prefix("http://") {
+            (false, 80u16, stripped)
+        } else if let Some(stripped) = trimmed.strip_prefix("https://") {
+            (true, 443u16, stripped)
         } else {
             return Err(format!(
-                "invalid upstream URL '{raw}': expected http://host[:port][/path]"
+                "invalid upstream URL '{raw}': expected http:// or https://host[:port][/path]"
             ));
         };
 
@@ -50,7 +168,7 @@ impl UpstreamUrl {
                     .parse::<u16>()
                     .map_err(|e| format!("invalid upstream port '{port_str}': {e}"))?
             } else if after.is_empty() {
-                80
+                default_port
             } else {
                 return Err(format!("invalid upstream authority '{authority}'"));
             };
@@ -61,16 +179,25 @@ impl UpstreamUrl {
                 .map_err(|e| format!("invalid upstream port '{p}': {e}"))?;
             (h.to_owned(), port, authority.to_owned())
         } else {
-            (authority.to_owned(), 80, authority.to_owned())
+            (authority.to_owned(), default_port, authority.to_owned())
         };
 
         let base_path = path_part.trim_end_matches('/').to_owned();
         Ok(Self {
+            tls,
             host,
             port,
             base_path,
             host_header,
         })
+    }
+
+    pub fn scheme(&self) -> &'static str {
+        if self.tls { "https" } else { "http" }
+    }
+
+    pub fn display_base(&self) -> String {
+        format!("{}://{}{}", self.scheme(), self.host_header, self.base_path)
     }
 
     pub fn connect_addr(&self) -> String {
@@ -119,6 +246,24 @@ impl HttpRequest {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
+
+    /// Returns `true` if this request asks for a WebSocket upgrade (`Upgrade: websocket` and
+    /// `Connection` containing `upgrade`).
+    pub fn is_websocket_upgrade(&self) -> bool {
+        let has_ws_upgrade = self.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("upgrade")
+                && v.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+        });
+        if !has_ws_upgrade {
+            return false;
+        }
+        self.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("connection")
+                && v.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        })
+    }
 }
 
 /// Parsed HTTP/1.1 response status line and headers.
@@ -143,6 +288,11 @@ impl HttpResponseHead {
             k.eq_ignore_ascii_case("transfer-encoding")
                 && v.to_ascii_lowercase().contains("chunked")
         })
+    }
+
+    pub fn is_sse(&self) -> bool {
+        self.header("content-type")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
     }
 
     pub fn content_length(&self) -> Option<usize> {
@@ -212,14 +362,25 @@ pub fn read_http_request<R: BufRead>(
     }))
 }
 
-/// Writes an HTTP/1.1 request to an upstream `TcpStream`, stripping hop-by-hop headers.
-pub fn write_upstream_request(
-    stream: &mut TcpStream,
+/// Writes an HTTP/1.1 request to an upstream writer, stripping hop-by-hop headers.
+pub fn write_upstream_request<W: Write>(
+    stream: &mut W,
     upstream: &UpstreamUrl,
     req: &HttpRequest,
     body: &[u8],
 ) -> io::Result<()> {
-    let target = upstream.join_target(&req.target);
+    write_upstream_request_with_target(stream, upstream, req, &req.target, body)
+}
+
+/// Writes an HTTP/1.1 request to an upstream writer using an explicit forwarded request target.
+pub fn write_upstream_request_with_target<W: Write>(
+    stream: &mut W,
+    upstream: &UpstreamUrl,
+    req: &HttpRequest,
+    forward_target: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    let target = upstream.join_target(forward_target);
     let extra_hop = collect_connection_header_tokens(&req.headers);
 
     let mut head = format!("{} {} HTTP/1.1\r\n", req.method, target);
@@ -328,34 +489,14 @@ pub fn write_buffered_response(
 
 /// Streams an upstream HTTP response (including SSE `text/event-stream`) directly to `client`,
 /// flushing each chunk immediately without buffering the full body.
-pub fn stream_response_to_client(
+pub fn stream_response_to_client<R: BufRead>(
     client: &mut TcpStream,
     head: &HttpResponseHead,
-    upstream_reader: &mut BufReader<TcpStream>,
+    upstream_reader: &mut R,
     skip_body: bool,
 ) -> io::Result<()> {
-    let extra_hop = collect_connection_header_tokens(&head.headers);
     let upstream_chunked = head.is_chunked();
-
-    let mut out = format!("{} {} {}\r\n", head.version, head.status_code, head.reason);
-    for (name, value) in &head.headers {
-        if is_hop_by_hop(name, &extra_hop)
-            || (upstream_chunked && name.eq_ignore_ascii_case("content-length"))
-        {
-            continue;
-        }
-        out.push_str(name);
-        out.push_str(": ");
-        out.push_str(value);
-        out.push_str("\r\n");
-    }
-    if upstream_chunked {
-        out.push_str("Transfer-Encoding: chunked\r\n");
-    }
-    out.push_str("Connection: close\r\n\r\n");
-
-    client.write_all(out.as_bytes())?;
-    client.flush()?;
+    write_streaming_response_head(client, head, upstream_chunked)?;
 
     if skip_body || head.status_code == 204 || head.status_code == 304 {
         return Ok(());
@@ -390,6 +531,33 @@ pub fn stream_response_to_client(
     }
 }
 
+fn write_streaming_response_head(
+    client: &mut TcpStream,
+    head: &HttpResponseHead,
+    use_chunked: bool,
+) -> io::Result<()> {
+    let extra_hop = collect_connection_header_tokens(&head.headers);
+    let mut out = format!("{} {} {}\r\n", head.version, head.status_code, head.reason);
+    for (name, value) in &head.headers {
+        if is_hop_by_hop(name, &extra_hop)
+            || (use_chunked && name.eq_ignore_ascii_case("content-length"))
+        {
+            continue;
+        }
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(value);
+        out.push_str("\r\n");
+    }
+    if use_chunked {
+        out.push_str("Transfer-Encoding: chunked\r\n");
+    }
+    out.push_str("Connection: close\r\n\r\n");
+
+    client.write_all(out.as_bytes())?;
+    client.flush()
+}
+
 /// Writes a simple plain-text error response from the proxy itself.
 pub fn write_proxy_error(client: &mut TcpStream, status: u16, reason: &str, message: &str) {
     let body = message.as_bytes();
@@ -402,17 +570,29 @@ pub fn write_proxy_error(client: &mut TcpStream, status: u16, reason: &str, mess
     let _ = client.flush();
 }
 
-/// Detects standard provider context-length-exceeded / overflow error responses (400/413/422).
-pub fn is_overflow_error(status_code: u16, body: &[u8]) -> bool {
-    if !matches!(status_code, 400 | 413 | 422) {
-        return false;
-    }
+/// Immediately rejects WebSocket upgrade requests with `426 Upgrade Required` so clients fall back
+/// cleanly to HTTP SSE.
+pub fn write_websocket_426(client: &mut TcpStream) {
+    const BODY: &str = r#"{"error":{"type":"upgrade_required","message":"WebSocket upgrade is not supported by agent-compaction proxy; use HTTP SSE instead"}}"#;
+    let resp = format!(
+        "HTTP/1.1 426 Upgrade Required\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        BODY.len()
+    );
+    let _ = client.write_all(resp.as_bytes());
+    let _ = client.write_all(BODY.as_bytes());
+    let _ = client.flush();
+}
+
+/// Detects context-length-exceeded / token-limit overflow text in a response or SSE payload.
+pub fn is_overflow_message(body: &[u8]) -> bool {
     let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
     const PATTERNS: &[&str] = &[
         "context_length_exceeded",
         "context length exceeded",
+        "context_window_exceeded",
         "maximum context length",
         "prompt is too long",
+        "prompt too long",
         "input is too long",
         "too many tokens",
         "token limit",
@@ -423,6 +603,254 @@ pub fn is_overflow_error(status_code: u16, body: &[u8]) -> bool {
         "max_tokens_exceeded",
     ];
     PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// Detects standard provider context-length-exceeded / overflow error responses (400/413/422).
+pub fn is_overflow_error(status_code: u16, body: &[u8]) -> bool {
+    matches!(status_code, 400 | 413 | 422) && is_overflow_message(body)
+}
+
+/// Incremental HTTP/1.1 chunked transfer-encoding decoder implementing `Read`.
+pub struct ChunkedDecoder<R> {
+    reader: R,
+    remaining_in_chunk: usize,
+    done: bool,
+    need_crlf: bool,
+}
+
+impl<R: BufRead> ChunkedDecoder<R> {
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            remaining_in_chunk: 0,
+            done: false,
+            need_crlf: false,
+        }
+    }
+}
+
+impl<R: BufRead> Read for ChunkedDecoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.remaining_in_chunk > 0 {
+                let to_read = buf.len().min(self.remaining_in_chunk);
+                let n = self.reader.read(&mut buf[..to_read])?;
+                if n == 0 {
+                    self.done = true;
+                    return Ok(0);
+                }
+                self.remaining_in_chunk -= n;
+                if self.remaining_in_chunk == 0 {
+                    self.need_crlf = true;
+                }
+                return Ok(n);
+            }
+
+            if self.need_crlf {
+                let mut crlf = [0u8; 2];
+                self.reader.read_exact(&mut crlf)?;
+                self.need_crlf = false;
+            }
+
+            let mut size_line = String::new();
+            let n = self.reader.read_line(&mut size_line)?;
+            if n == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+            let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
+            let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("bad chunk size: {e}"))
+            })?;
+            if chunk_size == 0 {
+                loop {
+                    let mut trailer = String::new();
+                    if self.reader.read_line(&mut trailer)? == 0 || trailer.trim().is_empty() {
+                        break;
+                    }
+                }
+                self.done = true;
+                return Ok(0);
+            }
+            self.remaining_in_chunk = chunk_size;
+        }
+    }
+}
+
+/// Result of peeking the initial SSE event(s) of a `200 text/event-stream` upstream response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SsePeekOutcome {
+    /// An early `response.failed` / `error` SSE event reported context-length overflow.
+    OverflowDetected,
+    /// Normal stream; flush `buffered` bytes and continue zero-buffer streaming.
+    Forward(Vec<u8>),
+}
+
+/// Peeks initial SSE event(s) up to `max_bytes` before any bytes are written to the client.
+///
+/// If an early `response.failed` or `error` event reports context-length / token-limit overflow,
+/// returns `SsePeekOutcome::OverflowDetected` so the proxy can abort the stream and retry once.
+/// As soon as a non-lifecycle content event arrives, returns `SsePeekOutcome::Forward(buffered)`
+/// immediately so streaming continues without further buffering.
+pub fn peek_sse_for_overflow<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<SsePeekOutcome> {
+    let mut buffered = Vec::new();
+    let mut events_seen = 0usize;
+
+    while events_seen < MAX_SSE_PEEK_EVENTS && buffered.len() < max_bytes {
+        let event_start = buffered.len();
+        let mut saw_any_line = false;
+
+        loop {
+            if buffered.len() >= max_bytes {
+                break;
+            }
+            let mut line = Vec::new();
+            let n = reader.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            saw_any_line = true;
+            buffered.extend_from_slice(&line);
+            if line == b"\n" || line == b"\r\n" {
+                break;
+            }
+        }
+
+        if !saw_any_line {
+            break;
+        }
+        events_seen += 1;
+
+        let event_slice = &buffered[event_start..];
+        if is_sse_overflow_event(event_slice) {
+            return Ok(SsePeekOutcome::OverflowDetected);
+        }
+        if !is_sse_preamble_event(event_slice) {
+            break;
+        }
+    }
+
+    Ok(SsePeekOutcome::Forward(buffered))
+}
+
+/// Flushes response headers + peeked SSE bytes, then streams the rest of `remaining` zero-buffer.
+pub fn stream_sse_after_peek<R: Read>(
+    client: &mut TcpStream,
+    head: &HttpResponseHead,
+    buffered: &[u8],
+    remaining: &mut R,
+) -> io::Result<()> {
+    let use_chunked = head.is_chunked();
+    write_streaming_response_head(client, head, use_chunked)?;
+
+    if !buffered.is_empty() {
+        write_stream_slice(client, buffered, use_chunked)?;
+    }
+
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = remaining.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        write_stream_slice(client, &buf[..n], use_chunked)?;
+    }
+
+    if use_chunked {
+        client.write_all(b"0\r\n\r\n")?;
+        client.flush()?;
+    }
+    Ok(())
+}
+
+fn write_stream_slice(client: &mut TcpStream, data: &[u8], use_chunked: bool) -> io::Result<()> {
+    if use_chunked {
+        client.write_all(format!("{:x}\r\n", data.len()).as_bytes())?;
+        client.write_all(data)?;
+        client.write_all(b"\r\n")?;
+    } else {
+        client.write_all(data)?;
+    }
+    client.flush()
+}
+
+fn is_sse_overflow_event(event_bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(event_bytes);
+    let mut event_name: Option<&str> = None;
+    let mut data_joined = String::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("event:") {
+            event_name = Some(rest.trim());
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            if !data_joined.is_empty() {
+                data_joined.push('\n');
+            }
+            data_joined.push_str(rest.trim());
+        }
+    }
+
+    let is_failure_event = matches!(event_name, Some("response.failed" | "error"))
+        || serde_json::from_str::<serde_json::Value>(&data_joined)
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.get("type").and_then(|t| t.as_str()),
+                    Some("response.failed" | "error")
+                ) || v.get("error").is_some()
+            });
+
+    is_failure_event && is_overflow_message(event_bytes)
+}
+
+fn is_sse_preamble_event(event_bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(event_bytes);
+    let mut event_name: Option<&str> = None;
+    let mut data_joined = String::new();
+    let mut has_non_comment = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        has_non_comment = true;
+        if let Some(rest) = line.strip_prefix("event:") {
+            event_name = Some(rest.trim());
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            if !data_joined.is_empty() {
+                data_joined.push('\n');
+            }
+            data_joined.push_str(rest.trim());
+        }
+    }
+
+    if !has_non_comment {
+        return true;
+    }
+
+    if matches!(
+        event_name,
+        Some("response.created" | "response.in_progress")
+    ) {
+        return true;
+    }
+
+    serde_json::from_str::<serde_json::Value>(&data_joined)
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.get("type").and_then(|t| t.as_str()),
+                Some("response.created" | "response.in_progress")
+            )
+        })
 }
 
 fn read_headers<R: BufRead>(reader: &mut R) -> io::Result<Vec<(String, String)>> {

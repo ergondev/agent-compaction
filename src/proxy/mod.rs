@@ -1,13 +1,16 @@
 pub mod http;
 pub mod prefix_cache;
 
-use std::io::{self, BufReader};
+use std::fs;
+use std::io::{self, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use rustls::ClientConfig;
 use serde_json::Value;
 
 use crate::adapters::{WireFormat, detect_format, resolve_adapter};
@@ -17,10 +20,13 @@ use crate::engine::{
 };
 use crate::hooks::{CompactionTrigger, HookDiscoveryConfig, HookRunner, ProviderKind, SkillRef};
 use crate::reload::StateStore;
-use crate::scoring::SalienceCompactionStrategy;
+use crate::scoring::{SalienceCompactionStrategy, SalienceConfig, ScorerConfig};
 use crate::telemetry::TelemetrySink;
 
-pub use http::{DEFAULT_MAX_COMPACT_BYTES, UpstreamUrl, is_overflow_error};
+pub use http::{
+    DEFAULT_MAX_COMPACT_BYTES, MAX_SSE_PEEK_BYTES, UpstreamStream, UpstreamUrl,
+    build_tls_client_config, is_overflow_error, is_overflow_message,
+};
 pub use prefix_cache::{PrefixCache, PrefixSnapshot, fingerprint_messages};
 
 /// Default token threshold at which the proxy triggers automatic compaction.
@@ -32,14 +38,106 @@ pub const DEFAULT_TARGET_TOKENS: u64 = 120_000;
 /// Default bounded inline wait ceiling in milliseconds before failing open.
 pub const DEFAULT_INLINE_WAIT_MS: u64 = 6_000;
 
+static PORT_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Factory creating a primary `CompactionStrategy` per compaction attempt.
 pub type StrategyFactory = Arc<dyn Fn() -> Box<dyn CompactionStrategy> + Send + Sync>;
+
+/// Prefix-based upstream routing rule (`--route <prefix>=<upstream_url>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteRule {
+    pub prefix: String,
+    pub upstream: UpstreamUrl,
+}
+
+impl RouteRule {
+    /// Parses `<prefix>=<upstream_url>`, normalizing trailing slashes on `prefix`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let Some((raw_prefix, raw_url)) = raw.split_once('=') else {
+            return Err(format!(
+                "invalid --route '{raw}': expected '<prefix>=<upstream_url>'"
+            ));
+        };
+        let trimmed_prefix = raw_prefix.trim();
+        if !trimmed_prefix.starts_with('/') {
+            return Err(format!(
+                "invalid --route prefix '{trimmed_prefix}': prefix must start with '/'"
+            ));
+        }
+        let normalized = trimmed_prefix.trim_end_matches('/');
+        let prefix = if normalized.is_empty() {
+            "/".to_owned()
+        } else {
+            normalized.to_owned()
+        };
+        let upstream = UpstreamUrl::parse(raw_url.trim())
+            .map_err(|e| format!("invalid --route upstream in '{raw}': {e}"))?;
+        Ok(Self { prefix, upstream })
+    }
+
+    /// Matches `target` against `self.prefix` (exact prefix, or followed by `/` or `?`).
+    /// Returns the forwarded target with `self.prefix` stripped (retaining leading `/` and query).
+    pub fn match_target(&self, target: &str) -> Option<String> {
+        let (path, query) = match target.find('?') {
+            Some(idx) => (&target[..idx], &target[idx..]),
+            None => (target, ""),
+        };
+
+        if self.prefix == "/" {
+            if path.starts_with('/') {
+                return Some(format!("{path}{query}"));
+            }
+            return None;
+        }
+
+        if path == self.prefix {
+            return Some(format!("/{query}"));
+        }
+
+        if let Some(rest) = path.strip_prefix(&self.prefix)
+            && rest.starts_with('/')
+        {
+            return Some(format!("{rest}{query}"));
+        }
+
+        None
+    }
+}
+
+/// Resolves the best matching upstream and forwarded request target using longest-prefix match,
+/// falling back to `default_upstream` when no route matches.
+pub fn resolve_route<'a>(
+    routes: &'a [RouteRule],
+    default_upstream: Option<&'a UpstreamUrl>,
+    target: &str,
+) -> Option<(&'a UpstreamUrl, String)> {
+    let mut best: Option<(usize, &'a UpstreamUrl, String)> = None;
+    for rule in routes {
+        if let Some(stripped) = rule.match_target(target) {
+            let prefix_len = rule.prefix.len();
+            if best
+                .as_ref()
+                .is_none_or(|(best_len, _, _)| prefix_len > *best_len)
+            {
+                best = Some((prefix_len, &rule.upstream, stripped));
+            }
+        }
+    }
+    if let Some((_, upstream, stripped)) = best {
+        return Some((upstream, stripped));
+    }
+    default_upstream.map(|u| (u, target.to_owned()))
+}
 
 /// Configuration for the loopback HTTP compaction proxy.
 #[derive(Clone)]
 pub struct ProxyConfig {
     pub listen: String,
-    pub upstream: UpstreamUrl,
+    pub upstream: Option<UpstreamUrl>,
+    pub routes: Vec<RouteRule>,
+    pub port_file: Option<PathBuf>,
+    pub ca_cert: Option<PathBuf>,
+    pub scorer_config: Option<ScorerConfig>,
     pub provider: ProviderKind,
     pub threshold_tokens: u64,
     pub target_tokens: u64,
@@ -57,7 +155,11 @@ impl ProxyConfig {
     pub fn new(listen: impl Into<String>, upstream: UpstreamUrl) -> Self {
         Self {
             listen: listen.into(),
-            upstream,
+            upstream: Some(upstream),
+            routes: Vec::new(),
+            port_file: None,
+            ca_cert: None,
+            scorer_config: None,
             provider: ProviderKind::Generic,
             threshold_tokens: DEFAULT_THRESHOLD_TOKENS,
             target_tokens: DEFAULT_TARGET_TOKENS,
@@ -71,6 +173,53 @@ impl ProxyConfig {
             strategy_factory: None,
         }
     }
+
+    pub fn with_routes(listen: impl Into<String>, routes: Vec<RouteRule>) -> Self {
+        Self {
+            listen: listen.into(),
+            upstream: None,
+            routes,
+            port_file: None,
+            ca_cert: None,
+            scorer_config: None,
+            provider: ProviderKind::Generic,
+            threshold_tokens: DEFAULT_THRESHOLD_TOKENS,
+            target_tokens: DEFAULT_TARGET_TOKENS,
+            inline_wait_ms: DEFAULT_INLINE_WAIT_MS,
+            max_compact_bytes: DEFAULT_MAX_COMPACT_BYTES,
+            rehydrate_budget_tokens: None,
+            active_skills: Vec::new(),
+            hook_discovery: HookDiscoveryConfig::default(),
+            telemetry: None,
+            state_store: None,
+            strategy_factory: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.upstream.is_none() && self.routes.is_empty() {
+            return Err(
+                "proxy requires at least one upstream: pass --upstream or at least one --route"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    fn needs_tls(&self) -> bool {
+        self.ca_cert.is_some()
+            || self.upstream.as_ref().is_some_and(|u| u.tls)
+            || self.routes.iter().any(|r| r.upstream.tls)
+            || self.scorer_config.as_ref().is_some_and(|s| {
+                s.ca_cert.is_some()
+                    || s.scorer_url
+                        .as_deref()
+                        .is_some_and(|u| u.starts_with("https://"))
+                    || s.scorer_fallback_url
+                        .as_deref()
+                        .is_some_and(|u| u.starts_with("https://"))
+            })
+    }
 }
 
 /// Live atomic counters exposed by a running proxy instance.
@@ -82,6 +231,8 @@ pub struct ProxyStats {
     pub prefix_cache_hits: AtomicU64,
     pub inline_wait_timeouts: AtomicU64,
     pub overflow_retries: AtomicU64,
+    pub sse_overflow_retries: AtomicU64,
+    pub websocket_rejections: AtomicU64,
 }
 
 /// Snapshot of `ProxyStats` counters.
@@ -93,6 +244,8 @@ pub struct ProxyStatsSnapshot {
     pub prefix_cache_hits: u64,
     pub inline_wait_timeouts: u64,
     pub overflow_retries: u64,
+    pub sse_overflow_retries: u64,
+    pub websocket_rejections: u64,
 }
 
 impl ProxyStats {
@@ -104,12 +257,15 @@ impl ProxyStats {
             prefix_cache_hits: self.prefix_cache_hits.load(Ordering::Relaxed),
             inline_wait_timeouts: self.inline_wait_timeouts.load(Ordering::Relaxed),
             overflow_retries: self.overflow_retries.load(Ordering::Relaxed),
+            sse_overflow_retries: self.sse_overflow_retries.load(Ordering::Relaxed),
+            websocket_rejections: self.websocket_rejections.load(Ordering::Relaxed),
         }
     }
 }
 
 struct ProxyState {
     config: ProxyConfig,
+    tls_config: Option<Arc<ClientConfig>>,
     prefix_cache: Mutex<PrefixCache>,
     stats: ProxyStats,
 }
@@ -157,14 +313,8 @@ pub struct ProxyServer;
 impl ProxyServer {
     /// Binds the listener and spawns the accept loop on a background thread.
     pub fn start(config: ProxyConfig) -> io::Result<ProxyHandle> {
-        let listener = TcpListener::bind(&config.listen)?;
-        let local_addr = listener.local_addr()?;
+        let (listener, local_addr, state) = prepare_listener_and_state(config)?;
         let shutdown = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(ProxyState {
-            config,
-            prefix_cache: Mutex::new(PrefixCache::default()),
-            stats: ProxyStats::default(),
-        });
 
         let accept_shutdown = Arc::clone(&shutdown);
         let accept_state = Arc::clone(&state);
@@ -182,21 +332,85 @@ impl ProxyServer {
 
     /// Binds and serves blocking on the current thread until the listener fails.
     pub fn serve(config: ProxyConfig) -> io::Result<()> {
-        let listener = TcpListener::bind(&config.listen)?;
-        let local_addr = listener.local_addr()?;
-        eprintln!(
-            "agent-compaction proxy listening on http://{local_addr} -> http://{}{}",
-            config.upstream.host_header, config.upstream.base_path
-        );
+        let (listener, local_addr, state) = prepare_listener_and_state(config)?;
+        if let Some(upstream) = &state.config.upstream {
+            eprintln!(
+                "agent-compaction proxy listening on http://{local_addr} -> {} ({} route(s))",
+                upstream.display_base(),
+                state.config.routes.len()
+            );
+        } else {
+            eprintln!(
+                "agent-compaction proxy listening on http://{local_addr} ({} route(s))",
+                state.config.routes.len()
+            );
+        }
         let shutdown = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(ProxyState {
-            config,
-            prefix_cache: Mutex::new(PrefixCache::default()),
-            stats: ProxyStats::default(),
-        });
         run_accept_loop(listener, state, shutdown);
         Ok(())
     }
+}
+
+fn prepare_listener_and_state(
+    config: ProxyConfig,
+) -> io::Result<(TcpListener, SocketAddr, Arc<ProxyState>)> {
+    config
+        .validate()
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+
+    let tls_config = if config.needs_tls() {
+        let ca_path = config.ca_cert.as_deref().or_else(|| {
+            config
+                .scorer_config
+                .as_ref()
+                .and_then(|s| s.ca_cert.as_deref())
+        });
+        let cfg = build_tls_client_config(ca_path)
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+        Some(cfg)
+    } else {
+        None
+    };
+
+    let listener = TcpListener::bind(&config.listen)?;
+    let local_addr = listener.local_addr()?;
+
+    if let Some(port_file) = &config.port_file {
+        write_port_file_atomic(port_file, local_addr.port())?;
+    }
+
+    let state = Arc::new(ProxyState {
+        config,
+        tls_config,
+        prefix_cache: Mutex::new(PrefixCache::default()),
+        stats: ProxyStats::default(),
+    });
+
+    Ok((listener, local_addr, state))
+}
+
+fn write_port_file_atomic(port_file: &Path, port: u16) -> io::Result<()> {
+    let parent = port_file.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        fs::create_dir_all(dir)?;
+    }
+    let file_name = port_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("port");
+    let seq = PORT_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = match parent {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+
+    let mut file = fs::File::create(&tmp_path)?;
+    writeln!(file, "{port}")?;
+    file.sync_all()?;
+    drop(file);
+
+    fs::rename(&tmp_path, port_file)
 }
 
 fn run_accept_loop(listener: TcpListener, state: Arc<ProxyState>, shutdown: Arc<AtomicBool>) {
@@ -257,6 +471,31 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
     };
 
     state.stats.requests_total.fetch_add(1, Ordering::Relaxed);
+
+    // 0. Reject WebSocket upgrades immediately with 426 Upgrade Required.
+    if req.is_websocket_upgrade() {
+        state
+            .stats
+            .websocket_rejections
+            .fetch_add(1, Ordering::Relaxed);
+        http::write_websocket_426(&mut client);
+        return;
+    }
+
+    // 0b. Resolve target upstream via longest-prefix --route matching or default --upstream.
+    let Some((upstream, forward_target)) = resolve_route(
+        &state.config.routes,
+        state.config.upstream.as_ref(),
+        &req.target,
+    ) else {
+        http::write_proxy_error(
+            &mut client,
+            404,
+            "Not Found",
+            &format!("no upstream route matched '{}'", req.target),
+        );
+        return;
+    };
 
     let mut forward_body = req.body.clone();
     let mut wire_ctx = inspect_wire_request(&req, &state);
@@ -343,25 +582,27 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
         }
     }
 
-    // 3. Forward to upstream.
+    // 3. Forward to upstream (HTTP or HTTPS).
     let is_head = req.method.eq_ignore_ascii_case("HEAD");
-    let mut upstream_stream = match TcpStream::connect(state.config.upstream.connect_addr()) {
-        Ok(s) => s,
-        Err(err) => {
-            http::write_proxy_error(
-                &mut client,
-                502,
-                "Bad Gateway",
-                &format!("failed to connect to upstream: {err}"),
-            );
-            return;
-        }
-    };
+    let mut upstream_stream =
+        match UpstreamStream::connect(upstream, state.tls_config.as_ref(), None) {
+            Ok(s) => s,
+            Err(err) => {
+                http::write_proxy_error(
+                    &mut client,
+                    502,
+                    "Bad Gateway",
+                    &format!("failed to connect to upstream: {err}"),
+                );
+                return;
+            }
+        };
 
-    if let Err(err) = http::write_upstream_request(
+    if let Err(err) = http::write_upstream_request_with_target(
         &mut upstream_stream,
-        &state.config.upstream,
+        upstream,
         &req,
+        &forward_target,
         &forward_body,
     ) {
         http::write_proxy_error(
@@ -387,7 +628,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
         }
     };
 
-    // 4. Check for upstream overflow errors (400/413/422) and retry once with deterministic fallback.
+    // 4a. Check for upstream HTTP overflow errors (400/413/422) and retry once.
     if matches!(resp_head.status_code, 400 | 413 | 422)
         && !is_head
         && let Some(ctx) = wire_ctx.as_mut()
@@ -409,65 +650,10 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
             }
         };
 
-        if is_overflow_error(resp_head.status_code, &err_body) {
-            state.stats.overflow_retries.fetch_add(1, Ordering::Relaxed);
-            let adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
-            let current_tokens = ctx
-                .overhead_tokens
-                .saturating_add(adapter.estimate_tokens(&ctx.working_messages));
-            let overflow_target = state
-                .config
-                .target_tokens
-                .min(current_tokens / 2)
-                .saturating_sub(ctx.overhead_tokens)
-                .max(1);
-
-            if let Some(result) = run_compaction_bounded(
-                &state,
-                ctx,
-                CompactionTrigger::Overflow,
-                current_tokens,
-                overflow_target,
-                true,
-            ) {
-                record_telemetry(&state, ctx, CompactionTrigger::Overflow, &result);
-                if result.outcome.modified_context() {
-                    let enc_adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
-                    if let Ok(encoded) =
-                        enc_adapter.encode_payload(ctx.envelope.clone(), result.messages.clone())
-                        && let Ok(retry_body) = serde_json::to_vec(&encoded)
-                    {
-                        update_prefix_cache(
-                            &state,
-                            &ctx.session_id,
-                            ctx.format,
-                            &ctx.original_messages,
-                            result.messages,
-                        );
-                        if let Ok(mut retry_stream) =
-                            TcpStream::connect(state.config.upstream.connect_addr())
-                            && http::write_upstream_request(
-                                &mut retry_stream,
-                                &state.config.upstream,
-                                &req,
-                                &retry_body,
-                            )
-                            .is_ok()
-                        {
-                            let mut retry_reader = BufReader::new(retry_stream);
-                            if let Ok(retry_head) = http::read_response_head(&mut retry_reader) {
-                                let _ = http::stream_response_to_client(
-                                    &mut client,
-                                    &retry_head,
-                                    &mut retry_reader,
-                                    false,
-                                );
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
+        if is_overflow_error(resp_head.status_code, &err_body)
+            && attempt_overflow_retry(&mut client, &state, ctx, upstream, &req, &forward_target)
+        {
+            return;
         }
 
         // Not an overflow error or retry could not proceed: return original error response.
@@ -475,8 +661,183 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
         return;
     }
 
+    // 4b. Check 200 text/event-stream responses for early `response.failed` / overflow SSE events.
+    if resp_head.status_code == 200
+        && resp_head.is_sse()
+        && !is_head
+        && let Some(ctx) = wire_ctx.as_mut()
+    {
+        if resp_head.is_chunked() {
+            let mut decoded_reader = BufReader::new(http::ChunkedDecoder::new(upstream_reader));
+            match http::peek_sse_for_overflow(&mut decoded_reader, MAX_SSE_PEEK_BYTES) {
+                Ok(http::SsePeekOutcome::OverflowDetected) => {
+                    drop(decoded_reader);
+                    state
+                        .stats
+                        .sse_overflow_retries
+                        .fetch_add(1, Ordering::Relaxed);
+                    if !attempt_overflow_retry(
+                        &mut client,
+                        &state,
+                        ctx,
+                        upstream,
+                        &req,
+                        &forward_target,
+                    ) {
+                        http::write_proxy_error(
+                            &mut client,
+                            502,
+                            "Bad Gateway",
+                            "upstream SSE overflow retry failed",
+                        );
+                    }
+                    return;
+                }
+                Ok(http::SsePeekOutcome::Forward(buffered)) => {
+                    let _ = http::stream_sse_after_peek(
+                        &mut client,
+                        &resp_head,
+                        &buffered,
+                        &mut decoded_reader,
+                    );
+                    return;
+                }
+                Err(err) => {
+                    http::write_proxy_error(
+                        &mut client,
+                        502,
+                        "Bad Gateway",
+                        &format!("failed to read upstream SSE stream: {err}"),
+                    );
+                    return;
+                }
+            }
+        } else {
+            match http::peek_sse_for_overflow(&mut upstream_reader, MAX_SSE_PEEK_BYTES) {
+                Ok(http::SsePeekOutcome::OverflowDetected) => {
+                    drop(upstream_reader);
+                    state
+                        .stats
+                        .sse_overflow_retries
+                        .fetch_add(1, Ordering::Relaxed);
+                    if !attempt_overflow_retry(
+                        &mut client,
+                        &state,
+                        ctx,
+                        upstream,
+                        &req,
+                        &forward_target,
+                    ) {
+                        http::write_proxy_error(
+                            &mut client,
+                            502,
+                            "Bad Gateway",
+                            "upstream SSE overflow retry failed",
+                        );
+                    }
+                    return;
+                }
+                Ok(http::SsePeekOutcome::Forward(buffered)) => {
+                    let _ = http::stream_sse_after_peek(
+                        &mut client,
+                        &resp_head,
+                        &buffered,
+                        &mut upstream_reader,
+                    );
+                    return;
+                }
+                Err(err) => {
+                    http::write_proxy_error(
+                        &mut client,
+                        502,
+                        "Bad Gateway",
+                        &format!("failed to read upstream SSE stream: {err}"),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
     // 5. Stream normal / SSE response directly to client.
     let _ = http::stream_response_to_client(&mut client, &resp_head, &mut upstream_reader, is_head);
+}
+
+fn attempt_overflow_retry(
+    client: &mut TcpStream,
+    state: &ProxyState,
+    ctx: &mut ParsedWireContext,
+    upstream: &UpstreamUrl,
+    req: &http::HttpRequest,
+    forward_target: &str,
+) -> bool {
+    state.stats.overflow_retries.fetch_add(1, Ordering::Relaxed);
+    let adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
+    let current_tokens = ctx
+        .overhead_tokens
+        .saturating_add(adapter.estimate_tokens(&ctx.working_messages));
+    let overflow_target = state
+        .config
+        .target_tokens
+        .min(current_tokens / 2)
+        .saturating_sub(ctx.overhead_tokens)
+        .max(1);
+
+    let Some(result) = run_compaction_bounded(
+        state,
+        ctx,
+        CompactionTrigger::Overflow,
+        current_tokens,
+        overflow_target,
+        true,
+    ) else {
+        return false;
+    };
+
+    record_telemetry(state, ctx, CompactionTrigger::Overflow, &result);
+    if !result.outcome.modified_context() {
+        return false;
+    }
+
+    let enc_adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
+    let Ok(encoded) = enc_adapter.encode_payload(ctx.envelope.clone(), result.messages.clone())
+    else {
+        return false;
+    };
+    let Ok(retry_body) = serde_json::to_vec(&encoded) else {
+        return false;
+    };
+
+    update_prefix_cache(
+        state,
+        &ctx.session_id,
+        ctx.format,
+        &ctx.original_messages,
+        result.messages,
+    );
+
+    let Ok(mut retry_stream) = UpstreamStream::connect(upstream, state.tls_config.as_ref(), None)
+    else {
+        return false;
+    };
+    if http::write_upstream_request_with_target(
+        &mut retry_stream,
+        upstream,
+        req,
+        forward_target,
+        &retry_body,
+    )
+    .is_err()
+    {
+        return false;
+    }
+
+    let mut retry_reader = BufReader::new(retry_stream);
+    let Ok(retry_head) = http::read_response_head(&mut retry_reader) else {
+        return false;
+    };
+    let _ = http::stream_response_to_client(client, &retry_head, &mut retry_reader, false);
+    true
 }
 
 fn inspect_wire_request(req: &http::HttpRequest, state: &ProxyState) -> Option<ParsedWireContext> {
@@ -601,6 +962,8 @@ fn run_compaction_bounded(
     let provider = ctx.provider;
     let envelope = ctx.envelope.clone();
     let strategy_factory = state.config.strategy_factory.clone();
+    let scorer_config = state.config.scorer_config.clone();
+    let tls_config = state.tls_config.clone();
     let request = CompactionRequest {
         compaction_id: None,
         session_id: ctx.session_id.clone(),
@@ -631,6 +994,14 @@ fn run_compaction_bounded(
             Box::new(OverflowTriggerStrategy)
         } else if let Some(factory) = strategy_factory {
             factory()
+        } else if let Some(sc) = scorer_config {
+            match sc.build_scorer(tls_config) {
+                Ok(scorer) => Box::new(SalienceCompactionStrategy::new(
+                    scorer,
+                    SalienceConfig::default(),
+                )),
+                Err(_) => Box::new(SalienceCompactionStrategy::default()),
+            }
         } else {
             Box::new(SalienceCompactionStrategy::default())
         };
