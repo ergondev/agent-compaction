@@ -8,16 +8,19 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value};
 
 use crate::adapters::{TranscriptAdapter, WireFormat, resolve_adapter};
-use crate::engine::{CompactionEngine, CompactionRequest};
+use crate::engine::{CompactionEngine, CompactionRequest, DeterministicOverflowFallback};
 use crate::hooks::{
     CompactionOutcome, CompactionTrigger, HOOK_SCHEMA_VERSION_V1, HookDiscoveryConfig, HookEvent,
     HookRunner, PostCompactInput, PreCompactInput, ProviderKind, SkillRef, discover_hooks,
 };
 use crate::proxy::{
     DEFAULT_INLINE_WAIT_MS, DEFAULT_MAX_COMPACT_BYTES, DEFAULT_TARGET_TOKENS,
-    DEFAULT_THRESHOLD_TOKENS, ProxyConfig, ProxyServer, UpstreamUrl,
+    DEFAULT_THRESHOLD_TOKENS, ProxyConfig, ProxyServer, RouteRule, UpstreamUrl,
 };
 use crate::reload::{ReloadOutputFormat, StateStore, build_reload_output, render_reload_text};
+use crate::scoring::{
+    ENV_AGENT_COMPACTION_CA_CERT, SalienceCompactionStrategy, SalienceConfig, ScorerConfig,
+};
 use crate::skills::SkillPinStore;
 use crate::telemetry::TelemetrySink;
 
@@ -91,6 +94,22 @@ pub struct CompactArgs {
     /// Schema identifier for JSONL telemetry events (default `agent-compaction/v1`).
     #[arg(long)]
     pub log_schema: Option<String>,
+
+    /// Optional HTTP/HTTPS salience scorer endpoint URL (or `$AGENT_COMPACTION_SCORER_URL`).
+    #[arg(long)]
+    pub scorer_url: Option<String>,
+
+    /// Optional fallback HTTP/HTTPS salience scorer URL (or `$AGENT_COMPACTION_SCORER_FALLBACK_URL`).
+    #[arg(long)]
+    pub scorer_fallback_url: Option<String>,
+
+    /// HTTP salience scorer timeout in milliseconds (or `$AGENT_COMPACTION_SCORER_TIMEOUT_MS`, default `4000`).
+    #[arg(long)]
+    pub scorer_timeout_ms: Option<u64>,
+
+    /// Optional PEM root CA certificate bundle for HTTPS scorer endpoints (or `$AGENT_COMPACTION_CA_CERT`).
+    #[arg(long)]
+    pub ca_cert: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -99,9 +118,33 @@ pub struct ProxyArgs {
     #[arg(long, default_value = "127.0.0.1:0")]
     pub listen: String,
 
-    /// Upstream HTTP provider API base URL (e.g. `http://127.0.0.1:8080`).
+    /// Default upstream HTTP/HTTPS provider API base URL (optional when `--route` is provided).
     #[arg(long)]
-    pub upstream: String,
+    pub upstream: Option<String>,
+
+    /// Prefix route mapping in `<prefix>=<upstream_url>` form (repeatable, longest-prefix match).
+    #[arg(long = "route")]
+    pub routes: Vec<String>,
+
+    /// Write the bound numeric listen port atomically to this file once ready.
+    #[arg(long)]
+    pub port_file: Option<PathBuf>,
+
+    /// Optional PEM root CA certificate bundle for HTTPS upstreams/scorers (or `$AGENT_COMPACTION_CA_CERT`).
+    #[arg(long)]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Optional HTTP/HTTPS salience scorer endpoint URL (or `$AGENT_COMPACTION_SCORER_URL`).
+    #[arg(long)]
+    pub scorer_url: Option<String>,
+
+    /// Optional fallback HTTP/HTTPS salience scorer URL (or `$AGENT_COMPACTION_SCORER_FALLBACK_URL`).
+    #[arg(long)]
+    pub scorer_fallback_url: Option<String>,
+
+    /// HTTP salience scorer timeout in milliseconds (or `$AGENT_COMPACTION_SCORER_TIMEOUT_MS`, default `4000`).
+    #[arg(long)]
+    pub scorer_timeout_ms: Option<u64>,
 
     /// Default provider identifier when not inferred from wire format.
     #[arg(long, default_value = "generic")]
@@ -287,7 +330,23 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
     let active_skills = parse_skill_args(&args.skills)?;
     let runner = HookRunner::from_config(discovery_cfg);
     let encode_adapter = resolve_adapter(detected_format, args.provider, &decoded.envelope);
-    let engine = CompactionEngine::with_salience_defaults(runner, adapter);
+    let scorer_cfg = ScorerConfig::resolve(
+        args.scorer_url,
+        args.scorer_fallback_url,
+        args.scorer_timeout_ms,
+        args.ca_cert,
+    )?;
+    let scorer = scorer_cfg.build_scorer(None)?;
+    let strategy = Box::new(SalienceCompactionStrategy::new(
+        scorer,
+        SalienceConfig::default(),
+    ));
+    let engine = CompactionEngine::new(
+        runner,
+        adapter,
+        strategy,
+        Some(Box::new(DeterministicOverflowFallback)),
+    );
     let telemetry = TelemetrySink::from_options(args.log_file, args.log_schema);
 
     let session_id = args.session_id;
@@ -353,12 +412,55 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
 }
 
 fn run_proxy(args: ProxyArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<String, String> {
-    let upstream = UpstreamUrl::parse(&args.upstream)?;
+    let upstream = args
+        .upstream
+        .as_deref()
+        .map(UpstreamUrl::parse)
+        .transpose()?;
+    let mut routes = Vec::with_capacity(args.routes.len());
+    for raw in &args.routes {
+        routes.push(RouteRule::parse(raw)?);
+    }
+    if upstream.is_none() && routes.is_empty() {
+        return Err(
+            "proxy requires at least one upstream: pass --upstream or at least one --route"
+                .to_owned(),
+        );
+    }
+
+    let ca_cert = args.ca_cert.or_else(|| {
+        std::env::var(ENV_AGENT_COMPACTION_CA_CERT)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let scorer_cfg = ScorerConfig::resolve(
+        args.scorer_url,
+        args.scorer_fallback_url,
+        args.scorer_timeout_ms,
+        ca_cert.clone(),
+    )?;
+
     let active_skills = parse_skill_args(&args.skills)?;
     let telemetry = TelemetrySink::from_options(args.log_file, args.log_schema).map(Arc::new);
     let state_store = StateStore::resolve(args.state_dir, discovery_cfg.config_dir.as_deref());
 
-    let mut cfg = ProxyConfig::new(args.listen, upstream);
+    let mut cfg = match upstream {
+        Some(u) => {
+            let mut c = ProxyConfig::new(args.listen, u);
+            c.routes = routes;
+            c
+        }
+        None => ProxyConfig::with_routes(args.listen, routes),
+    };
+    cfg.port_file = args.port_file;
+    cfg.ca_cert = ca_cert;
+    cfg.scorer_config = if scorer_cfg.scorer_url.is_some() {
+        Some(scorer_cfg)
+    } else {
+        None
+    };
     cfg.provider = args.provider;
     cfg.threshold_tokens = args.threshold_tokens;
     cfg.target_tokens = args.target_tokens;

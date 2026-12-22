@@ -3,14 +3,38 @@ pub mod groups;
 pub mod strategy;
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::{BufReader, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
+use rustls::ClientConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::engine::CompactionError;
+use crate::proxy::http::{
+    UpstreamStream, UpstreamUrl, build_tls_client_config, read_response_body_bounded,
+    read_response_head,
+};
+
+/// Environment variable configuring the primary HTTP salience scorer endpoint URL.
+pub const ENV_AGENT_COMPACTION_SCORER_URL: &str = "AGENT_COMPACTION_SCORER_URL";
+
+/// Environment variable configuring the fallback HTTP salience scorer endpoint URL.
+pub const ENV_AGENT_COMPACTION_SCORER_FALLBACK_URL: &str = "AGENT_COMPACTION_SCORER_FALLBACK_URL";
+
+/// Environment variable configuring the HTTP salience scorer timeout in milliseconds.
+pub const ENV_AGENT_COMPACTION_SCORER_TIMEOUT_MS: &str = "AGENT_COMPACTION_SCORER_TIMEOUT_MS";
+
+/// Environment variable configuring an optional PEM CA bundle for HTTPS upstreams and scorers.
+pub const ENV_AGENT_COMPACTION_CA_CERT: &str = "AGENT_COMPACTION_CA_CERT";
+
+/// Default timeout in milliseconds for HTTP salience scorer requests.
+pub const DEFAULT_SCORER_TIMEOUT_MS: u64 = 4_000;
+
+/// Maximum response body size accepted from an HTTP salience scorer (2 MiB).
+const MAX_SCORER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 pub use compress::{
     abridge_message, fold_short_narration, truncate_tool_result_preserving_failures,
@@ -187,16 +211,28 @@ fn tokenize_keywords(text: &str) -> Vec<String> {
     words
 }
 
-/// Generic HTTP JSON salience scorer client with zero hardcoded/private defaults.
+/// Generic HTTP/HTTPS JSON salience scorer client with zero hardcoded/private defaults.
 ///
 /// Sends `POST <endpoint_url>` with `ScoreRequest` JSON and expects either:
 /// - `{ "scores": { "<id>": 0.75, ... } }`, or
 /// - `{ "<id>": 0.75, ... }`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpSalienceScorer {
     endpoint_url: String,
     api_key: Option<String>,
     timeout: Duration,
+    tls_config: Option<Arc<ClientConfig>>,
+}
+
+impl std::fmt::Debug for HttpSalienceScorer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpSalienceScorer")
+            .field("endpoint_url", &self.endpoint_url)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("timeout", &self.timeout)
+            .field("has_tls_config", &self.tls_config.is_some())
+            .finish()
+    }
 }
 
 impl HttpSalienceScorer {
@@ -204,7 +240,8 @@ impl HttpSalienceScorer {
         Self {
             endpoint_url: endpoint_url.into(),
             api_key: None,
-            timeout: Duration::from_secs(5),
+            timeout: Duration::from_millis(DEFAULT_SCORER_TIMEOUT_MS),
+            tls_config: None,
         }
     }
 
@@ -218,6 +255,11 @@ impl HttpSalienceScorer {
         self
     }
 
+    pub fn with_tls_config(mut self, tls_config: Arc<ClientConfig>) -> Self {
+        self.tls_config = Some(tls_config);
+        self
+    }
+
     pub fn endpoint_url(&self) -> &str {
         &self.endpoint_url
     }
@@ -225,19 +267,30 @@ impl HttpSalienceScorer {
 
 impl SalienceScorer for HttpSalienceScorer {
     fn score(&self, request: &ScoreRequest) -> Result<HashMap<String, f64>, CompactionError> {
-        let (host_port, path) = parse_http_url(&self.endpoint_url)?;
+        let upstream = UpstreamUrl::parse(&self.endpoint_url)
+            .map_err(|e| CompactionError::StrategyFailed(format!("invalid scorer URL: {e}")))?;
+        let path = if upstream.base_path.is_empty() {
+            "/"
+        } else {
+            upstream.base_path.as_str()
+        };
+
         let body = serde_json::to_vec(request).map_err(|e| {
             CompactionError::StrategyFailed(format!("serialize score request: {e}"))
         })?;
 
-        let mut stream = TcpStream::connect(&host_port).map_err(|e| {
-            CompactionError::StrategyFailed(format!("connect to scorer '{host_port}': {e}"))
-        })?;
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
+        let mut stream =
+            UpstreamStream::connect(&upstream, self.tls_config.as_ref(), Some(self.timeout))
+                .map_err(|e| {
+                    CompactionError::StrategyFailed(format!(
+                        "connect to scorer '{}': {e}",
+                        upstream.connect_addr()
+                    ))
+                })?;
 
         let mut req_head = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            upstream.host_header,
             body.len()
         );
         if let Some(key) = &self.api_key {
@@ -251,31 +304,24 @@ impl SalienceScorer for HttpSalienceScorer {
             .and_then(|_| stream.flush())
             .map_err(|e| CompactionError::StrategyFailed(format!("send scorer request: {e}")))?;
 
-        let mut response_bytes = Vec::new();
-        stream
-            .read_to_end(&mut response_bytes)
+        let mut reader = BufReader::new(stream);
+        let resp_head = read_response_head(&mut reader)
             .map_err(|e| CompactionError::StrategyFailed(format!("read scorer response: {e}")))?;
 
-        let response_str = String::from_utf8_lossy(&response_bytes);
-        let Some((headers, resp_body)) = response_str.split_once("\r\n\r\n") else {
-            return Err(CompactionError::StrategyFailed(
-                "malformed HTTP response from salience scorer".to_owned(),
-            ));
-        };
-
-        let status_line = headers.lines().next().unwrap_or_default();
-        let status_code: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        if !(200..300).contains(&status_code) {
+        if !(200..300).contains(&resp_head.status_code) {
             return Err(CompactionError::StrategyFailed(format!(
-                "salience scorer returned HTTP {status_code}"
+                "salience scorer returned HTTP {}",
+                resp_head.status_code
             )));
         }
 
-        let parsed: Value = serde_json::from_str(resp_body.trim()).map_err(|e| {
+        let resp_body =
+            read_response_body_bounded(&mut reader, &resp_head, MAX_SCORER_RESPONSE_BYTES)
+                .map_err(|e| {
+                    CompactionError::StrategyFailed(format!("read scorer response body: {e}"))
+                })?;
+
+        let parsed: Value = serde_json::from_slice(&resp_body).map_err(|e| {
             CompactionError::StrategyFailed(format!("invalid JSON from salience scorer: {e}"))
         })?;
 
@@ -296,27 +342,154 @@ impl SalienceScorer for HttpSalienceScorer {
     }
 }
 
-fn parse_http_url(url: &str) -> Result<(String, String), CompactionError> {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return Err(CompactionError::StrategyFailed(format!(
-            "unsupported scorer URL scheme (expected http://): {url}"
-        )));
-    };
-    let (authority, path) = match rest.split_once('/') {
-        Some((auth, p)) => (auth, format!("/{p}")),
-        None => (rest, "/".to_owned()),
-    };
-    if authority.is_empty() {
-        return Err(CompactionError::StrategyFailed(
-            "scorer URL missing host".to_owned(),
-        ));
+/// Ordered failover chain of `SalienceScorer` implementations.
+///
+/// Tries each scorer in order and returns the first successful score map. When terminated with
+/// `HeuristicScorer`, this guarantees fail-open scoring on network, HTTP, timeout, or JSON errors.
+pub struct ChainedSalienceScorer {
+    scorers: Vec<Box<dyn SalienceScorer>>,
+}
+
+impl ChainedSalienceScorer {
+    pub fn new(scorers: Vec<Box<dyn SalienceScorer>>) -> Self {
+        Self { scorers }
     }
-    let host_port = if authority.contains(':') {
-        authority.to_owned()
-    } else {
-        format!("{authority}:80")
-    };
-    Ok((host_port, path))
+}
+
+impl SalienceScorer for ChainedSalienceScorer {
+    fn score(&self, request: &ScoreRequest) -> Result<HashMap<String, f64>, CompactionError> {
+        let mut last_err = None;
+        for scorer in &self.scorers {
+            match scorer.score(request) {
+                Ok(scores) => return Ok(scores),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            CompactionError::StrategyFailed("no salience scorers configured".to_owned())
+        }))
+    }
+}
+
+/// Resolved CLI / environment configuration for pluggable HTTP salience scoring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScorerConfig {
+    pub scorer_url: Option<String>,
+    pub scorer_fallback_url: Option<String>,
+    pub timeout_ms: u64,
+    pub ca_cert: Option<PathBuf>,
+}
+
+impl Default for ScorerConfig {
+    fn default() -> Self {
+        Self {
+            scorer_url: None,
+            scorer_fallback_url: None,
+            timeout_ms: DEFAULT_SCORER_TIMEOUT_MS,
+            ca_cert: None,
+        }
+    }
+}
+
+impl ScorerConfig {
+    /// Resolves scorer settings from explicit CLI arguments and environment variables,
+    /// with zero private defaults.
+    pub fn resolve(
+        scorer_url: Option<String>,
+        scorer_fallback_url: Option<String>,
+        timeout_ms: Option<u64>,
+        ca_cert: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let scorer_url = scorer_url
+            .or_else(|| env_non_empty(ENV_AGENT_COMPACTION_SCORER_URL))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let scorer_fallback_url = scorer_fallback_url
+            .or_else(|| env_non_empty(ENV_AGENT_COMPACTION_SCORER_FALLBACK_URL))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let resolved_timeout = match timeout_ms {
+            Some(ms) => ms,
+            None => match env_non_empty(ENV_AGENT_COMPACTION_SCORER_TIMEOUT_MS) {
+                Some(raw) => raw.parse::<u64>().map_err(|e| {
+                    format!("invalid {ENV_AGENT_COMPACTION_SCORER_TIMEOUT_MS} '{raw}': {e}")
+                })?,
+                None => DEFAULT_SCORER_TIMEOUT_MS,
+            },
+        };
+
+        let ca_cert =
+            ca_cert.or_else(|| env_non_empty(ENV_AGENT_COMPACTION_CA_CERT).map(PathBuf::from));
+
+        if let Some(url) = &scorer_url {
+            UpstreamUrl::parse(url).map_err(|e| format!("invalid --scorer-url '{url}': {e}"))?;
+        }
+        if let Some(url) = &scorer_fallback_url {
+            UpstreamUrl::parse(url)
+                .map_err(|e| format!("invalid --scorer-fallback-url '{url}': {e}"))?;
+        }
+
+        Ok(Self {
+            scorer_url,
+            scorer_fallback_url,
+            timeout_ms: resolved_timeout.max(1),
+            ca_cert,
+        })
+    }
+
+    /// Builds a fail-open `SalienceScorer`: primary HTTP scorer (if set) -> fallback HTTP scorer
+    /// (if set) -> local `HeuristicScorer`.
+    pub fn build_scorer(
+        &self,
+        tls_config: Option<Arc<ClientConfig>>,
+    ) -> Result<Box<dyn SalienceScorer>, String> {
+        let Some(primary_url) = &self.scorer_url else {
+            return Ok(Box::new(HeuristicScorer));
+        };
+
+        let needs_tls = primary_url.starts_with("https://")
+            || self
+                .scorer_fallback_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("https://"));
+
+        let resolved_tls = match tls_config {
+            Some(cfg) => Some(cfg),
+            None if needs_tls || self.ca_cert.is_some() => {
+                Some(build_tls_client_config(self.ca_cert.as_deref())?)
+            }
+            None => None,
+        };
+
+        let timeout = Duration::from_millis(self.timeout_ms);
+        let mut chain: Vec<Box<dyn SalienceScorer>> = Vec::new();
+
+        let mut primary = HttpSalienceScorer::new(primary_url.clone()).with_timeout(timeout);
+        if let Some(cfg) = &resolved_tls {
+            primary = primary.with_tls_config(Arc::clone(cfg));
+        }
+        chain.push(Box::new(primary));
+
+        if let Some(fallback_url) = &self.scorer_fallback_url {
+            let mut fallback = HttpSalienceScorer::new(fallback_url.clone()).with_timeout(timeout);
+            if let Some(cfg) = &resolved_tls {
+                fallback = fallback.with_tls_config(Arc::clone(cfg));
+            }
+            chain.push(Box::new(fallback));
+        }
+
+        chain.push(Box::new(HeuristicScorer));
+        Ok(Box::new(ChainedSalienceScorer::new(chain)))
+    }
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
 }
 
 /// Adjusts estimated token counts using real provider usage reports via exponential smoothing.
