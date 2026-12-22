@@ -6,12 +6,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::adapters::{DecodedPayload, WireFormat, estimate_value_tokens};
 use crate::hooks::{
     CompactionOutcome, CompactionTrigger, HOOK_SCHEMA_VERSION_V1, HookEvent, HookRunner,
     PinnedContext, PostCompactInput, PostCompactReport, PreCompactInput, PreCompactReport,
     ProviderKind, RehydrateBlock, SkillRef,
 };
-use crate::skills::estimate_tokens_str;
+use crate::scoring::{SalienceCompactionStrategy, compact_deterministic_overflow};
+use crate::skills::detect_protected_skill_spans;
 
 static COMPACTION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -30,14 +32,56 @@ pub enum CompactionError {
 pub trait WireAdapter: Send + Sync {
     fn provider(&self) -> ProviderKind;
 
+    fn format(&self) -> WireFormat {
+        WireFormat::Generic
+    }
+
     fn decode_messages(&self, raw: Value) -> Result<Vec<Value>, CompactionError>;
 
     fn encode_messages(&self, messages: Vec<Value>) -> Result<Value, CompactionError>;
 
+    /// Decodes a full wire payload while preserving the outer envelope for lossless round-trip.
+    fn decode_payload(&self, raw: Value) -> Result<DecodedPayload, CompactionError> {
+        let envelope = match &raw {
+            Value::Object(obj) => {
+                let mut cloned = obj.clone();
+                if cloned.contains_key("messages") {
+                    cloned.insert("messages".to_owned(), Value::Array(Vec::new()));
+                }
+                Value::Object(cloned)
+            }
+            Value::Array(_) => Value::Array(Vec::new()),
+            _ => Value::Array(Vec::new()),
+        };
+        let messages = self.decode_messages(raw)?;
+        Ok(DecodedPayload {
+            format: self.format(),
+            messages,
+            envelope,
+            overhead_tokens: 0,
+        })
+    }
+
+    /// Re-encodes compacted messages back into the original outer envelope losslessly.
+    fn encode_payload(
+        &self,
+        mut envelope: Value,
+        messages: Vec<Value>,
+    ) -> Result<Value, CompactionError> {
+        match &mut envelope {
+            Value::Object(obj) => {
+                obj.insert("messages".to_owned(), Value::Array(messages));
+                Ok(envelope)
+            }
+            Value::Array(_) => Ok(Value::Array(messages)),
+            _ => self.encode_messages(messages),
+        }
+    }
+
     fn estimate_tokens(&self, messages: &[Value]) -> u64 {
         messages
             .iter()
-            .map(|msg| estimate_tokens_str(&msg.to_string()))
+            .map(crate::adapters::estimate_value_tokens)
             .sum()
     }
 }
@@ -121,20 +165,34 @@ impl CompactionStrategy for TailKeepStrategy {
     }
 }
 
-/// Built-in deterministic overflow fallback that preserves protected messages and trims
-/// oldest unprotected history until within `target_tokens`.
+/// Built-in deterministic overflow fallback that preserves protected messages, active skills,
+/// and atomic tool_use/tool_result pairs while fitting within `target_tokens`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DeterministicOverflowFallback;
 
 impl OverflowFallback for DeterministicOverflowFallback {
     fn fallback(&self, plan: &CompactionPlan<'_>) -> Result<StrategyOutput, CompactionError> {
-        Ok(compact_tail_preserving_protected(plan))
+        Ok(compact_deterministic_overflow(plan, 6, 300))
     }
 }
 
 fn compact_tail_preserving_protected(plan: &CompactionPlan<'_>) -> StrategyOutput {
     let mut keep_indices = BTreeSet::new();
-    let mut used_tokens: u64 = 0;
+    let pinned_messages: Vec<Value> = plan
+        .pinned_context
+        .iter()
+        .map(|pin| {
+            serde_json::json!({
+                "role": "system",
+                "id": pin.id,
+                "content": pin.text,
+                "pinned": true,
+            })
+        })
+        .collect();
+
+    // Account for pinned_context token cost before selecting non-protected tail messages.
+    let mut used_tokens: u64 = pinned_messages.iter().map(estimate_value_tokens).sum();
 
     // Always preserve protected indices and messages carrying protected tool_use IDs.
     for (idx, msg) in plan.messages.iter().enumerate() {
@@ -142,7 +200,7 @@ fn compact_tail_preserving_protected(plan: &CompactionPlan<'_>) -> StrategyOutpu
             || message_matches_protected_tool_id(msg, plan.protect_tool_use_ids)
         {
             keep_indices.insert(idx);
-            used_tokens = used_tokens.saturating_add(estimate_tokens_str(&msg.to_string()));
+            used_tokens = used_tokens.saturating_add(estimate_value_tokens(msg));
         }
     }
 
@@ -151,7 +209,7 @@ fn compact_tail_preserving_protected(plan: &CompactionPlan<'_>) -> StrategyOutpu
         if keep_indices.contains(&idx) {
             continue;
         }
-        let cost = estimate_tokens_str(&msg.to_string());
+        let cost = estimate_value_tokens(msg);
         if used_tokens.saturating_add(cost) <= plan.target_tokens {
             keep_indices.insert(idx);
             used_tokens = used_tokens.saturating_add(cost);
@@ -161,23 +219,13 @@ fn compact_tail_preserving_protected(plan: &CompactionPlan<'_>) -> StrategyOutpu
     let kept_count = keep_indices.len();
     let dropped_count = plan.messages.len().saturating_sub(kept_count);
 
-    let mut messages = Vec::with_capacity(kept_count + plan.pinned_context.len());
-    for pin in plan.pinned_context {
-        messages.push(serde_json::json!({
-            "role": "system",
-            "id": pin.id,
-            "content": pin.text,
-            "pinned": true,
-        }));
-    }
+    let mut messages = Vec::with_capacity(kept_count + pinned_messages.len());
+    messages.extend(pinned_messages);
     for idx in keep_indices {
         messages.push(plan.messages[idx].clone());
     }
 
-    let tokens_after: u64 = messages
-        .iter()
-        .map(|m| estimate_tokens_str(&m.to_string()))
-        .sum();
+    let tokens_after: u64 = messages.iter().map(estimate_value_tokens).sum();
 
     let summary = if dropped_count > 0 {
         Some(format!(
@@ -194,12 +242,46 @@ fn compact_tail_preserving_protected(plan: &CompactionPlan<'_>) -> StrategyOutpu
     }
 }
 
-fn message_matches_protected_tool_id(msg: &Value, protected_ids: &HashSet<String>) -> bool {
+/// Checks whether `msg` references any ID in `protected_ids` using exact ID boundaries.
+/// Never uses raw substring `.contains()` so `toolu_1` cannot match `toolu_123`.
+pub fn message_matches_protected_tool_id(msg: &Value, protected_ids: &HashSet<String>) -> bool {
     if protected_ids.is_empty() {
         return false;
     }
-    let text = msg.to_string();
-    protected_ids.iter().any(|id| text.contains(id))
+    let mut found = false;
+    visit_tool_id_fields(msg, &mut |id| {
+        if protected_ids.contains(id) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Recursively visits exact string values stored under tool-call / tool-result ID keys.
+pub(crate) fn visit_tool_id_fields<F>(value: &Value, visitor: &mut F)
+where
+    F: FnMut(&str),
+{
+    match value {
+        Value::Object(map) => {
+            for (key, val) in map {
+                if matches!(
+                    key.as_str(),
+                    "id" | "tool_use_id" | "tool_call_id" | "call_id" | "toolUseId" | "toolCallId"
+                ) && let Some(s) = val.as_str()
+                {
+                    visitor(s);
+                }
+                visit_tool_id_fields(val, visitor);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                visit_tool_id_fields(item, visitor);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Request passed to `CompactionEngine::compact`.
@@ -277,6 +359,17 @@ impl CompactionEngine {
         )
     }
 
+    /// Creates an engine using the supplied wire adapter, salience compaction strategy,
+    /// and deterministic overflow fallback.
+    pub fn with_salience_defaults(hook_runner: HookRunner, adapter: Box<dyn WireAdapter>) -> Self {
+        Self::new(
+            hook_runner,
+            adapter,
+            Box::new(SalienceCompactionStrategy::default()),
+            Some(Box::new(DeterministicOverflowFallback)),
+        )
+    }
+
     pub fn hook_runner(&self) -> &HookRunner {
         &self.hook_runner
     }
@@ -328,10 +421,16 @@ impl CompactionEngine {
                     None,
                 )
             } else {
-                let protect_indices: BTreeSet<usize> =
+                let mut protect_indices: BTreeSet<usize> =
                     pre_report.protect_indices.iter().copied().collect();
-                let protect_tool_use_ids: HashSet<String> =
+                let mut protect_tool_use_ids: HashSet<String> =
                     pre_report.protect_tool_use_ids.iter().cloned().collect();
+
+                // Unified active-skill protection (0.9.3 parity) across all passes.
+                let skill_protection =
+                    detect_protected_skill_spans(&request.messages, &request.active_skills);
+                protect_indices.extend(skill_protection.protected_indices);
+                protect_tool_use_ids.extend(skill_protection.protected_tool_ids);
 
                 let plan = CompactionPlan {
                     provider: request.provider,
