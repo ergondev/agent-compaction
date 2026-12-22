@@ -6,7 +6,7 @@ Standalone Rust context-compaction engine, loopback HTTP compaction proxy, post-
 
 - **Multi-Provider Wire Adapters**: Auto-detects and losslessly round-trips Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, Gemini (`contents` / `request.contents`), and JSONL transcripts while preserving atomic tool call/result pairs.
 - **Salience Engine & Deterministic Overflow Fallback**: Scores older turns, protects active `SKILL.md` spans and mutating tool calls, preserves error lines when truncating tool outputs, folds short narration, and falls back deterministically under hard overflow.
-- **Loopback HTTP Compaction Proxy**: Forwards requests and streams SSE responses transparently, compacts payloads above a token threshold, splices cached compacted prefixes across consecutive turns, enforces a bounded inline wait ceiling (failing open on timeout), and retries once on upstream context-overflow errors (`400`/`413`/`422`).
+- **Loopback HTTP/HTTPS Compaction Proxy**: Forwards requests over HTTP or pure-Rust TLS (`rustls` + WebPKI roots + optional `--ca-cert`), maps multiple `--route <prefix>=<upstream>` targets with longest-prefix stripping, writes `--port-file` atomically on bind, rejects WebSocket upgrades with `426 Upgrade Required` for clean HTTP SSE fallback, compacts payloads above a token threshold, splices cached compacted prefixes across consecutive turns, enforces a bounded inline wait ceiling (failing open on timeout), and retries once on upstream context-overflow errors (`400`/`413`/`422` or early SSE `response.failed`).
 - **Post-Compact Skill Reload & `STATE_CONTEXT`**: Persists per-session pinned skills and `STATE_CONTEXT` JSON, reads `SKILL.md` files safely with UTF-8 and size bounds, and formats budget-capped `<reloaded_skill>` blocks as plain text or `PostCompactOutput` JSON.
 - **Layered Hook Contract (`v1`)**: Runs `PreCompact` and `PostCompact` hooks in lexicographical order with bounded timeouts, fail-open semantics, and per-hook `metadata` isolation.
 - **Structured JSONL Telemetry**: Optional append-only JSONL event sink recording every compaction attempt with configurable schema version.
@@ -33,23 +33,37 @@ agent-compaction compact \
   --model sonnet \
   --trigger auto \
   --target-tokens 120000 \
+  --scorer-url https://scorer.example.com/score \
+  --scorer-fallback-url http://127.0.0.1:9100/score \
+  --scorer-timeout-ms 4000 \
   --skill my-skill=/path/to/SKILL.md \
   --stats
 ```
 
 ### `proxy`
 
-Start the loopback HTTP compaction proxy in front of an upstream HTTP endpoint:
+Start the loopback compaction proxy in front of one or more HTTP/HTTPS upstream endpoints:
 
 ```bash
 agent-compaction proxy \
-  --listen 127.0.0.1:8787 \
-  --upstream http://127.0.0.1:9000 \
+  --listen 127.0.0.1:0 \
+  --port-file ./proxy.port \
+  --route /v1=https://api.example.com \
+  --route /google=https://generativelanguage.googleapis.com \
+  --upstream https://api.example.com \
+  --ca-cert /path/to/custom-ca.pem \
+  --scorer-url https://scorer.example.com/score \
+  --scorer-fallback-url http://127.0.0.1:9100/score \
   --threshold-tokens 200000 \
   --target-tokens 120000 \
   --inline-wait-ms 6000 \
   --log-file ./compaction.jsonl
 ```
+
+- **Multi-route mapping**: Repeatable `--route <prefix>=<upstream_url>` rules match by longest path prefix (exact prefix or followed by `/` or `?`), strip the matched prefix while preserving `/` and query strings, and fall back to `--upstream` if configured (otherwise returning `404 Not Found`). At least one `--route` or `--upstream` is required.
+- **Readiness**: `--port-file <path>` writes the bound numeric port atomically once the listener is accepting connections.
+- **HTTPS upstreams & custom CAs**: Both `http://` and `https://` upstreams (and scorer endpoints) are supported natively via `rustls` and Mozilla WebPKI roots; pass `--ca-cert <path>` (or `AGENT_COMPACTION_CA_CERT`) to add a custom PEM root CA bundle without weakening default verification.
+- **WebSocket `426` & SSE overflow retry**: Requests carrying `Upgrade: websocket` and `Connection: upgrade` receive an immediate `426 Upgrade Required` response so clients fall back cleanly to HTTP SSE. On `200 text/event-stream` responses, early `response.failed` / error events indicating context-length overflow abort the stream and trigger a single deterministic overflow fallback retry transparently.
 
 ### `reload`
 
@@ -111,6 +125,10 @@ Hooks are discovered from `$AGENT_COMPACTION_HOOKS` (inline JSON or path to a JS
 | `AGENT_COMPACTION_STATE_DIR` | Directory for per-session pinned skills and `STATE_CONTEXT` persistence |
 | `AGENT_COMPACTION_LOG` | Path to append-only structured JSONL telemetry log file |
 | `AGENT_COMPACTION_LOG_SCHEMA` | Schema identifier written to each JSONL event (default `agent-compaction/v1`, e.g. `t3.compaction/v1`) |
+| `AGENT_COMPACTION_CA_CERT` | Optional PEM root CA bundle added to TLS verification for HTTPS upstreams and scorers |
+| `AGENT_COMPACTION_SCORER_URL` | Optional primary HTTP/HTTPS salience scorer endpoint URL |
+| `AGENT_COMPACTION_SCORER_FALLBACK_URL` | Optional secondary HTTP/HTTPS salience scorer endpoint URL used on primary failure |
+| `AGENT_COMPACTION_SCORER_TIMEOUT_MS` | Timeout in milliseconds for HTTP salience scorer calls (default `4000`) |
 
 ## Development
 

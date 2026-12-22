@@ -159,7 +159,7 @@ fn cli_subcommands_execute_cleanly() {
     .expect("proxy cli parse");
     match proxy_cli.command {
         agent_compaction::cli::Commands::Proxy(args) => {
-            assert_eq!(args.upstream, "http://127.0.0.1:9999");
+            assert_eq!(args.upstream.as_deref(), Some("http://127.0.0.1:9999"));
             assert_eq!(args.threshold_tokens, 50_000);
             assert_eq!(args.target_tokens, 30_000);
             assert_eq!(args.inline_wait_ms, 2_500);
