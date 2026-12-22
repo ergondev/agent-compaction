@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value};
 
-use crate::engine::{CompactionEngine, CompactionRequest, GenericWireAdapter, WireAdapter};
+use crate::adapters::{TranscriptAdapter, WireFormat, resolve_adapter};
+use crate::engine::{CompactionEngine, CompactionRequest};
 use crate::hooks::{
     CompactionOutcome, CompactionTrigger, HOOK_SCHEMA_VERSION_V1, HookDiscoveryConfig, HookEvent,
     HookRunner, PostCompactInput, PreCompactInput, ProviderKind, SkillRef, discover_hooks,
@@ -39,9 +40,13 @@ pub enum Commands {
 
 #[derive(Debug, Args)]
 pub struct CompactArgs {
-    /// Path to a JSON transcript (array of messages or object with `messages`). Reads stdin if omitted.
+    /// Path to a JSON or JSONL payload. Reads stdin if omitted.
     #[arg(short, long)]
     pub input: Option<PathBuf>,
+
+    /// Wire format of the input payload (`auto` detects format automatically).
+    #[arg(long, default_value = "auto")]
+    pub format: WireFormat,
 
     #[arg(long, default_value = "generic")]
     pub provider: ProviderKind,
@@ -67,6 +72,10 @@ pub struct CompactArgs {
     /// Active skill pin in `name=path` form (repeatable).
     #[arg(long = "skill")]
     pub skills: Vec<String>,
+
+    /// Include compaction statistics alongside the compacted payload in the JSON output.
+    #[arg(long)]
+    pub stats: bool,
 }
 
 #[derive(Debug, Args)]
@@ -159,16 +168,31 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
         }
     };
 
-    let raw_json: Value =
-        serde_json::from_str(&raw_text).map_err(|e| format!("invalid input JSON: {e}"))?;
-    let adapter = GenericWireAdapter::new(args.provider);
-    let messages = adapter
-        .decode_messages(raw_json)
+    let raw_json: Value = match serde_json::from_str(&raw_text) {
+        Ok(val) => val,
+        Err(json_err) => {
+            if matches!(args.format, WireFormat::Transcript | WireFormat::Auto) {
+                match TranscriptAdapter::decode_jsonl(&raw_text) {
+                    Ok(items) if !items.is_empty() => Value::Array(items),
+                    _ => return Err(format!("invalid input JSON: {json_err}")),
+                }
+            } else {
+                return Err(format!("invalid input JSON: {json_err}"));
+            }
+        }
+    };
+
+    let adapter = resolve_adapter(args.format, args.provider, &raw_json);
+    let detected_format = adapter.format();
+    let decoded = adapter
+        .decode_payload(raw_json)
         .map_err(|e| e.to_string())?;
+    let effective_target = args.target_tokens.saturating_sub(decoded.overhead_tokens);
 
     let active_skills = parse_skill_args(&args.skills)?;
     let runner = HookRunner::from_config(discovery_cfg);
-    let engine = CompactionEngine::with_defaults(runner, args.provider);
+    let encode_adapter = resolve_adapter(detected_format, args.provider, &decoded.envelope);
+    let engine = CompactionEngine::with_salience_defaults(runner, adapter);
 
     let result = engine.compact(CompactionRequest {
         compaction_id: None,
@@ -181,7 +205,7 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
         model: args.model,
         trigger: args.trigger,
         tokens_before: args.tokens_before,
-        target_tokens: args.target_tokens,
+        target_tokens: effective_target,
         cwd: std::env::current_dir()
             .ok()
             .map(|p| p.display().to_string()),
@@ -189,10 +213,35 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
         issue_ids: Vec::new(),
         active_skills,
         rehydrate_budget_tokens: args.rehydrate_budget_tokens,
-        messages,
+        messages: decoded.messages,
     });
 
-    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
+    let compacted_payload = encode_adapter
+        .encode_payload(decoded.envelope, result.messages)
+        .map_err(|e| e.to_string())?;
+
+    if args.stats {
+        let output = serde_json::json!({
+            "format": detected_format.as_str(),
+            "outcome": result.outcome,
+            "stats": {
+                "compaction_id": result.compaction_id,
+                "outcome": result.outcome,
+                "reason": result.reason,
+                "tokens_before": result.tokens_before,
+                "tokens_after": result.tokens_after,
+                "overhead_tokens": decoded.overhead_tokens,
+                "duration_ms": result.duration_ms,
+                "compacted_summary": result.compacted_summary,
+                "rehydrate_blocks": result.rehydrate_blocks,
+                "reload_skills": result.reload_skills,
+            },
+            "payload": compacted_payload,
+        });
+        serde_json::to_string_pretty(&output).map_err(|e| e.to_string())
+    } else {
+        serde_json::to_string_pretty(&compacted_payload).map_err(|e| e.to_string())
+    }
 }
 
 fn run_proxy(args: ProxyArgs) -> Result<String, String> {
