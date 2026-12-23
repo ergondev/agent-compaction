@@ -130,6 +130,11 @@ impl TelemetrySink {
 
     /// Appends a single JSONL telemetry record to disk.
     pub fn record(&self, event: &CompactionTelemetryEvent) -> io::Result<()> {
+        self.record_serializable(event)
+    }
+
+    /// Appends any JSON-serializable telemetry event as a single JSONL line.
+    pub fn record_serializable<T: Serialize>(&self, event: &T) -> io::Result<()> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()

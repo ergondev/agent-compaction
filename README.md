@@ -7,7 +7,8 @@ Standalone Rust context-compaction engine, loopback HTTP compaction proxy, post-
 - **Multi-Provider Wire Adapters**: Auto-detects and losslessly round-trips Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, Gemini (`contents` / `request.contents`), and JSONL transcripts while preserving atomic tool call/result pairs.
 - **Salience Engine & Deterministic Overflow Fallback**: Scores older turns, protects active `SKILL.md` spans and mutating tool calls, preserves error lines when truncating tool outputs, folds short narration, and falls back deterministically under hard overflow.
 - **Loopback HTTP/HTTPS Compaction Proxy**: Forwards requests over HTTP or pure-Rust TLS (`rustls` + WebPKI roots + optional `--ca-cert`), maps multiple `--route <prefix>=<upstream>` targets with longest-prefix stripping, writes `--port-file` atomically on bind, rejects WebSocket upgrades with `426 Upgrade Required` for clean HTTP SSE fallback, compacts payloads above a token threshold, splices cached compacted prefixes across consecutive turns, enforces a bounded inline wait ceiling (failing open on timeout), and retries once on upstream context-overflow errors (`400`/`413`/`422` or early SSE `response.failed`).
-- **Post-Compact Skill Reload & `STATE_CONTEXT`**: Persists per-session pinned skills and `STATE_CONTEXT` JSON, reads `SKILL.md` files safely with UTF-8 and size bounds, and formats budget-capped `<reloaded_skill>` blocks as plain text or `PostCompactOutput` JSON.
+- **Post-Compact Skill Reload & `STATE_CONTEXT`**: Persists per-session pinned skills and `STATE_CONTEXT` JSON, tracks accessed `SKILL.md` files automatically from tool-use hook stdin (`reload track-stdin`), reads `SKILL.md` files safely with UTF-8 and size bounds, and formats budget-capped `<reloaded_skill>` blocks as plain text, `PostCompactOutput` JSON, or provider-native hook envelopes (`claude`, `gemini`, `agy`).
+- **Native `pre-compact` / `salience` Hook Runner**: Scores recent transcript turns (JSONL, JSON `messages`/`contents`, or inline stdin) with optional HTTP salience scoring and deterministic local fallback, preserves pinned skills and `hooks.d/pre-compact/` drop-in instructions, supports byte-step gating for `agy`, and emits provider-native hook envelopes (`claude`, `codex`, `gemini`, `agy`, `json`).
 - **Layered Hook Contract (`v1`)**: Runs `PreCompact` and `PostCompact` hooks in lexicographical order with bounded timeouts, fail-open semantics, and per-hook `metadata` isolation.
 - **Structured JSONL Telemetry**: Optional append-only JSONL event sink recording every compaction attempt with configurable schema version.
 
@@ -38,6 +39,28 @@ agent-compaction compact \
   --scorer-timeout-ms 4000 \
   --skill my-skill=/path/to/SKILL.md \
   --stats
+```
+
+### `pre-compact` (alias: `salience`)
+
+Score recent transcript turns and emit pre-compaction salience highlights, pinned skills, and `hooks.d/pre-compact/` instructions for native provider hooks (failing open with exit `0` on bad input or missing transcripts):
+
+```bash
+# Direct transcript file (plain text or structured JSON)
+agent-compaction pre-compact --transcript ./session.jsonl --top 12 --threshold 0.55 --format default
+agent-compaction salience --transcript ./session.jsonl --format json
+
+# Claude Code PreCompact hook (reads transcript_path + session_id from stdin)
+agent-compaction pre-compact --format claude
+
+# Codex pre-compaction hook
+agent-compaction pre-compact --format codex
+
+# Gemini CLI PreCompress hook (emits systemMessage + hookSpecificOutput)
+agent-compaction pre-compact --format gemini
+
+# Antigravity (agy) hook with byte-step gating (default 400000 min / 150000 step)
+agent-compaction pre-compact --format agy --min-bytes 400000 --step-bytes 150000
 ```
 
 ### `proxy`
@@ -79,9 +102,18 @@ agent-compaction reload unpin --state-dir ./state --session-id s1 my-skill
 agent-compaction reload set-state --state-dir ./state --session-id s1 --json '{"task":"phase3"}'
 agent-compaction reload get-state --state-dir ./state --session-id s1
 
-# Emit PostCompactOutput JSON (default) or raw <reloaded_skill> text blocks
+# Emit PostCompactOutput JSON (default), raw text, or provider-native hook envelopes
 agent-compaction reload --state-dir ./state --session-id s1 --budget-tokens 4000 --format json
 agent-compaction reload --state-dir ./state --session-id s1 --budget-tokens 4000 --format text
+agent-compaction reload --hook-stdin --only-on-compact --format claude
+agent-compaction reload --hook-stdin --only-on-compact --format gemini
+agent-compaction reload --hook-stdin --format agy
+
+# Automatically track SKILL.md reads and Skill tool calls from tool-use hook stdin
+agent-compaction reload track-stdin --format default   # Claude / Codex / OpenCode
+agent-compaction reload track-stdin --format gemini    # Gemini CLI AfterTool
+agent-compaction reload track-stdin --format agy       # Antigravity (agy) PostToolUse
+agent-compaction reload track-stdin --format json      # JSON summary or {}
 ```
 
 To use `agent-compaction reload` directly as a drop-in hook in `<config_dir>/hooks.d/post-compact/`, wrap it in an executable script invoking `agent-compaction reload --hook-stdin --format json`.
@@ -129,6 +161,8 @@ Hooks are discovered from `$AGENT_COMPACTION_HOOKS` (inline JSON or path to a JS
 | `AGENT_COMPACTION_SCORER_URL` | Optional primary HTTP/HTTPS salience scorer endpoint URL |
 | `AGENT_COMPACTION_SCORER_FALLBACK_URL` | Optional secondary HTTP/HTTPS salience scorer endpoint URL used on primary failure |
 | `AGENT_COMPACTION_SCORER_TIMEOUT_MS` | Timeout in milliseconds for HTTP salience scorer calls (default `4000`) |
+| `AGENT_COMPACTION_AGY_MIN_BYTES` | Minimum transcript byte size before `pre-compact --format agy` fires (default `400000`) |
+| `AGENT_COMPACTION_AGY_STEP_BYTES` | Byte growth step between subsequent `pre-compact --format agy` runs (default `150000`) |
 
 ## Development
 

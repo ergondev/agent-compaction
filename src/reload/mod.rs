@@ -1,7 +1,7 @@
 use std::env;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::ValueEnum;
@@ -29,6 +29,36 @@ pub enum ReloadOutputFormat {
     Json,
     /// Emit raw `<reloaded_skill>` (and optional `<state_context>`) text blocks.
     Text,
+    /// Emit Claude Code `SessionStart` hook JSON envelope (`{}` when empty).
+    Claude,
+    /// Emit Gemini CLI `SessionStart` hook JSON envelope (`{}` when empty).
+    Gemini,
+    /// Emit Antigravity (`agy`) `injectSteps` hook JSON envelope (`{}` when empty).
+    Agy,
+}
+
+/// Output format for `agent-compaction reload track-stdin`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum TrackStdinFormat {
+    /// Emit empty string (suitable for Claude, Codex, and OpenCode hooks).
+    #[default]
+    Default,
+    /// Emit `{}` JSON (suitable for Gemini CLI `AfterTool` hooks).
+    Gemini,
+    /// Emit `{}` JSON (suitable for Antigravity `agy` `PostToolUse` hooks).
+    Agy,
+    /// Emit JSON summary when skills are pinned, or `{}` on no-op/fail-open.
+    Json,
+}
+
+/// Persisted transcript byte watermark for `agy` byte-step pre-compact gating.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptWatermark {
+    pub session_id: String,
+    pub transcript_path: String,
+    pub last_bytes: u64,
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 /// Errors produced by reload state persistence or skill file loading.
@@ -233,6 +263,62 @@ impl StateStore {
     pub fn get_state_context(&self, session_id: &str) -> Result<Option<Value>, ReloadError> {
         Ok(self.load_session(session_id)?.state_context)
     }
+
+    /// Computes the sanitized watermark file path for `session_id`.
+    pub fn watermark_file_path(&self, session_id: &str) -> PathBuf {
+        let safe = sanitize_session_id(session_id);
+        self.root_dir
+            .join("watermarks")
+            .join(format!("{safe}.json"))
+    }
+
+    /// Loads a persisted transcript byte watermark for `session_id`, if present.
+    pub fn load_watermark(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<TranscriptWatermark>, ReloadError> {
+        let path = self.watermark_file_path(session_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&path).map_err(|source| ReloadError::Read {
+            path: path.display().to_string(),
+            source,
+        })?;
+        let parsed: TranscriptWatermark = serde_json::from_str(&raw)?;
+        Ok(Some(parsed))
+    }
+
+    /// Atomically persists a transcript byte watermark for `session_id`.
+    pub fn save_watermark(&self, watermark: &TranscriptWatermark) -> Result<(), ReloadError> {
+        let dir = self.root_dir.join("watermarks");
+        fs::create_dir_all(&dir).map_err(|source| ReloadError::Write {
+            path: dir.display().to_string(),
+            source,
+        })?;
+
+        let target = self.watermark_file_path(&watermark.session_id);
+        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_name = format!(
+            ".{}.tmp.{pid}.{seq}",
+            sanitize_session_id(&watermark.session_id)
+        );
+        let tmp_path = dir.join(tmp_name);
+
+        let body = serde_json::to_string_pretty(watermark)?;
+        fs::write(&tmp_path, body).map_err(|source| ReloadError::Write {
+            path: tmp_path.display().to_string(),
+            source,
+        })?;
+        fs::rename(&tmp_path, &target).map_err(|source| {
+            let _ = fs::remove_file(&tmp_path);
+            ReloadError::Write {
+                path: target.display().to_string(),
+                source,
+            }
+        })
+    }
 }
 
 /// Sanitizes a session or thread identifier into a safe filename stem without path separators.
@@ -399,8 +485,368 @@ pub fn render_reload_text(output: &PostCompactOutput) -> String {
         .join("\n\n")
 }
 
+/// Returns the empty fail-open output string for a given `ReloadOutputFormat`.
+pub fn empty_reload_output(format: ReloadOutputFormat) -> String {
+    match format {
+        ReloadOutputFormat::Text => String::new(),
+        ReloadOutputFormat::Json
+        | ReloadOutputFormat::Claude
+        | ReloadOutputFormat::Gemini
+        | ReloadOutputFormat::Agy => "{}".to_owned(),
+    }
+}
+
+/// Renders a `PostCompactOutput` in the requested provider-native or generic format.
+pub fn render_reload_output(
+    output: &PostCompactOutput,
+    format: ReloadOutputFormat,
+) -> Result<String, String> {
+    match format {
+        ReloadOutputFormat::Json => serde_json::to_string_pretty(output).map_err(|e| e.to_string()),
+        ReloadOutputFormat::Text => Ok(render_reload_text(output)),
+        ReloadOutputFormat::Claude => {
+            let text = render_reload_text(output);
+            if text.trim().is_empty() {
+                return Ok("{}".to_owned());
+            }
+            let envelope = serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": text,
+                }
+            });
+            serde_json::to_string(&envelope).map_err(|e| e.to_string())
+        }
+        ReloadOutputFormat::Gemini => {
+            let text = render_reload_text(output);
+            if text.trim().is_empty() {
+                return Ok("{}".to_owned());
+            }
+            let envelope = serde_json::json!({
+                "systemMessage": text,
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": text,
+                }
+            });
+            serde_json::to_string(&envelope).map_err(|e| e.to_string())
+        }
+        ReloadOutputFormat::Agy => {
+            let text = render_reload_text(output);
+            if text.trim().is_empty() {
+                return Ok("{}".to_owned());
+            }
+            let envelope = serde_json::json!({
+                "injectSteps": [
+                    {
+                        "systemMessage": {
+                            "systemMessage": text,
+                        }
+                    }
+                ]
+            });
+            serde_json::to_string(&envelope).map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Extracts a session or conversation identifier from arbitrary provider hook JSON.
+pub fn extract_session_id_from_json(value: &Value) -> Option<String> {
+    let obj = value.as_object()?;
+    for key in [
+        "thread_id",
+        "threadId",
+        "session_id",
+        "sessionId",
+        "conversation_id",
+        "conversationId",
+    ] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Returns true if a hook stdin JSON payload indicates a compaction event.
+pub fn is_compaction_trigger_json(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if let Some(event) = obj.get("event").and_then(Value::as_str) {
+        let lower = event.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "post_compact" | "post-compact" | "pre_compact" | "pre-compact" | "pre_compress"
+        ) {
+            return true;
+        }
+    }
+    for key in ["source", "trigger", "reason"] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            let lower = raw.trim().to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "compact"
+                    | "compaction"
+                    | "post_compact"
+                    | "post-compact"
+                    | "auto_compact"
+                    | "auto-compact"
+                    | "manual_compact"
+                    | "manual-compact"
+                    | "pre_compress"
+                    | "pre-compress"
+                    | "compress"
+                    | "compression"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns the fail-open empty output for `reload track-stdin`.
+pub fn empty_track_stdin_output(format: TrackStdinFormat) -> String {
+    match format {
+        TrackStdinFormat::Default => String::new(),
+        TrackStdinFormat::Gemini | TrackStdinFormat::Agy | TrackStdinFormat::Json => {
+            "{}".to_owned()
+        }
+    }
+}
+
+/// Renders output for `reload track-stdin`.
+pub fn render_track_stdin_output(
+    format: TrackStdinFormat,
+    session_id: &str,
+    pinned: &[SkillRef],
+) -> String {
+    match format {
+        TrackStdinFormat::Default => String::new(),
+        TrackStdinFormat::Gemini | TrackStdinFormat::Agy => "{}".to_owned(),
+        TrackStdinFormat::Json => {
+            if pinned.is_empty() {
+                "{}".to_owned()
+            } else {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "session_id": session_id,
+                    "pinned": pinned,
+                }))
+                .unwrap_or_else(|_| "{}".to_owned())
+            }
+        }
+    }
+}
+
+/// Extracts `SKILL.md` or explicit `Skill` tool references from a provider tool-use hook payload.
+pub fn extract_skills_from_tool_hook_json(value: &Value) -> Vec<SkillRef> {
+    let mut found: Vec<SkillRef> = Vec::new();
+    let Some(obj) = value.as_object() else {
+        return found;
+    };
+
+    let tool_name = ["tool_name", "toolName", "tool", "name"]
+        .into_iter()
+        .find_map(|k| obj.get(k).and_then(Value::as_str))
+        .unwrap_or("");
+
+    let normalized_tool = tool_name
+        .trim()
+        .to_ascii_lowercase()
+        .rsplit("::")
+        .next()
+        .unwrap_or("")
+        .rsplit("__")
+        .next()
+        .unwrap_or("")
+        .to_owned();
+
+    // Parse tool input container (supporting nested JSON strings for Codex/OpenAI arguments).
+    let mut input_containers: Vec<Value> = Vec::new();
+    for key in ["tool_input", "toolInput", "input", "arguments", "args"] {
+        if let Some(raw) = obj.get(key) {
+            match raw {
+                Value::String(s) => {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                        input_containers.push(parsed);
+                    } else {
+                        input_containers.push(Value::String(s.clone()));
+                    }
+                }
+                other => input_containers.push(other.clone()),
+            }
+        }
+    }
+
+    // 1. Explicit `Skill` tool invocation.
+    if normalized_tool == "skill" {
+        for container in &input_containers {
+            if let Some(map) = container.as_object() {
+                let explicit_name = ["skill", "name", "skill_name", "skillName"]
+                    .into_iter()
+                    .find_map(|k| map.get(k).and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let explicit_path = [
+                    "path",
+                    "file_path",
+                    "filePath",
+                    "Path",
+                    "AbsolutePath",
+                    "skill_path",
+                    "skillPath",
+                ]
+                .into_iter()
+                .find_map(|k| map.get(k).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+                if let Some(path) = explicit_path {
+                    if !has_unsafe_path(path) {
+                        let name = explicit_name
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| derive_skill_name_from_path(path));
+                        push_unique_skill(&mut found, SkillRef::new(name, path));
+                    }
+                } else if let Some(raw_skill) = explicit_name
+                    && is_skill_md_path(raw_skill)
+                {
+                    let name = derive_skill_name_from_path(raw_skill);
+                    push_unique_skill(&mut found, SkillRef::new(name, raw_skill));
+                }
+            }
+        }
+    }
+
+    // 2. Scan input containers (and top-level path fields) for SKILL.md paths.
+    let mut paths: Vec<String> = Vec::new();
+    for container in &input_containers {
+        collect_skill_md_paths(container, &mut paths);
+    }
+    for key in [
+        "path",
+        "file_path",
+        "filePath",
+        "Path",
+        "AbsolutePath",
+        "target_file",
+    ] {
+        if let Some(val) = obj.get(key) {
+            collect_skill_md_paths(val, &mut paths);
+        }
+    }
+
+    for path in paths {
+        let name = derive_skill_name_from_path(&path);
+        push_unique_skill(&mut found, SkillRef::new(name, path));
+    }
+
+    found
+}
+
+fn push_unique_skill(out: &mut Vec<SkillRef>, skill: SkillRef) {
+    if !out.iter().any(|existing| existing.path == skill.path) {
+        out.push(skill);
+    }
+}
+
+fn has_unsafe_path(raw: &str) -> bool {
+    if raw.contains('\0') {
+        return true;
+    }
+    if Path::new(raw)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return true;
+    }
+    // Also catch Windows-style `..\` traversal on Unix hosts.
+    raw.replace('\\', "/").split('/').any(|seg| seg == "..")
+}
+
+fn is_skill_md_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || has_unsafe_path(trimmed)
+    {
+        return false;
+    }
+    trimmed == "SKILL.md" || trimmed.ends_with("/SKILL.md") || trimmed.ends_with("\\SKILL.md")
+}
+
+fn derive_skill_name_from_path(path: &str) -> String {
+    let trimmed = path.trim();
+    let normalized = trimmed.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 2 && parts[parts.len() - 1] == "SKILL.md" {
+        let parent = parts[parts.len() - 2].trim();
+        if !parent.is_empty() && parent != "." && parent != ".." {
+            return parent.to_owned();
+        }
+    }
+    Path::new(trimmed)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "SKILL" && *s != "." && *s != "..")
+        .unwrap_or("skill")
+        .to_owned()
+}
+
+fn collect_skill_md_paths(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if is_skill_md_path(trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_skill_md_paths(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for key in [
+                "path",
+                "file_path",
+                "filePath",
+                "filepath",
+                "target_file",
+                "targetFile",
+                "paths",
+                "files",
+                "file",
+                "uri",
+                "pattern",
+                "include",
+                "skill_path",
+                "skillPath",
+                "Path",
+                "AbsolutePath",
+                "tool_input",
+                "input",
+                "arguments",
+                "args",
+            ] {
+                if let Some(v) = map.get(key) {
+                    collect_skill_md_paths(v, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Truncates `text` to at most `max_bytes` bytes without splitting a UTF-8 code point.
-fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
     }
