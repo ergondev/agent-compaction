@@ -1,7 +1,7 @@
 use std::env;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::ValueEnum;
@@ -707,10 +707,12 @@ pub fn extract_skills_from_tool_hook_json(value: &Value) -> Vec<SkillRef> {
                 .filter(|s| !s.is_empty());
 
                 if let Some(path) = explicit_path {
-                    let name = explicit_name
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| derive_skill_name_from_path(path));
-                    push_unique_skill(&mut found, SkillRef::new(name, path));
+                    if !has_unsafe_path(path) {
+                        let name = explicit_name
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| derive_skill_name_from_path(path));
+                        push_unique_skill(&mut found, SkillRef::new(name, path));
+                    }
                 } else if let Some(raw_skill) = explicit_name
                     && is_skill_md_path(raw_skill)
                 {
@@ -748,17 +750,32 @@ pub fn extract_skills_from_tool_hook_json(value: &Value) -> Vec<SkillRef> {
 }
 
 fn push_unique_skill(out: &mut Vec<SkillRef>, skill: SkillRef) {
-    if !out
-        .iter()
-        .any(|existing| existing.name == skill.name && existing.path == skill.path)
-    {
+    if !out.iter().any(|existing| existing.path == skill.path) {
         out.push(skill);
     }
 }
 
+fn has_unsafe_path(raw: &str) -> bool {
+    if raw.contains('\0') {
+        return true;
+    }
+    if Path::new(raw)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return true;
+    }
+    // Also catch Windows-style `..\` traversal on Unix hosts.
+    raw.replace('\\', "/").split('/').any(|seg| seg == "..")
+}
+
 fn is_skill_md_path(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+    if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || has_unsafe_path(trimmed)
+    {
         return false;
     }
     trimmed == "SKILL.md" || trimmed.ends_with("/SKILL.md") || trimmed.ends_with("\\SKILL.md")
@@ -770,7 +787,7 @@ fn derive_skill_name_from_path(path: &str) -> String {
     let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
     if parts.len() >= 2 && parts[parts.len() - 1] == "SKILL.md" {
         let parent = parts[parts.len() - 2].trim();
-        if !parent.is_empty() {
+        if !parent.is_empty() && parent != "." && parent != ".." {
             return parent.to_owned();
         }
     }
@@ -778,7 +795,7 @@ fn derive_skill_name_from_path(path: &str) -> String {
         .file_stem()
         .and_then(|s| s.to_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "SKILL")
+        .filter(|s| !s.is_empty() && *s != "SKILL" && *s != "." && *s != "..")
         .unwrap_or("skill")
         .to_owned()
 }
@@ -797,8 +814,31 @@ fn collect_skill_md_paths(value: &Value, out: &mut Vec<String>) {
             }
         }
         Value::Object(map) => {
-            for v in map.values() {
-                collect_skill_md_paths(v, out);
+            for key in [
+                "path",
+                "file_path",
+                "filePath",
+                "filepath",
+                "target_file",
+                "targetFile",
+                "paths",
+                "files",
+                "file",
+                "uri",
+                "pattern",
+                "include",
+                "skill_path",
+                "skillPath",
+                "Path",
+                "AbsolutePath",
+                "tool_input",
+                "input",
+                "arguments",
+                "args",
+            ] {
+                if let Some(v) = map.get(key) {
+                    collect_skill_md_paths(v, out);
+                }
             }
         }
         _ => {}

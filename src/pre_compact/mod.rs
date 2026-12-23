@@ -647,6 +647,15 @@ fn should_fire_agy_gate(
     step_bytes: u64,
 ) -> bool {
     if current_bytes < min_bytes {
+        if let Some(store) = state_store
+            && let Ok(Some(mut watermark)) = store.load_watermark(session_id)
+            && watermark.transcript_path == transcript_path.display().to_string()
+            && watermark.last_bytes > current_bytes
+        {
+            watermark.last_bytes = 0;
+            watermark.updated_at = current_utc_rfc3339();
+            let _ = store.save_watermark(&watermark);
+        }
         return false;
     }
     let Some(store) = state_store else {

@@ -754,3 +754,173 @@ fn reload_provider_envelopes_only_on_compact_and_track_stdin() {
         assert_eq!(String::from_utf8(empty_out.stdout).unwrap().trim(), "{}");
     }
 }
+
+#[test]
+fn track_stdin_rejects_shell_command_and_unsafe_paths_and_dedupes_skill_pins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let store = agent_compaction::reload::StateStore::new(&state_dir);
+
+    // 1. Shell command referencing SKILL.md must NOT be pinned.
+    let shell_payload = json!({
+        "session_id": "s-shell",
+        "tool_name": "Bash",
+        "tool_input": { "command": "cat /path/to/foo/SKILL.md" }
+    })
+    .to_string();
+    let out = run_bin_with_stdin(
+        &[
+            "reload",
+            "track-stdin",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+        ],
+        &shell_payload,
+    );
+    assert!(out.status.success());
+    let loaded = store.load_session("s-shell").unwrap();
+    assert!(loaded.pinned_skills.is_empty());
+
+    // 2. Traversal (../../SKILL.md, ..\SKILL.md) and NUL byte paths must NOT be pinned.
+    for bad_path in [
+        "../../SKILL.md",
+        "foo\\..\\SKILL.md",
+        "/skills/ok/SKILL.md\0evil",
+    ] {
+        let bad_payload = json!({
+            "session_id": "s-bad",
+            "tool_name": "Read",
+            "tool_input": { "file_path": bad_path }
+        })
+        .to_string();
+        let out = run_bin_with_stdin(
+            &[
+                "reload",
+                "track-stdin",
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+            ],
+            &bad_payload,
+        );
+        assert!(out.status.success());
+
+        let bad_skill_payload = json!({
+            "session_id": "s-bad",
+            "tool_name": "Skill",
+            "tool_input": { "skill": "evil", "path": bad_path }
+        })
+        .to_string();
+        let out = run_bin_with_stdin(
+            &[
+                "reload",
+                "track-stdin",
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+            ],
+            &bad_skill_payload,
+        );
+        assert!(out.status.success());
+    }
+    let loaded = store.load_session("s-bad").unwrap();
+    assert!(loaded.pinned_skills.is_empty());
+
+    // 3. `./SKILL.md` derives `"skill"` instead of `"."`.
+    let dot_payload = json!({
+        "session_id": "s-dot",
+        "tool_name": "Read",
+        "tool_input": { "file_path": "./SKILL.md" }
+    })
+    .to_string();
+    let out = run_bin_with_stdin(
+        &[
+            "reload",
+            "track-stdin",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+        ],
+        &dot_payload,
+    );
+    assert!(out.status.success());
+    let dot_state = store.load_session("s-dot").unwrap();
+    assert_eq!(dot_state.pinned_skills.len(), 1);
+    assert_eq!(dot_state.pinned_skills[0].name, "skill");
+    assert_eq!(dot_state.pinned_skills[0].path, "./SKILL.md");
+
+    // 4. Explicit `Skill` call with custom name + `SKILL.md` path produces only 1 pin with custom name.
+    let skill_payload = json!({
+        "session_id": "s-dedupe",
+        "tool_name": "Skill",
+        "tool_input": {
+            "skill": "custom-name",
+            "path": "/skills/dir-name/SKILL.md"
+        }
+    })
+    .to_string();
+    let out = run_bin_with_stdin(
+        &[
+            "reload",
+            "track-stdin",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+        ],
+        &skill_payload,
+    );
+    assert!(out.status.success());
+    let dedupe_state = store.load_session("s-dedupe").unwrap();
+    assert_eq!(dedupe_state.pinned_skills.len(), 1);
+    assert_eq!(dedupe_state.pinned_skills[0].name, "custom-name");
+    assert_eq!(
+        dedupe_state.pinned_skills[0].path,
+        "/skills/dir-name/SKILL.md"
+    );
+}
+
+#[test]
+fn agy_watermark_resets_when_transcript_shrinks_below_min_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let transcript = tmp.path().join("transcript.jsonl");
+    let store = agent_compaction::reload::StateStore::new(&state_dir);
+
+    // Seed a watermark with last_bytes = 5000.
+    store
+        .save_watermark(&agent_compaction::reload::TranscriptWatermark {
+            session_id: "agy-shrink".to_owned(),
+            transcript_path: transcript.display().to_string(),
+            last_bytes: 5000,
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+        })
+        .unwrap();
+
+    // Write a tiny transcript below min_bytes (1000).
+    let small_line = json!({"role": "user", "content": "hi"}).to_string();
+    fs::write(&transcript, format!("{small_line}\n")).unwrap();
+    let small_len = fs::metadata(&transcript).unwrap().len();
+    assert!(small_len < 1000);
+
+    let payload = json!({
+        "conversation_id": "agy-shrink",
+        "transcript_path": transcript.display().to_string(),
+    })
+    .to_string();
+
+    let out = run_bin_with_stdin(
+        &[
+            "pre-compact",
+            "--format",
+            "agy",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--min-bytes",
+            "1000",
+            "--step-bytes",
+            "2000",
+        ],
+        &payload,
+    );
+    assert!(out.status.success());
+
+    // Watermark must have been reset to 0 so the next growth isn't blocked by stale 5000.
+    let updated = store.load_watermark("agy-shrink").unwrap().unwrap();
+    assert_eq!(updated.last_bytes, 0);
+}
