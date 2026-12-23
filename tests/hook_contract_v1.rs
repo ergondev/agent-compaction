@@ -119,6 +119,8 @@ fn schema_roundtrip_all_v1_payloads() {
             id: "checkpoint".to_owned(),
             text: "keep this".to_owned(),
         }],
+        extra_instructions: vec!["Preserve deployment checklist.".to_owned()],
+        pinned_skills: vec![SkillRef::new("release", "/skills/release/SKILL.md")],
         metadata: Some(meta.clone()),
     };
     let pre_out_json = serde_json::to_value(&pre_out).expect("serialize PreCompactOutput");

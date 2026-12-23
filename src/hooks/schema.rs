@@ -269,6 +269,10 @@ pub struct PreCompactOutput {
     pub protect_tool_use_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_context: Vec<PinnedContext>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_instructions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_skills: Vec<SkillRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Map<String, Value>>,
 }

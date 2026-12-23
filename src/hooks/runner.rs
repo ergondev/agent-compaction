@@ -45,6 +45,8 @@ pub struct PreCompactReport {
     pub protect_indices: Vec<usize>,
     pub protect_tool_use_ids: Vec<String>,
     pub pinned_context: Vec<PinnedContext>,
+    pub extra_instructions: Vec<String>,
+    pub pinned_skills: Vec<SkillRef>,
     pub metadata_by_hook: BTreeMap<String, Map<String, Value>>,
     pub executions: Vec<HookExecutionRecord>,
 }
@@ -85,6 +87,7 @@ impl HookRunner {
         let mut report = PreCompactReport::default();
         let mut protected_idx_set = BTreeSet::new();
         let mut seen_tool_ids = HashSet::new();
+        let mut seen_pinned_skills = HashSet::new();
 
         let payload = match serde_json::to_vec(input) {
             Ok(bytes) => bytes,
@@ -124,6 +127,17 @@ impl HookRunner {
                             }
 
                             report.pinned_context.extend(output.pinned_context);
+                            for instr in output.extra_instructions {
+                                let trimmed = instr.trim();
+                                if !trimmed.is_empty() {
+                                    report.extra_instructions.push(trimmed.to_owned());
+                                }
+                            }
+                            for skill in output.pinned_skills {
+                                if seen_pinned_skills.insert(skill.clone()) {
+                                    report.pinned_skills.push(skill);
+                                }
+                            }
 
                             if let Some(meta) = output.metadata {
                                 report.metadata_by_hook.insert(hook.name.clone(), meta);
