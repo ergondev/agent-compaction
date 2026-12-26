@@ -9,8 +9,9 @@ use serde_json::{Map, Value};
 
 use super::discovery::{DiscoveredHooks, HookDefinition, HookDiscoveryConfig, discover_hooks};
 use super::schema::{
-    CompactionTrigger, HookDecision, HookEvent, PinnedContext, PostCompactInput, PostCompactOutput,
-    PreCompactInput, PreCompactOutput, RehydrateBlock, SkillRef,
+    CompactionTrigger, EvictionCategory, HookDecision, HookEvent, PinSummary, PinnedContext,
+    PostCompactInput, PostCompactOutput, PreCompactInput, PreCompactOutput, PreEvictInput,
+    PreEvictOutput, RehydrateBlock, SkillRef,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -49,6 +50,28 @@ pub struct PreCompactReport {
     pub pinned_skills: Vec<SkillRef>,
     pub metadata_by_hook: BTreeMap<String, Map<String, Value>>,
     pub executions: Vec<HookExecutionRecord>,
+}
+
+/// Aggregated result of running all `PreEvict` hooks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreEvictReport {
+    pub veto_indices: Vec<usize>,
+    pub pin_summaries: Vec<PinSummary>,
+    pub categorise: Vec<EvictionCategory>,
+    pub continue_compaction: bool,
+    pub executions: Vec<HookExecutionRecord>,
+}
+
+impl Default for PreEvictReport {
+    fn default() -> Self {
+        Self {
+            veto_indices: Vec::new(),
+            pin_summaries: Vec::new(),
+            categorise: Vec::new(),
+            continue_compaction: true,
+            executions: Vec::new(),
+        }
+    }
 }
 
 /// Aggregated result of running all `PostCompact` hooks.
@@ -161,6 +184,70 @@ impl HookRunner {
         }
 
         report.protect_indices = protected_idx_set.into_iter().collect();
+        report
+    }
+
+    /// Runs all `PreEvict` hooks in lexicographical order with fail-open semantics.
+    pub fn run_pre_evict(&self, input: &PreEvictInput) -> PreEvictReport {
+        let mut report = PreEvictReport::default();
+        let mut veto_set = BTreeSet::new();
+        let mut seen_pins = HashSet::new();
+
+        let payload = match serde_json::to_vec(input) {
+            Ok(bytes) => bytes,
+            Err(_) => return report,
+        };
+
+        for hook in &self.hooks.pre_evict {
+            let (status, stdout_opt, duration_ms) = run_hook_process(hook, &payload);
+            let mut final_status = status;
+
+            if matches!(final_status, HookStatus::Ok)
+                && let Some(stdout) = stdout_opt
+            {
+                let trimmed = stdout.trim();
+                if !trimmed.is_empty() {
+                    match serde_json::from_str::<PreEvictOutput>(trimmed) {
+                        Ok(output) => {
+                            for idx in output.veto_indices {
+                                veto_set.insert(idx);
+                            }
+                            for pin in output.pin_summaries {
+                                let cleaned = pin.summary.trim();
+                                if cleaned.is_empty() {
+                                    continue;
+                                }
+                                let normalized = PinSummary {
+                                    index: pin.index,
+                                    summary: cleaned.to_owned(),
+                                };
+                                if seen_pins.insert(normalized.clone()) {
+                                    report.pin_summaries.push(normalized);
+                                }
+                            }
+                            report.categorise.extend(output.categorise);
+                            if !output.continue_compaction {
+                                report.continue_compaction = false;
+                            }
+                        }
+                        Err(err) => {
+                            final_status = HookStatus::InvalidJson {
+                                error: err.to_string(),
+                            };
+                        }
+                    }
+                }
+            }
+
+            report.executions.push(HookExecutionRecord {
+                name: hook.name.clone(),
+                event: HookEvent::PreEvict,
+                status: final_status,
+                duration_ms,
+            });
+        }
+
+        report.veto_indices = veto_set.into_iter().collect();
         report
     }
 

@@ -11,6 +11,13 @@ pub const HOOK_SCHEMA_VERSION_V1: u32 = 1;
 /// Default bounded per-hook execution timeout in milliseconds.
 pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 2_000;
 
+/// Maximum byte length stored in `EvictedItem::content` previews sent to hooks.
+pub const MAX_EVICTED_ITEM_CONTENT_BYTES: usize = 2_048;
+
+fn default_true() -> bool {
+    true
+}
+
 /// Lifecycle hook event name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -18,6 +25,9 @@ pub enum HookEvent {
     #[serde(alias = "pre-compact")]
     #[value(name = "pre-compact", alias = "pre_compact")]
     PreCompact,
+    #[serde(rename = "pre-evict", alias = "pre_evict")]
+    #[value(name = "pre-evict", alias = "pre_evict")]
+    PreEvict,
     #[serde(alias = "post-compact")]
     #[value(name = "post-compact", alias = "post_compact")]
     PostCompact,
@@ -27,6 +37,7 @@ impl HookEvent {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PreCompact => "pre_compact",
+            Self::PreEvict => "pre-evict",
             Self::PostCompact => "post_compact",
         }
     }
@@ -34,6 +45,7 @@ impl HookEvent {
     pub fn dir_name(self) -> &'static str {
         match self {
             Self::PreCompact => "pre-compact",
+            Self::PreEvict => "pre-evict",
             Self::PostCompact => "post-compact",
         }
     }
@@ -277,6 +289,169 @@ pub struct PreCompactOutput {
     pub metadata: Option<Map<String, Value>>,
 }
 
+/// Action taken on an evicted or modified message during compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvictionAction {
+    Drop,
+    Abridge,
+    Supersede,
+}
+
+impl EvictionAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Drop => "drop",
+            Self::Abridge => "abridge",
+            Self::Supersede => "supersede",
+        }
+    }
+}
+
+impl fmt::Display for EvictionAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Describes one message that is a candidate for eviction, abridging, or superseding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvictedItem {
+    pub index: usize,
+    pub action: EvictionAction,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    pub role: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_key: Option<String>,
+}
+
+/// Condensed summary note pinned across compaction by a `PreEvict` hook.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PinSummary {
+    pub index: usize,
+    pub summary: String,
+}
+
+/// Category classification assigned to an evicted message by a `PreEvict` hook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvictionCategory {
+    pub index: usize,
+    pub category: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// Truncates a string to at most `max_bytes` bytes on a valid UTF-8 char boundary.
+pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_owned()
+}
+
+/// Extracts a UTF-8 safe bounded preview string from a message JSON value.
+pub fn extract_evicted_content_preview(msg: &Value, max_bytes: usize) -> String {
+    if let Some(s) = msg.get("content").and_then(Value::as_str) {
+        return truncate_utf8_bytes(s, max_bytes);
+    }
+    if let Some(s) = msg.get("text").and_then(Value::as_str) {
+        return truncate_utf8_bytes(s, max_bytes);
+    }
+    if let Some(s) = msg.get("output").and_then(Value::as_str) {
+        return truncate_utf8_bytes(s, max_bytes);
+    }
+    if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+        let mut combined = String::new();
+        for block in blocks {
+            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(text);
+            } else if let Some(content) = block.get("content").and_then(Value::as_str) {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(content);
+            }
+            if combined.len() >= max_bytes {
+                break;
+            }
+        }
+        if !combined.is_empty() {
+            return truncate_utf8_bytes(&combined, max_bytes);
+        }
+    }
+    if let Some(parts) = msg.get("parts").and_then(Value::as_array) {
+        let mut combined = String::new();
+        for part in parts {
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(text);
+            }
+            if combined.len() >= max_bytes {
+                break;
+            }
+        }
+        if !combined.is_empty() {
+            return truncate_utf8_bytes(&combined, max_bytes);
+        }
+    }
+    truncate_utf8_bytes(&msg.to_string(), max_bytes)
+}
+
+/// `PreEvict` stdin payload (`schema_version: 1`, event `"pre-evict"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreEvictInput {
+    pub schema_version: u32,
+    pub event: HookEvent,
+    pub compaction_id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub evicted_items: Vec<EvictedItem>,
+    pub context_tokens_before: u64,
+    pub target_tokens: u64,
+}
+
+/// `PreEvict` stdout payload (all fields optional).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreEvictOutput {
+    #[serde(default)]
+    pub veto_indices: Vec<usize>,
+    #[serde(default)]
+    pub pin_summaries: Vec<PinSummary>,
+    #[serde(default)]
+    pub categorise: Vec<EvictionCategory>,
+    #[serde(default = "default_true")]
+    pub continue_compaction: bool,
+}
+
+impl Default for PreEvictOutput {
+    fn default() -> Self {
+        Self {
+            veto_indices: Vec::new(),
+            pin_summaries: Vec::new(),
+            categorise: Vec::new(),
+            continue_compaction: true,
+        }
+    }
+}
+
 /// `PostCompact` stdin payload (`schema_version: 1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PostCompactInput {
@@ -284,9 +459,13 @@ pub struct PostCompactInput {
     pub event: HookEvent,
     pub compaction_id: String,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     pub provider: ProviderKind,
     pub model: String,
@@ -304,6 +483,8 @@ pub struct PostCompactInput {
     pub rehydrate_budget_tokens: Option<u64>,
     #[serde(default)]
     pub active_skills: Vec<SkillRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evicted_items: Vec<EvictedItem>,
     #[serde(default)]
     pub metadata: Map<String, Value>,
 }

@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergondev.org/schemas/agent-compaction/eviction-event-v1.schema.json",
+  "title": "EvictedItemV1",
+  "description": "Describes a single message evicted, abridged, or superseded during compaction.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["index", "action", "reason", "role", "content"],
+  "properties": {
+    "index": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "action": {
+      "type": "string",
+      "enum": ["drop", "abridge", "supersede"]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "score": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1
+    },
+    "role": {
+      "type": "string"
+    },
+    "content": {
+      "type": "string",
+      "maxLength": 2048
+    },
+    "state_key": {
+      "type": ["string", "null"]
+    }
+  }
+}

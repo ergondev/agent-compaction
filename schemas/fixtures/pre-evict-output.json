@@ -1,0 +1,17 @@
+{
+  "veto_indices": [1],
+  "pin_summaries": [
+    {
+      "index": 2,
+      "summary": "Earlier progress snapshot was superseded by index 5."
+    }
+  ],
+  "categorise": [
+    {
+      "index": 2,
+      "category": "status_snapshot",
+      "tags": ["superseded", "ui_state"]
+    }
+  ],
+  "continue_compaction": true
+}

@@ -1,0 +1,9 @@
+{
+  "index": 2,
+  "action": "supersede",
+  "reason": "superseded_by:7",
+  "score": 0.15,
+  "role": "assistant",
+  "content": "Status update: 1 of 3 checks passed.",
+  "state_key": "board:status"
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "event": "post_compact",
+  "compaction_id": "cmp_01fixture0000000001",
+  "session_id": "sess-fixture-1",
+  "thread_id": "thr-fixture-1",
+  "run_id": "run-fixture-1",
+  "project": "ergondev/agent-compaction",
+  "provider": "claude",
+  "model": "claude-sonnet",
+  "trigger": "auto",
+  "outcome": "applied",
+  "tokens_before": 120000,
+  "tokens_after": 54000,
+  "duration_ms": 420,
+  "cwd": "/workspace/project",
+  "transcript_path": "/workspace/transcript.jsonl",
+  "compacted_summary": "Compacted 2 earlier message(s).",
+  "rehydrate_budget_tokens": 4000,
+  "active_skills": [
+    {
+      "name": "rust-dev",
+      "path": "/skills/rust-dev/SKILL.md"
+    }
+  ],
+  "evicted_items": [
+    {
+      "index": 2,
+      "action": "supersede",
+      "reason": "superseded_by:5",
+      "role": "assistant",
+      "content": "Older status snapshot.",
+      "state_key": "task:progress"
+    }
+  ],
+  "metadata": {}
+}

@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "event": "pre-evict",
+  "compaction_id": "cmp_01fixture0000000001",
+  "session_id": "sess-fixture-1",
+  "thread_id": "thr-fixture-1",
+  "run_id": "run-fixture-1",
+  "project": "ergondev/agent-compaction",
+  "evicted_items": [
+    {
+      "index": 1,
+      "action": "drop",
+      "reason": "low_salience",
+      "score": 0.12,
+      "role": "user",
+      "content": "Earlier exploratory question about config layout."
+    },
+    {
+      "index": 2,
+      "action": "supersede",
+      "reason": "superseded_by:5",
+      "role": "assistant",
+      "content": "Older status snapshot.",
+      "state_key": "task:progress"
+    }
+  ],
+  "context_tokens_before": 120000,
+  "target_tokens": 60000
+}
