@@ -614,9 +614,91 @@ pub fn write_websocket_426(client: &mut TcpStream) {
     let _ = client.flush();
 }
 
+fn has_context_or_input_qualifier(lower: &str) -> bool {
+    const QUALIFIERS: &[&str] = &["context", "context_length", "n_ctx", "input", "prompt"];
+    QUALIFIERS.iter().any(|q| lower.contains(q))
+}
+
+fn contains_output_max_tokens_marker(lower: &str) -> bool {
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = lower[search_from..].find("max_tokens") {
+        let after = search_from + rel_idx + "max_tokens".len();
+        if !lower[after..].starts_with("_exceeded") {
+            return true;
+        }
+        search_from = after;
+    }
+    false
+}
+
+fn is_output_token_limit_error(lower: &str) -> bool {
+    const OUTPUT_MARKERS: &[&str] = &[
+        "max tokens",
+        "max_output_tokens",
+        "max output tokens",
+        "max_completion_tokens",
+        "max completion tokens",
+        "output tokens",
+        "completion tokens",
+        "completion output",
+    ];
+    let has_output_marker = contains_output_max_tokens_marker(lower)
+        || OUTPUT_MARKERS.iter().any(|m| lower.contains(m));
+    has_output_marker && !has_context_or_input_qualifier(lower)
+}
+
+fn has_token_or_context_qualifier(lower: &str) -> bool {
+    const QUALIFIERS: &[&str] = &[
+        "token",
+        "context",
+        "n_ctx",
+        "prompt is too long",
+        "prompt too long",
+    ];
+    QUALIFIERS.iter().any(|q| lower.contains(q))
+}
+
+fn is_non_token_unit_tail(tail: &str) -> bool {
+    const NON_TOKEN_UNITS: &[&str] = &[
+        "char", "byte", "item", "tool", "elem", "entry", "entries", "field", "prop", "key", "line",
+        "word", "file", "message", "param", "arg", "kb", "mb", "gb",
+    ];
+    let first_word = tail
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    NON_TOKEN_UNITS.iter().any(|u| first_word.starts_with(u))
+}
+
+fn has_non_token_generic_limit(lower: &str) -> bool {
+    const LIMIT_MARKERS: &[&str] = &[
+        "exceeds the maximum of ",
+        "exceeds the maximum ",
+        "maximum of ",
+        "limit of ",
+    ];
+    LIMIT_MARKERS.iter().any(|marker| {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = lower[search_from..].find(marker) {
+            let after_idx = search_from + rel_idx + marker.len();
+            if let Some((_, consumed)) = parse_number_at_start(&lower[after_idx..]) {
+                let tail = lower[after_idx + consumed..].trim_start();
+                if is_non_token_unit_tail(tail) {
+                    return true;
+                }
+            }
+            search_from = after_idx;
+        }
+        false
+    })
+}
+
 /// Detects context-length-exceeded / token-limit overflow text in a response or SSE payload.
 pub fn is_overflow_message(body: &[u8]) -> bool {
     let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    if is_output_token_limit_error(&lower) {
+        return false;
+    }
     const PATTERNS: &[&str] = &[
         "context_length_exceeded",
         "context length exceeded",
@@ -628,12 +710,21 @@ pub fn is_overflow_message(body: &[u8]) -> bool {
         "too many tokens",
         "token limit",
         "exceeds the maximum number of tokens",
-        "exceeds the maximum",
         "request too large",
         "context window",
         "max_tokens_exceeded",
+        "exceeds n_ctx",
     ];
-    PATTERNS.iter().any(|p| lower.contains(p))
+    if PATTERNS.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    if lower.contains("exceeds the maximum") {
+        if has_non_token_generic_limit(&lower) {
+            return false;
+        }
+        return has_token_or_context_qualifier(&lower);
+    }
+    false
 }
 
 /// Minimum context window token count accepted when parsing overflow error messages.
@@ -649,10 +740,11 @@ pub fn is_overflow_error(status_code: u16, body: &[u8]) -> bool {
 
 /// Extracts a model context-window token limit from common provider overflow error messages.
 ///
-/// Matches case-insensitively, strips thousands commas, and sanity-bounds results to
-/// `1_024..=10_000_000`.
+/// Requires explicit token/context qualifiers so generic validation errors (e.g. character,
+/// byte, or tool-count limits) cannot poison the learned window. Matches case-insensitively,
+/// strips thousands commas, and sanity-bounds results to `1_024..=10_000_000`.
 pub fn parse_overflow_context_window(body: &[u8]) -> Option<u64> {
-    const MARKERS: &[&str] = &[
+    const EXPLICIT_MARKERS: &[&str] = &[
         "in the context (",
         "context size (",
         "context window (",
@@ -661,18 +753,31 @@ pub fn parse_overflow_context_window(body: &[u8]) -> Option<u64> {
         "max_context_length:",
         "context window of ",
         "exceeds the maximum number of tokens (",
-        "limit of ",
-        "maximum of ",
-        "max tokens:",
+        "number of tokens allowed (",
         "context (",
+        "n_ctx=",
+        "n_ctx:",
+        "n_ctx ",
     ];
+    const GENERIC_MARKERS: &[&str] = &["limit of ", "maximum of "];
     let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    if is_output_token_limit_error(&lower) || !has_token_or_context_qualifier(&lower) {
+        return None;
+    }
     find_valid_number_after_markers(
         &lower,
-        MARKERS,
+        EXPLICIT_MARKERS,
         MIN_PARSED_CONTEXT_WINDOW,
         MAX_PARSED_CONTEXT_WINDOW,
     )
+    .or_else(|| {
+        find_valid_number_after_generic_markers(
+            &lower,
+            GENERIC_MARKERS,
+            MIN_PARSED_CONTEXT_WINDOW,
+            MAX_PARSED_CONTEXT_WINDOW,
+        )
+    })
     .or_else(|| {
         find_number_before_maximum(&lower, MIN_PARSED_CONTEXT_WINDOW, MAX_PARSED_CONTEXT_WINDOW)
     })
@@ -742,6 +847,41 @@ fn find_valid_number_after_markers(
                 && (min..=max).contains(&num)
             {
                 return Some(num);
+            }
+            search_from = after_idx;
+        }
+    }
+    None
+}
+
+fn find_valid_number_after_generic_markers(
+    lower: &str,
+    markers: &[&str],
+    min: u64,
+    max: u64,
+) -> Option<u64> {
+    for marker in markers {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = lower[search_from..].find(marker) {
+            let marker_start = search_from + rel_idx;
+            let after_idx = marker_start + marker.len();
+            if let Some((num, consumed)) = parse_number_at_start(&lower[after_idx..])
+                && (min..=max).contains(&num)
+            {
+                let tail = lower[after_idx + consumed..].trim_start();
+                if tail.starts_with("token") {
+                    return Some(num);
+                }
+                if !is_non_token_unit_tail(tail) {
+                    let mut prefix_start = marker_start.saturating_sub(32);
+                    while prefix_start > 0 && !lower.is_char_boundary(prefix_start) {
+                        prefix_start -= 1;
+                    }
+                    let prefix_slice = &lower[prefix_start..marker_start];
+                    if has_token_or_context_qualifier(prefix_slice) {
+                        return Some(num);
+                    }
+                }
             }
             search_from = after_idx;
         }
@@ -1405,9 +1545,6 @@ mod tests {
         let max_of = br#"maximum of 64000 tokens allowed"#;
         assert_eq!(parse_overflow_context_window(max_of), Some(64_000));
 
-        let max_tokens = br#"max tokens: 4096"#;
-        assert_eq!(parse_overflow_context_window(max_tokens), Some(4_096));
-
         // Out-of-range or non-matching strings return None.
         assert_eq!(parse_overflow_context_window(b"context (512)"), None);
         assert_eq!(parse_overflow_context_window(b"context (50000000)"), None);
@@ -1415,6 +1552,49 @@ mod tests {
             parse_overflow_context_window(b"internal server error"),
             None
         );
+
+        // Gemini and llama.cpp n_ctx formats.
+        let gemini = br#"The input token count (120000) exceeds the maximum number of tokens allowed (1048576)."#;
+        assert_eq!(parse_overflow_context_window(gemini), Some(1_048_576));
+        assert!(is_overflow_message(gemini));
+
+        let n_ctx = br#"request exceeds n_ctx=32768"#;
+        assert_eq!(parse_overflow_context_window(n_ctx), Some(32_768));
+        assert!(is_overflow_message(n_ctx));
+    }
+
+    #[test]
+    fn non_token_400_errors_are_not_overflow_or_learned() {
+        let non_token_cases: &[&[u8]] = &[
+            br#"{"error":{"message":"tools.0.description exceeds the maximum of 2048 characters"}}"#,
+            br#"{"error":{"message":"payload exceeds the maximum of 4096 bytes"}}"#,
+            br#"{"error":{"message":"array exceeds the maximum of 128 items"}}"#,
+            br#"{"error":{"message":"limit of 64 tools exceeded"}}"#,
+            br#"{"error":{"message":"limit of 4096 characters reached"}}"#,
+            br#"{"error":{"message":"maximum of 2048 bytes allowed"}}"#,
+            br#"{"error":{"message":"tools.0.description for token helper exceeds the maximum of 2048 characters"}}"#,
+            br#"{"error":{"message":"max_tokens exceeds the maximum of 4096"}}"#,
+            br#"{"error":{"message":"max_output_tokens: 8192 exceeds the limit of 4096"}}"#,
+            br#"{"error":{"message":"max_completion_tokens must be <= 4096 (limit of 4096 tokens)"}}"#,
+            br#"{"error":{"message":"max tokens: 4096 exceeded for completion output"}}"#,
+        ];
+
+        for &case in non_token_cases {
+            let text = String::from_utf8_lossy(case);
+            assert_eq!(
+                parse_overflow_context_window(case),
+                None,
+                "expected None for non-overflow error: {text}"
+            );
+            assert!(
+                !is_overflow_message(case),
+                "expected is_overflow_message=false for non-overflow error: {text}"
+            );
+            assert!(
+                !is_overflow_error(400, case),
+                "expected is_overflow_error=false for non-overflow 400: {text}"
+            );
+        }
     }
 
     #[test]
@@ -1447,5 +1627,64 @@ mod tests {
         assert!(is_overflow_error(422, body));
         assert!(!is_overflow_error(500, b"internal server error"));
         assert!(!is_overflow_error(502, body));
+    }
+
+    #[test]
+    fn generic_marker_prefix_slice_handles_multibyte_utf8_boundary() {
+        for pad in 0..4 {
+            // Emoji (4 bytes) straddling marker_start - 32 with qualifier inside window.
+            let msg_limit = format!(
+                "{}{} token limit of 32768 exceeded",
+                "🚀".repeat(10),
+                "a".repeat(pad)
+            );
+            assert_eq!(
+                parse_overflow_context_window(msg_limit.as_bytes()),
+                Some(32_768)
+            );
+
+            // CJK (3 bytes) straddling marker_start - 32 with qualifier inside window.
+            let msg_max = format!(
+                "{}{} context maximum of 32768 exceeded",
+                "你".repeat(12),
+                "a".repeat(pad)
+            );
+            assert_eq!(
+                parse_overflow_context_window(msg_max.as_bytes()),
+                Some(32_768)
+            );
+
+            // CJK straddling marker_start - 32 with qualifier outside the 32-byte window.
+            let msg_far = format!(
+                "token {}{} limit of 32768 exceeded",
+                "a".repeat(pad),
+                "你".repeat(12)
+            );
+            assert_eq!(parse_overflow_context_window(msg_far.as_bytes()), None);
+        }
+
+        let with_tokens_tail = format!("{} limit of 32768 tokens", "你".repeat(12));
+        assert_eq!(
+            parse_overflow_context_window(with_tokens_tail.as_bytes()),
+            Some(32_768)
+        );
+    }
+
+    #[test]
+    fn max_tokens_exceeded_is_overflow_while_output_limits_are_not() {
+        assert!(is_overflow_message(br#"{"error":"max_tokens_exceeded"}"#));
+        assert!(is_overflow_error(
+            400,
+            br#"{"error":"max_tokens_exceeded"}"#
+        ));
+        assert!(!is_overflow_message(
+            br#"{"error":{"message":"max_tokens: 8192 > 4096"}}"#
+        ));
+        assert!(!is_overflow_message(
+            br#"{"error":{"message":"max_tokens must be <= 4096"}}"#
+        ));
+        assert!(!is_overflow_message(
+            br#"{"error":{"message":"max_tokens_exceeded: max_tokens must be <= 4096"}}"#
+        ));
     }
 }

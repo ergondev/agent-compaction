@@ -739,3 +739,128 @@ fn proxy_http_500_overflow_learns_window_and_scales_retry_target() {
 
     handle.shutdown();
 }
+
+#[test]
+fn proxy_ignores_non_token_400_errors_without_retrying_or_poisoning_window() {
+    let err_body =
+        r#"{"error":{"message":"tools.0.description exceeds the maximum of 2048 characters"}}"#;
+    let upstream = MockUpstream::start(move |_req, stream| {
+        let resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    });
+
+    let mut cfg = ProxyConfig::new("127.0.0.1:0", upstream.url());
+    cfg.threshold_tokens = 200_000;
+    cfg.target_tokens = 120_000;
+    let handle = ProxyServer::start(cfg).expect("start proxy");
+
+    // First request hits non-token 400. Must return 400 directly with zero retries.
+    let req1 = make_sized_openai_payload("tool-schema-model", 10, 120);
+    let (status1, _, body1) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-nontoken-1",
+        &req1,
+    );
+    assert_eq!(status1, 400);
+    assert_eq!(String::from_utf8_lossy(&body1), err_body);
+    assert_eq!(handle.stats().overflow_retries, 0);
+
+    // Second request must NOT be proactively compacted (2048 was not learned as context window).
+    let req2 = make_sized_openai_payload("tool-schema-model", 10, 120);
+    let req2_orig_bytes = serde_json::to_vec(&req2).unwrap().len();
+    let (status2, _, _) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-nontoken-2",
+        &req2,
+    );
+    assert_eq!(status2, 400);
+
+    let recorded = upstream.requests();
+    assert_eq!(recorded.len(), 2, "expected no reactive overflow retries");
+    assert_eq!(recorded[1].body.len(), req2_orig_bytes);
+    assert_eq!(handle.stats().compactions_triggered, 0);
+    assert_eq!(handle.stats().overflow_retries, 0);
+
+    handle.shutdown();
+}
+
+#[test]
+fn proxy_floor_guard_prevents_shrinking_window_below_succeeded_prompt() {
+    let attempt_counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&attempt_counter);
+
+    let upstream = MockUpstream::start(move |_req, stream| {
+        let attempt = counter_clone.fetch_add(1, Ordering::SeqCst);
+        if attempt == 1 {
+            // Bogus overflow error claiming a 4,096-token context window after a ~20K request succeeded.
+            let err = r#"{"error":{"message":"This model's maximum context length is 4096 tokens. However, your messages resulted in 20500 tokens."}}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err.len(),
+                err
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        } else {
+            let ok = r#"{"id":"ok"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ok.len(),
+                ok
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut cfg = ProxyConfig::new("127.0.0.1:0", upstream.url());
+    cfg.threshold_tokens = 200_000;
+    cfg.target_tokens = 120_000;
+    let handle = ProxyServer::start(cfg).expect("start proxy");
+
+    // 1. First request (~24K estimated tokens) succeeds, recording the floor.
+    let req1 = make_sized_openai_payload("floor-test-model", 10, 400);
+    let (status1, _, _) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-floor-1",
+        &req1,
+    );
+    assert_eq!(status1, 200);
+
+    // 2. Second request triggers bogus 4096-token overflow; retry runs, but 4096 must NOT be learned.
+    let req2 = make_sized_openai_payload("floor-test-model", 10, 400);
+    let (status2, _, _) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-floor-2",
+        &req2,
+    );
+    assert_eq!(status2, 200);
+    assert_eq!(handle.stats().overflow_retries, 1);
+
+    // 3. Third request (~24K tokens, well above 72% of 4096 = 2949) must NOT be proactively compacted.
+    let req3 = make_sized_openai_payload("floor-test-model", 10, 400);
+    let req3_orig_bytes = serde_json::to_vec(&req3).unwrap().len();
+    let (status3, _, _) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-floor-3",
+        &req3,
+    );
+    assert_eq!(status3, 200);
+
+    let recorded = upstream.requests();
+    assert_eq!(recorded.len(), 4, "expected ok + err + retry + ok");
+    assert_eq!(recorded[3].body.len(), req3_orig_bytes);
+    assert_eq!(handle.stats().compactions_triggered, 0);
+
+    handle.shutdown();
+}
