@@ -1182,4 +1182,29 @@ mod tests {
             _ => panic!("expected proxy subcommand"),
         }
     }
+
+    #[test]
+    fn cli_rejects_model_context_window_followed_by_another_flag() {
+        let parsed = Cli::try_parse_from([
+            "agent-compaction",
+            "proxy",
+            "--model-context-window",
+            "--upstream",
+            "http://127.0.0.1:8080",
+        ]);
+        match parsed {
+            Ok(cli) => match cli.command {
+                Commands::Proxy(args) => {
+                    assert!(
+                        parse_model_context_windows(None, &args.model_context_windows).is_err(),
+                        "expected parse_model_context_windows to reject '--upstream' value"
+                    );
+                }
+                _ => panic!("expected proxy subcommand"),
+            },
+            Err(_) => {
+                // Rejecting at CLI parse time is also acceptable.
+            }
+        }
+    }
 }
