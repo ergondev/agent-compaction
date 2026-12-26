@@ -39,7 +39,19 @@
         },
         "provider": {
           "type": "string",
-          "enum": ["anthropic", "openai", "gemini", "generic", "claude", "codex"]
+          "enum": [
+            "anthropic",
+            "claude",
+            "openai",
+            "codex",
+            "gemini",
+            "opencode",
+            "grok",
+            "kimi",
+            "pi",
+            "zcode",
+            "generic"
+          ]
         },
         "model": { "type": "string" },
         "session_id": { "type": "string" },

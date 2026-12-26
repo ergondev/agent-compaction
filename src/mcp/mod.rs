@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -9,8 +9,8 @@ use serde_json::{Map, Value, json};
 use crate::config::BudgetTier;
 use crate::facade::{BuiltinProfile, Compactor};
 use crate::hooks::{
-    CompactionTrigger, HOOK_SCHEMA_VERSION_V1, HookDiscoveryConfig, HookRunner, ProviderKind,
-    SkillRef, discover_hooks,
+    CompactionTrigger, DiscoveredHooks, HOOK_SCHEMA_VERSION_V1, HookDiscoveryConfig, HookRunner,
+    ProviderKind, SkillRef, discover_hooks,
 };
 use crate::profiles::{CompactionLevel, CompactionProfile};
 use crate::reload::build_reload_output_with_live_state;
@@ -18,6 +18,21 @@ use crate::state_blocks::{LiveStateEntry, normalize_state_key};
 
 /// Supported MCP protocol version returned by default on `initialize`.
 pub const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+
+/// Canonical list of provider strings accepted by `compact_messages`.
+pub const SUPPORTED_PROVIDERS: &[&str] = &[
+    "anthropic",
+    "claude",
+    "openai",
+    "codex",
+    "gemini",
+    "opencode",
+    "grok",
+    "kimi",
+    "pi",
+    "zcode",
+    "generic",
+];
 
 /// Known MCP protocol versions negotiated transparently when requested by a client.
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -262,29 +277,14 @@ impl McpServer {
 
         let compactor = builder.build().map_err(|e| e.to_string())?;
 
-        let base_target = input
-            .target_tokens
-            .or_else(|| tier.map(BudgetTier::target_tokens))
-            .unwrap_or_else(|| {
-                profile
-                    .as_ref()
-                    .and_then(|p| p.target_tokens_cap)
-                    .unwrap_or(60_000)
-            });
+        let (_effective_threshold, effective_target) = resolve_effective_limits(
+            profile.as_ref(),
+            tier,
+            input.threshold_tokens,
+            input.target_tokens,
+        );
 
-        let effective_target = match (&profile, input.threshold_tokens, input.target_tokens) {
-            (Some(p), None, None) => {
-                p.effective_limits(
-                    None,
-                    tier.map_or(200_000, BudgetTier::threshold_tokens),
-                    base_target,
-                )
-                .1
-            }
-            _ => base_target,
-        };
-
-        let active_skills = parse_skill_inputs(input.active_skills)?;
+        let active_skills = parse_skill_inputs(input.active_skills, &self.config.skills_dirs)?;
 
         let mut req_builder = crate::CompactionRequest::builder()
             .messages(input.messages)
@@ -399,11 +399,19 @@ impl McpServer {
             serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
 
         let mut dirs = self.config.hooks_dirs.clone();
-        if let Some(dir) = input.hooks_dir {
-            dirs.push(PathBuf::from(dir));
+        if let Some(dir) = input.hooks_dir.as_deref() {
+            dirs.push(validate_confined_dir(
+                dir,
+                &self.config.hooks_dirs,
+                "--hooks-dir",
+            )?);
         }
-        for dir in input.hooks_dirs {
-            dirs.push(PathBuf::from(dir));
+        for dir in &input.hooks_dirs {
+            dirs.push(validate_confined_dir(
+                dir,
+                &self.config.hooks_dirs,
+                "--hooks-dir",
+            )?);
         }
 
         let mut pre_compact = Vec::new();
@@ -453,8 +461,12 @@ impl McpServer {
         let mut skills_by_name: BTreeMap<String, SkillRef> = BTreeMap::new();
 
         let mut dirs = self.config.skills_dirs.clone();
-        for dir in input.skills_dirs {
-            dirs.push(PathBuf::from(dir));
+        for dir in &input.skills_dirs {
+            dirs.push(validate_confined_dir(
+                dir,
+                &self.config.skills_dirs,
+                "--skills-dir",
+            )?);
         }
 
         for dir in &dirs {
@@ -463,7 +475,7 @@ impl McpServer {
             }
         }
 
-        for skill in parse_skill_inputs(input.skills)? {
+        for skill in parse_skill_inputs(input.skills, &self.config.skills_dirs)? {
             skills_by_name.insert(skill.name.clone(), skill);
         }
 
@@ -489,6 +501,7 @@ impl McpServer {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CompactMessagesInput {
     messages: Vec<Value>,
     #[serde(default)]
@@ -524,6 +537,7 @@ struct CompactMessagesInput {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SupersedeLiveStateInput {
     messages: Vec<Value>,
     #[serde(default)]
@@ -533,6 +547,7 @@ struct SupersedeLiveStateInput {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InspectHooksInput {
     #[serde(default)]
     hooks_dir: Option<String>,
@@ -541,6 +556,7 @@ struct InspectHooksInput {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RehydrateSkillsInput {
     #[serde(default)]
     skills: Vec<SkillInput>,
@@ -555,13 +571,110 @@ struct RehydrateSkillsInput {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillRefInput {
+    name: String,
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum SkillInput {
-    Ref(SkillRef),
+    Ref(SkillRefInput),
     Spec(String),
 }
 
-fn parse_skill_inputs(inputs: Vec<SkillInput>) -> Result<Vec<SkillRef>, String> {
+fn reject_unsafe_path_syntax(raw: &str, label: &str) -> Result<(), String> {
+    if raw.trim().is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if raw.contains('\0') {
+        return Err(format!("{label} contains forbidden NUL byte"));
+    }
+    if Path::new(raw)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!("{label} '{raw}' must not contain '..' traversal"));
+    }
+    Ok(())
+}
+
+fn canonicalize_configured_roots(roots: &[PathBuf], label: &str) -> Result<Vec<PathBuf>, String> {
+    if roots.is_empty() {
+        return Err(format!(
+            "caller-supplied path rejected: no server {label} root is configured"
+        ));
+    }
+    let canon: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .filter(|p| p.is_dir())
+        .collect();
+    if canon.is_empty() {
+        return Err(format!(
+            "caller-supplied path rejected: no configured {label} root exists on disk"
+        ));
+    }
+    Ok(canon)
+}
+
+fn validate_confined_dir(
+    raw: &str,
+    configured_roots: &[PathBuf],
+    label: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    reject_unsafe_path_syntax(trimmed, &format!("{label} path"))?;
+    let roots = canonicalize_configured_roots(configured_roots, label)?;
+    let canon = fs::canonicalize(trimmed)
+        .map_err(|e| format!("{label} path '{trimmed}' cannot be resolved: {e}"))?;
+    if !canon.is_dir() {
+        return Err(format!("{label} path '{trimmed}' is not a directory"));
+    }
+    if !roots.iter().any(|root| canon.starts_with(root)) {
+        return Err(format!(
+            "{label} path '{trimmed}' is outside configured {label} roots"
+        ));
+    }
+    Ok(canon)
+}
+
+fn validate_confined_skill_file(
+    raw: &str,
+    configured_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    reject_unsafe_path_syntax(trimmed, "skill path")?;
+    let raw_name = Path::new(trimmed).file_name().and_then(|n| n.to_str());
+    if raw_name != Some("SKILL.md") {
+        return Err(format!(
+            "skill path '{trimmed}' rejected: filename must be SKILL.md"
+        ));
+    }
+    let roots = canonicalize_configured_roots(configured_roots, "--skills-dir")?;
+    let canon = fs::canonicalize(trimmed)
+        .map_err(|e| format!("skill path '{trimmed}' cannot be resolved: {e}"))?;
+    if !canon.is_file() {
+        return Err(format!("skill path '{trimmed}' is not a regular file"));
+    }
+    if canon.file_name().and_then(|n| n.to_str()) != Some("SKILL.md") {
+        return Err(format!(
+            "skill path '{trimmed}' rejected: resolved filename must be SKILL.md"
+        ));
+    }
+    if !roots.iter().any(|root| canon.starts_with(root)) {
+        return Err(format!(
+            "skill path '{trimmed}' is outside configured --skills-dir roots"
+        ));
+    }
+    Ok(canon)
+}
+
+fn parse_skill_inputs(
+    inputs: Vec<SkillInput>,
+    allowed_roots: &[PathBuf],
+) -> Result<Vec<SkillRef>, String> {
     let mut out = Vec::with_capacity(inputs.len());
     for item in inputs {
         match item {
@@ -569,7 +682,8 @@ fn parse_skill_inputs(inputs: Vec<SkillInput>) -> Result<Vec<SkillRef>, String> 
                 if r.name.trim().is_empty() || r.path.trim().is_empty() {
                     return Err("skill ref must have non-empty 'name' and 'path'".to_owned());
                 }
-                out.push(r);
+                let canon = validate_confined_skill_file(&r.path, allowed_roots)?;
+                out.push(SkillRef::new(r.name.trim(), canon.display().to_string()));
             }
             SkillInput::Spec(spec) => {
                 if let Some((name, path)) = spec.split_once('=') {
@@ -578,9 +692,12 @@ fn parse_skill_inputs(inputs: Vec<SkillInput>) -> Result<Vec<SkillRef>, String> 
                             "invalid skill spec '{spec}'; expected non-empty 'name=path'"
                         ));
                     }
-                    out.push(SkillRef::new(name.trim(), path.trim()));
+                    let canon = validate_confined_skill_file(path, allowed_roots)?;
+                    out.push(SkillRef::new(name.trim(), canon.display().to_string()));
                 } else {
-                    let path = Path::new(spec.trim());
+                    let trimmed = spec.trim();
+                    let canon = validate_confined_skill_file(trimmed, allowed_roots)?;
+                    let path = Path::new(trimmed);
                     let name = path
                         .parent()
                         .and_then(|p| p.file_name())
@@ -590,7 +707,7 @@ fn parse_skill_inputs(inputs: Vec<SkillInput>) -> Result<Vec<SkillRef>, String> 
                         .ok_or_else(|| {
                             format!("unable to derive skill name from path '{spec}'; use name=path")
                         })?;
-                    out.push(SkillRef::new(name, spec.trim()));
+                    out.push(SkillRef::new(name, canon.display().to_string()));
                 }
             }
         }
@@ -631,12 +748,70 @@ fn discover_skills_in_dir(dir: &Path) -> Vec<SkillRef> {
     found
 }
 
-fn build_hook_runner(hooks_dirs: &[PathBuf]) -> HookRunner {
-    if let Some(first) = hooks_dirs.first() {
-        HookRunner::from_config(&HookDiscoveryConfig::default().with_config_dir(first))
-    } else {
-        HookRunner::from_config(&HookDiscoveryConfig::from_env())
+fn resolve_effective_limits(
+    profile: Option<&CompactionProfile>,
+    tier: Option<BudgetTier>,
+    threshold_tokens: Option<u64>,
+    target_tokens: Option<u64>,
+) -> (u64, u64) {
+    let base_threshold = threshold_tokens
+        .or_else(|| tier.map(BudgetTier::threshold_tokens))
+        .unwrap_or_else(|| {
+            profile
+                .and_then(|p| p.threshold_tokens_cap)
+                .unwrap_or(200_000)
+        });
+
+    let base_target = target_tokens
+        .or_else(|| tier.map(BudgetTier::target_tokens))
+        .unwrap_or_else(|| profile.and_then(|p| p.target_tokens_cap).unwrap_or(60_000));
+
+    match (profile, threshold_tokens, target_tokens) {
+        (_, Some(th), Some(tg)) => {
+            let th = th.max(1);
+            let mut tg = tg.max(1);
+            if th > 1 && tg >= th {
+                tg = th - 1;
+            }
+            (th, tg)
+        }
+        (Some(p), Some(th), None) => p.effective_limits(None, th, base_target),
+        (None, Some(th), None) => {
+            let th = th.max(1);
+            let mut tg = base_target.max(1);
+            if th > 1 && tg >= th {
+                tg = th - 1;
+            }
+            (th, tg)
+        }
+        (_, None, Some(tg)) => (base_threshold.max(1), tg.max(1)),
+        (Some(p), None, None) => p.effective_limits(None, base_threshold, base_target),
+        (None, None, None) => (base_threshold.max(1), base_target.max(1)),
     }
+}
+
+fn build_hook_runner(hooks_dirs: &[PathBuf]) -> HookRunner {
+    if hooks_dirs.is_empty() {
+        return HookRunner::from_config(&HookDiscoveryConfig::from_env());
+    }
+    let mut merged = DiscoveredHooks::default();
+    for dir in hooks_dirs {
+        let discovered = discover_hooks(&HookDiscoveryConfig::default().with_config_dir(dir));
+        merged.pre_compact.extend(discovered.pre_compact);
+        merged.pre_evict.extend(discovered.pre_evict);
+        merged.post_compact.extend(discovered.post_compact);
+        merged.warnings.extend(discovered.warnings);
+    }
+    merged
+        .pre_compact
+        .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.command.cmp(&b.command)));
+    merged
+        .pre_evict
+        .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.command.cmp(&b.command)));
+    merged
+        .post_compact
+        .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.command.cmp(&b.command)));
+    HookRunner::new(merged)
 }
 
 fn resolve_profile_input(
@@ -683,7 +858,8 @@ fn parse_provider(raw: Option<&str>) -> Result<ProviderKind, String> {
         "zcode" => Ok(ProviderKind::Zcode),
         "generic" => Ok(ProviderKind::Generic),
         other => Err(format!(
-            "unknown provider '{other}'; expected one of: anthropic, openai, gemini, generic"
+            "unknown provider '{other}'; expected one of: {}",
+            SUPPORTED_PROVIDERS.join(", ")
         )),
     }
 }
@@ -739,159 +915,160 @@ fn tool_error_result(message: impl Into<String>) -> Value {
     })
 }
 
+fn skill_input_schema() -> Value {
+    json!({
+        "oneOf": [
+            { "type": "string", "minLength": 1 },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name", "path"],
+                "properties": {
+                    "name": { "type": "string", "minLength": 1 },
+                    "path": { "type": "string", "minLength": 1 }
+                }
+            }
+        ]
+    })
+}
+
 /// Returns the MCP `tools/list` definitions with Draft 2020-12 `inputSchema` objects.
 pub fn tool_definitions() -> Value {
-    json!([
-        {
-            "name": "compact_messages",
-            "description": "Compact a conversation message array using the v2 Rust Compactor facade with optional role profile, compaction level, budget tier, keyed live-state superseding, and hook discovery.",
-            "inputSchema": {
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "required": ["messages"],
-                "additionalProperties": false,
-                "properties": {
-                    "messages": {
-                        "type": "array",
-                        "description": "Conversation messages as JSON objects.",
-                        "items": { "type": "object" }
-                    },
-                    "profile": {
-                        "description": "Built-in profile name ('inbox', 'orchestrator', 'worker') or a CompactionProfileV1 object.",
-                        "oneOf": [
-                            { "type": "string", "enum": ["inbox", "orchestrator", "worker"] },
-                            { "type": "object" }
-                        ]
-                    },
-                    "level": {
-                        "type": "string",
-                        "enum": ["l1", "l2", "l3", "light", "balanced", "aggressive", "razor"]
-                    },
-                    "provider": {
-                        "type": "string",
-                        "enum": ["anthropic", "openai", "gemini", "generic", "claude", "codex"]
-                    },
-                    "model": { "type": "string" },
-                    "session_id": { "type": "string" },
-                    "trigger": {
-                        "type": "string",
-                        "enum": ["periodic", "auto", "manual", "overflow"]
-                    },
-                    "tokens_before": { "type": "integer", "minimum": 0 },
-                    "threshold_tokens": { "type": "integer", "minimum": 1 },
-                    "target_tokens": { "type": "integer", "minimum": 1 },
-                    "budget_tier": {
-                        "type": "string",
-                        "enum": ["small", "medium", "frontier"]
-                    },
-                    "supersede_live_state": { "type": "boolean" },
-                    "state_key_override": { "type": "string" },
-                    "discover_hooks": { "type": "boolean", "default": false },
-                    "rehydrate_budget_tokens": { "type": "integer", "minimum": 0 },
-                    "active_skills": {
-                        "type": "array",
-                        "items": {
-                            "oneOf": [
-                                { "type": "string" },
-                                {
-                                    "type": "object",
-                                    "required": ["name", "path"],
-                                    "properties": {
-                                        "name": { "type": "string" },
-                                        "path": { "type": "string" }
-                                    }
-                                }
-                            ]
-                        }
-                    }
-                }
-            }
-        },
-        {
-            "name": "supersede_live_state",
-            "description": "Run deterministic keyed live-state superseding without full compaction, scoring, or hooks.",
-            "inputSchema": {
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "required": ["messages"],
-                "additionalProperties": false,
-                "properties": {
-                    "messages": {
-                        "type": "array",
-                        "items": { "type": "object" }
-                    },
-                    "state_key_override": { "type": "string" },
-                    "protected_indices": {
-                        "type": "array",
-                        "items": { "type": "integer", "minimum": 0 },
-                        "default": []
-                    }
-                }
-            }
-        },
-        {
-            "name": "list_profiles",
-            "description": "List built-in compaction profiles (inbox, orchestrator, worker) and BudgetTier defaults (small, medium, frontier).",
-            "inputSchema": {
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {}
-            }
-        },
-        {
-            "name": "inspect_hooks",
-            "description": "Read-only discovery and inspection of configured PreCompact, PreEvict, and PostCompact hooks along with schema paths and version.",
-            "inputSchema": {
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "hooks_dir": { "type": "string" },
-                    "hooks_dirs": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "default": []
-                    }
-                }
-            }
-        },
-        {
-            "name": "rehydrate_skills",
-            "description": "Build deterministic post-compact skill rehydration blocks from requested skill refs or directories.",
-            "inputSchema": {
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "skills": {
-                        "type": "array",
-                        "items": {
-                            "oneOf": [
-                                { "type": "string" },
-                                {
-                                    "type": "object",
-                                    "required": ["name", "path"],
-                                    "properties": {
-                                        "name": { "type": "string" },
-                                        "path": { "type": "string" }
-                                    }
-                                }
-                            ]
-                        },
-                        "default": []
-                    },
-                    "skills_dirs": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "default": []
-                    },
-                    "budget_tokens": { "type": "integer", "minimum": 0 },
-                    "state_context": {},
-                    "live_state": { "type": "object" }
+    let skill_schema = skill_input_schema();
+    let compact_messages = json!({
+        "name": "compact_messages",
+        "description": "Compact a conversation message array using the v2 Rust Compactor facade with optional role profile, compaction level, budget tier, keyed live-state superseding, and hook discovery.",
+        "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["messages"],
+            "additionalProperties": false,
+            "properties": {
+                "messages": {
+                    "type": "array",
+                    "description": "Conversation messages as JSON objects.",
+                    "items": { "type": "object" }
+                },
+                "profile": {
+                    "description": "Built-in profile name ('inbox', 'orchestrator', 'worker') or a CompactionProfileV1 object.",
+                    "oneOf": [
+                        { "type": "string", "enum": ["inbox", "orchestrator", "worker"] },
+                        { "type": "object" }
+                    ]
+                },
+                "level": {
+                    "type": "string",
+                    "enum": ["l1", "l2", "l3", "light", "balanced", "aggressive", "razor"]
+                },
+                "provider": {
+                    "type": "string",
+                    "enum": SUPPORTED_PROVIDERS
+                },
+                "model": { "type": "string" },
+                "session_id": { "type": "string" },
+                "trigger": {
+                    "type": "string",
+                    "enum": ["periodic", "auto", "manual", "overflow"]
+                },
+                "tokens_before": { "type": "integer", "minimum": 0 },
+                "threshold_tokens": { "type": "integer", "minimum": 1 },
+                "target_tokens": { "type": "integer", "minimum": 1 },
+                "budget_tier": {
+                    "type": "string",
+                    "enum": ["small", "medium", "frontier"]
+                },
+                "supersede_live_state": { "type": "boolean" },
+                "state_key_override": { "type": "string" },
+                "discover_hooks": { "type": "boolean", "default": false },
+                "rehydrate_budget_tokens": { "type": "integer", "minimum": 0 },
+                "active_skills": {
+                    "type": "array",
+                    "items": skill_schema.clone(),
+                    "default": []
                 }
             }
         }
+    });
+    let supersede_live_state = json!({
+        "name": "supersede_live_state",
+        "description": "Run deterministic keyed live-state superseding without full compaction, scoring, or hooks.",
+        "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["messages"],
+            "additionalProperties": false,
+            "properties": {
+                "messages": {
+                    "type": "array",
+                    "items": { "type": "object" }
+                },
+                "state_key_override": { "type": "string" },
+                "protected_indices": {
+                    "type": "array",
+                    "items": { "type": "integer", "minimum": 0 },
+                    "default": []
+                }
+            }
+        }
+    });
+    let list_profiles = json!({
+        "name": "list_profiles",
+        "description": "List built-in compaction profiles (inbox, orchestrator, worker) and BudgetTier defaults (small, medium, frontier).",
+        "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {}
+        }
+    });
+    let inspect_hooks = json!({
+        "name": "inspect_hooks",
+        "description": "Read-only discovery and inspection of configured PreCompact, PreEvict, and PostCompact hooks along with schema paths and version.",
+        "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "hooks_dir": { "type": "string" },
+                "hooks_dirs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "default": []
+                }
+            }
+        }
+    });
+    let rehydrate_skills = json!({
+        "name": "rehydrate_skills",
+        "description": "Build deterministic post-compact skill rehydration blocks from requested skill refs or directories.",
+        "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "skills": {
+                    "type": "array",
+                    "items": skill_schema,
+                    "default": []
+                },
+                "skills_dirs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "default": []
+                },
+                "budget_tokens": { "type": "integer", "minimum": 0 },
+                "state_context": {},
+                "live_state": { "type": "object" }
+            }
+        }
+    });
+
+    Value::Array(vec![
+        compact_messages,
+        supersede_live_state,
+        list_profiles,
+        inspect_hooks,
+        rehydrate_skills,
     ])
 }
 
@@ -955,5 +1132,69 @@ mod tests {
             )
             .expect("response");
         assert_eq!(resp["result"]["isError"], true);
+    }
+
+    #[test]
+    fn resolve_effective_limits_honours_threshold_and_target() {
+        // threshold_tokens alone without profile clamps default target (60_000) below threshold.
+        assert_eq!(
+            resolve_effective_limits(None, None, Some(500), None),
+            (500, 499)
+        );
+        // target_tokens alone without profile honours target_tokens.
+        assert_eq!(
+            resolve_effective_limits(None, None, None, Some(1_200)),
+            (200_000, 1_200)
+        );
+        // Both supplied: honours both when target < threshold.
+        assert_eq!(
+            resolve_effective_limits(None, None, Some(1_000), Some(400)),
+            (1_000, 400)
+        );
+        // Both supplied with target >= threshold: clamps target below threshold.
+        assert_eq!(
+            resolve_effective_limits(None, None, Some(1_000), Some(1_200)),
+            (1_000, 999)
+        );
+        // With inbox profile and threshold_tokens alone: effective_limits clamps target below threshold.
+        let inbox = BuiltinProfile::Inbox.into_profile();
+        assert_eq!(
+            resolve_effective_limits(Some(&inbox), None, Some(800), None),
+            (800, 799)
+        );
+        // With inbox profile and both supplied: honours caller's explicit limits.
+        assert_eq!(
+            resolve_effective_limits(Some(&inbox), None, Some(900), Some(300)),
+            (900, 300)
+        );
+    }
+
+    #[test]
+    fn parse_skill_inputs_rejects_nul_traversal_non_skill_and_unconfigured_roots() {
+        let err_nul = parse_skill_inputs(vec![SkillInput::Spec("bad\0/SKILL.md".to_owned())], &[])
+            .unwrap_err();
+        assert!(err_nul.contains("NUL"), "unexpected error: {err_nul}");
+
+        let err_trav =
+            parse_skill_inputs(vec![SkillInput::Spec("../escape/SKILL.md".to_owned())], &[])
+                .unwrap_err();
+        assert!(err_trav.contains(".."), "unexpected error: {err_trav}");
+
+        let err_name =
+            parse_skill_inputs(vec![SkillInput::Spec("/etc/passwd".to_owned())], &[]).unwrap_err();
+        assert!(
+            err_name.contains("SKILL.md"),
+            "unexpected error: {err_name}"
+        );
+
+        let err_unconf = parse_skill_inputs(
+            vec![SkillInput::Spec("/some/skill/SKILL.md".to_owned())],
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err_unconf.contains("no server --skills-dir"),
+            "unexpected error: {err_unconf}"
+        );
     }
 }

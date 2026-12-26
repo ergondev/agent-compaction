@@ -172,3 +172,108 @@ fn hook_contract_fixtures_match_rust_and_schema() {
         "PostCompactInput",
     );
 }
+
+#[test]
+fn mcp_tools_schema_matches_tool_definitions() {
+    let schema = load_json("schemas/mcp-tools.schema.json");
+    let defs = schema
+        .get("$defs")
+        .expect("mcp-tools.schema.json must have $defs");
+    let tools_val = agent_compaction::mcp::tool_definitions();
+    let tools = tools_val
+        .as_array()
+        .expect("tool_definitions returns array");
+
+    let mapping = [
+        ("compact_messages", "compactMessagesInput"),
+        ("supersede_live_state", "supersedeLiveStateInput"),
+        ("list_profiles", "listProfilesInput"),
+        ("inspect_hooks", "inspectHooksInput"),
+        ("rehydrate_skills", "rehydrateSkillsInput"),
+    ];
+
+    let tool_names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().expect("tool name"))
+        .collect();
+    let expected_names: Vec<&str> = mapping.iter().map(|(n, _)| *n).collect();
+    assert_eq!(tool_names, expected_names, "tool names must match schema");
+
+    for (tool_name, def_name) in mapping {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == tool_name)
+            .expect("tool present");
+        let input_schema = &tool["inputSchema"];
+        let def_schema = &defs[def_name];
+
+        assert_eq!(
+            input_schema.get("additionalProperties"),
+            Some(&Value::Bool(false)),
+            "{tool_name} inputSchema must set additionalProperties: false"
+        );
+        assert_eq!(
+            def_schema.get("additionalProperties"),
+            Some(&Value::Bool(false)),
+            "{def_name} schema must set additionalProperties: false"
+        );
+        assert_eq!(
+            input_schema.get("required"),
+            def_schema.get("required"),
+            "{tool_name} required fields must match {def_name}"
+        );
+
+        let tool_props: std::collections::BTreeSet<&str> = input_schema["properties"]
+            .as_object()
+            .expect("tool properties")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let def_props: std::collections::BTreeSet<&str> = def_schema["properties"]
+            .as_object()
+            .expect("def properties")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            tool_props, def_props,
+            "{tool_name} properties must match {def_name}"
+        );
+    }
+
+    // Provider enum alignment across SUPPORTED_PROVIDERS, tool_definitions(), and schema.
+    let compact_tool = tools
+        .iter()
+        .find(|t| t["name"] == "compact_messages")
+        .expect("compact_messages present");
+    let tool_providers: Vec<&str> = compact_tool["inputSchema"]["properties"]["provider"]["enum"]
+        .as_array()
+        .expect("tool provider enum")
+        .iter()
+        .map(|v| v.as_str().expect("string"))
+        .collect();
+    let schema_providers: Vec<&str> =
+        defs["compactMessagesInput"]["properties"]["provider"]["enum"]
+            .as_array()
+            .expect("schema provider enum")
+            .iter()
+            .map(|v| v.as_str().expect("string"))
+            .collect();
+    assert_eq!(tool_providers, agent_compaction::mcp::SUPPORTED_PROVIDERS);
+    assert_eq!(schema_providers, agent_compaction::mcp::SUPPORTED_PROVIDERS);
+
+    // skillInput alignment (minLength: 1 and additionalProperties: false).
+    let def_skill = &defs["skillInput"];
+    assert_eq!(
+        compact_tool["inputSchema"]["properties"]["active_skills"]["items"],
+        *def_skill
+    );
+    let rehydrate_tool = tools
+        .iter()
+        .find(|t| t["name"] == "rehydrate_skills")
+        .expect("rehydrate_skills present");
+    assert_eq!(
+        rehydrate_tool["inputSchema"]["properties"]["skills"]["items"],
+        *def_skill
+    );
+}

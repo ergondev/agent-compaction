@@ -328,4 +328,261 @@ fn mcp_error_handling_covers_parse_method_params_and_tool_errors() {
         }),
     );
     assert_eq!(bad_compact["result"]["isError"], true);
+
+    // Unknown field rejected by deny_unknown_fields -> isError: true
+    let unknown_field = client.request(
+        16,
+        "tools/call",
+        json!({
+            "name": "compact_messages",
+            "arguments": { "messages": [], "bogus_field": true }
+        }),
+    );
+    assert_eq!(unknown_field["result"]["isError"], true);
+}
+
+#[test]
+fn mcp_confines_skill_and_hook_paths_to_configured_roots() {
+    let tmp = tempdir().expect("tempdir");
+    let skills_root = tmp.path().join("skills");
+    let allowed_skill_dir = skills_root.join("good-skill");
+    fs::create_dir_all(&allowed_skill_dir).expect("create allowed skill dir");
+    let allowed_skill_file = allowed_skill_dir.join("SKILL.md");
+    fs::write(&allowed_skill_file, "# Good Skill\nSafe content.\n").expect("write good skill");
+
+    let outside_dir = tmp.path().join("outside");
+    let outside_skill_dir = outside_dir.join("evil-skill");
+    fs::create_dir_all(&outside_skill_dir).expect("create outside skill dir");
+    let outside_skill_file = outside_skill_dir.join("SKILL.md");
+    fs::write(&outside_skill_file, "# Evil Skill\nShould not be read.\n")
+        .expect("write evil skill");
+    let outside_other_file = allowed_skill_dir.join("secret.txt");
+    fs::write(&outside_other_file, "not a skill file").expect("write non-skill file");
+
+    let hooks_root = tmp.path().join("hooks-allowed");
+    let hooks_sub = hooks_root.join("hooks.d").join("pre-compact");
+    fs::create_dir_all(&hooks_sub).expect("create allowed hooks dir");
+    let outside_hooks_root = tmp.path().join("hooks-outside");
+    fs::create_dir_all(outside_hooks_root.join("hooks.d").join("pre-compact"))
+        .expect("create outside hooks dir");
+
+    let mut client = McpTestClient::spawn(&[
+        "--skills-dir",
+        skills_root.to_str().unwrap(),
+        "--hooks-dir",
+        hooks_root.to_str().unwrap(),
+    ]);
+
+    // rehydrate_skills rejects /etc/passwd, traversal, non-SKILL.md, and outside SKILL.md.
+    for (id, bad_path) in [
+        (1, "/etc/passwd".to_owned()),
+        (
+            2,
+            format!("{}/../outside/evil-skill/SKILL.md", skills_root.display()),
+        ),
+        (3, outside_other_file.display().to_string()),
+        (4, outside_skill_file.display().to_string()),
+    ] {
+        let resp = client.request(
+            id,
+            "tools/call",
+            json!({
+                "name": "rehydrate_skills",
+                "arguments": { "skills": [bad_path] }
+            }),
+        );
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "expected rejection for id={id}"
+        );
+
+        let cmp_resp = client.request(
+            id + 10,
+            "tools/call",
+            json!({
+                "name": "compact_messages",
+                "arguments": {
+                    "messages": [{ "role": "user", "content": "hi" }],
+                    "active_skills": [bad_path]
+                }
+            }),
+        );
+        assert_eq!(
+            cmp_resp["result"]["isError"], true,
+            "expected compact rejection for id={id}"
+        );
+    }
+
+    // rehydrate_skills rejects caller-supplied skills_dirs outside configured root.
+    let bad_skills_dir = client.request(
+        20,
+        "tools/call",
+        json!({
+            "name": "rehydrate_skills",
+            "arguments": { "skills_dirs": [outside_dir.display().to_string()] }
+        }),
+    );
+    assert_eq!(bad_skills_dir["result"]["isError"], true);
+
+    // inspect_hooks rejects caller-supplied hooks_dir outside configured root.
+    let bad_hooks_dir = client.request(
+        21,
+        "tools/call",
+        json!({
+            "name": "inspect_hooks",
+            "arguments": { "hooks_dir": outside_hooks_root.display().to_string() }
+        }),
+    );
+    assert_eq!(bad_hooks_dir["result"]["isError"], true);
+
+    // Valid SKILL.md inside configured --skills-dir succeeds.
+    let good_skill = client.request(
+        30,
+        "tools/call",
+        json!({
+            "name": "rehydrate_skills",
+            "arguments": { "skills": [{ "name": "good-skill", "path": allowed_skill_file.display().to_string() }] }
+        }),
+    );
+    assert_eq!(good_skill["result"]["isError"], false);
+
+    // Valid hooks_dir inside configured --hooks-dir succeeds.
+    let good_hooks = client.request(
+        31,
+        "tools/call",
+        json!({
+            "name": "inspect_hooks",
+            "arguments": { "hooks_dir": hooks_root.display().to_string() }
+        }),
+    );
+    assert_eq!(good_hooks["result"]["isError"], false);
+}
+
+#[test]
+fn mcp_compact_messages_executes_hooks_from_all_hooks_dirs() {
+    let tmp = tempdir().expect("tempdir");
+    let dir1 = tmp.path().join("hooks1");
+    let dir2 = tmp.path().join("hooks2");
+    let marker1 = tmp.path().join("ran1");
+    let marker2 = tmp.path().join("ran2");
+
+    for (dir, name, marker) in [
+        (&dir1, "10-first.sh", &marker1),
+        (&dir2, "20-second.sh", &marker2),
+    ] {
+        let pre = dir.join("hooks.d").join("pre-compact");
+        fs::create_dir_all(&pre).expect("create pre-compact dir");
+        let hook_path = pre.join(name);
+        let script = format!(
+            "#!/bin/sh\ncat >/dev/null\ntouch '{}'\necho '{{}}'\n",
+            marker.display()
+        );
+        fs::write(&hook_path, script).expect("write hook");
+        #[cfg(unix)]
+        {
+            let mut perms = fs::metadata(&hook_path).expect("metadata").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&hook_path, perms).expect("chmod");
+        }
+    }
+
+    let mut client = McpTestClient::spawn(&[
+        "--hooks-dir",
+        dir1.to_str().unwrap(),
+        "--hooks-dir",
+        dir2.to_str().unwrap(),
+    ]);
+
+    let resp = client.request(
+        1,
+        "tools/call",
+        json!({
+            "name": "compact_messages",
+            "arguments": {
+                "discover_hooks": true,
+                "messages": [{ "role": "user", "content": "hello world" }]
+            }
+        }),
+    );
+    assert_eq!(resp["result"]["isError"], false);
+    assert!(marker1.exists(), "hook from first --hooks-dir did not run");
+    assert!(marker2.exists(), "hook from second --hooks-dir did not run");
+}
+
+#[test]
+fn mcp_compact_messages_honours_threshold_and_target_tokens() {
+    let mut client = McpTestClient::spawn(&[]);
+    let long_messages: Vec<Value> = (0..12)
+        .map(|i| {
+            json!({
+                "role": if i % 2 == 0 { "user" } else { "assistant" },
+                "content": format!("Message {i}: {}", "alpha beta gamma delta ".repeat(20))
+            })
+        })
+        .collect();
+
+    // threshold_tokens alone constrains effective target below threshold.
+    let th_only = client.request(
+        1,
+        "tools/call",
+        json!({
+            "name": "compact_messages",
+            "arguments": {
+                "messages": long_messages,
+                "threshold_tokens": 120
+            }
+        }),
+    );
+    assert_eq!(th_only["result"]["isError"], false);
+    let th_after = th_only["result"]["structuredContent"]["tokens_after"]
+        .as_u64()
+        .unwrap();
+    let th_before = th_only["result"]["structuredContent"]["tokens_before"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        th_after < th_before,
+        "expected threshold_tokens=120 to trigger compaction (before={th_before}, after={th_after})"
+    );
+
+    // target_tokens alone compacts toward target.
+    let tg_only = client.request(
+        2,
+        "tools/call",
+        json!({
+            "name": "compact_messages",
+            "arguments": {
+                "messages": long_messages,
+                "target_tokens": 80
+            }
+        }),
+    );
+    assert_eq!(tg_only["result"]["isError"], false);
+    assert!(
+        tg_only["result"]["structuredContent"]["tokens_after"]
+            .as_u64()
+            .unwrap()
+            < th_before
+    );
+
+    // Both threshold_tokens and target_tokens together succeed.
+    let both = client.request(
+        3,
+        "tools/call",
+        json!({
+            "name": "compact_messages",
+            "arguments": {
+                "messages": long_messages,
+                "threshold_tokens": 200,
+                "target_tokens": 100
+            }
+        }),
+    );
+    assert_eq!(both["result"]["isError"], false);
+    assert!(
+        both["result"]["structuredContent"]["tokens_after"]
+            .as_u64()
+            .unwrap()
+            < th_before
+    );
 }
