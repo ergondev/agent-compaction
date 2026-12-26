@@ -26,7 +26,7 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 
     let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
     let mut cx = Context::from_waker(&waker);
-    let mut pinned = Box::pin(future);
+    let mut pinned = std::pin::pin!(future);
     loop {
         match pinned.as_mut().poll(&mut cx) {
             Poll::Ready(val) => return val,
