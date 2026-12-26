@@ -254,8 +254,8 @@ pub struct ProxyArgs {
     #[arg(long, ignore_case = true)]
     pub budget_tier: Option<BudgetTier>,
 
-    /// Per-model context window override in `<model>=<tokens>` form (repeatable; overrides `$AGENT_COMPACTION_MODEL_CONTEXT_WINDOWS`).
-    #[arg(long = "model-context-window")]
+    /// Per-model context window override in `<model>=<tokens>` form (repeatable; overrides `$AGENT_COMPACTION_MODEL_CONTEXT_WINDOWS`). Use `--model-context-window=<model>=<tokens>` when `<model>` starts with `-`.
+    #[arg(long = "model-context-window", allow_hyphen_values = true)]
     pub model_context_windows: Vec<String>,
 
     /// Maximum inline wait time in milliseconds before failing open.
@@ -1145,5 +1145,41 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn cli_parses_leading_dash_model_context_window() {
+        let eq_form = Cli::try_parse_from([
+            "agent-compaction",
+            "proxy",
+            "--upstream",
+            "http://127.0.0.1:8080",
+            "--model-context-window=-custom=32768",
+        ])
+        .unwrap();
+        match eq_form.command {
+            Commands::Proxy(args) => {
+                let map = parse_model_context_windows(None, &args.model_context_windows).unwrap();
+                assert_eq!(map.get("-custom"), Some(&32_768));
+            }
+            _ => panic!("expected proxy subcommand"),
+        }
+
+        let space_form = Cli::try_parse_from([
+            "agent-compaction",
+            "proxy",
+            "--upstream",
+            "http://127.0.0.1:8080",
+            "--model-context-window",
+            "-custom=32768",
+        ])
+        .unwrap();
+        match space_form.command {
+            Commands::Proxy(args) => {
+                let map = parse_model_context_windows(None, &args.model_context_windows).unwrap();
+                assert_eq!(map.get("-custom"), Some(&32_768));
+            }
+            _ => panic!("expected proxy subcommand"),
+        }
     }
 }

@@ -331,6 +331,7 @@ struct ProxyState {
     tls_config: Option<Arc<ClientConfig>>,
     prefix_cache: Mutex<PrefixCache>,
     learned_context_windows: Mutex<HashMap<String, u64>>,
+    max_succeeded_prompt_tokens: Mutex<HashMap<String, u64>>,
     stats: ProxyStats,
 }
 
@@ -377,9 +378,63 @@ fn resolve_model_context_window(state: &ProxyState, model: &str) -> Option<u64> 
     state.config.model_context_windows.get("*").copied()
 }
 
+fn record_succeeded_prompt_tokens(state: &ProxyState, model: &str, tokens: u64) {
+    if tokens == 0 {
+        return;
+    }
+    let normalized = normalize_model_key(model);
+    if normalized.is_empty() || normalized == "unknown" {
+        return;
+    }
+    let mut floors = state
+        .max_succeeded_prompt_tokens
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = floors.entry(normalized.clone()).or_insert(0);
+    if tokens > *entry {
+        *entry = tokens;
+    }
+    if let Some((_, stripped)) = normalized.split_once('/') {
+        let stripped = stripped.trim();
+        if !stripped.is_empty() {
+            let entry = floors.entry(stripped.to_owned()).or_insert(0);
+            if tokens > *entry {
+                *entry = tokens;
+            }
+        }
+    }
+}
+
+fn get_max_succeeded_prompt_tokens(state: &ProxyState, model: &str) -> Option<u64> {
+    let normalized = normalize_model_key(model);
+    if normalized.is_empty() || normalized == "unknown" {
+        return None;
+    }
+    let floors = state
+        .max_succeeded_prompt_tokens
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(&floor) = floors.get(&normalized) {
+        return Some(floor);
+    }
+    if let Some((_, stripped)) = normalized.split_once('/') {
+        let stripped = stripped.trim();
+        if !stripped.is_empty() {
+            return floors.get(stripped).copied();
+        }
+    }
+    None
+}
+
 fn learn_model_context_window(state: &ProxyState, model: &str, window: u64) {
     let normalized = normalize_model_key(model);
     if normalized.is_empty() || normalized == "unknown" {
+        return;
+    }
+    // Never shrink an unconfigured model below a prompt size that already succeeded.
+    if let Some(floor) = get_max_succeeded_prompt_tokens(state, model)
+        && window < floor
+    {
         return;
     }
     let mut learned = state
@@ -514,6 +569,7 @@ fn prepare_listener_and_state(
         tls_config,
         prefix_cache: Mutex::new(PrefixCache::default()),
         learned_context_windows: Mutex::new(HashMap::new()),
+        max_succeeded_prompt_tokens: Mutex::new(HashMap::new()),
         stats: ProxyStats::default(),
     });
 
@@ -635,6 +691,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
 
     let mut forward_body = req.body.clone();
     let mut wire_ctx = inspect_wire_request(&req, &state);
+    let mut sent_prompt_tokens: u64 = 0;
 
     if let Some(ctx) = wire_ctx.as_mut() {
         // 1. Prefix-cache splicing before checking threshold.
@@ -663,6 +720,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
         let estimated_tokens = ctx
             .overhead_tokens
             .saturating_add(adapter.estimate_tokens(&ctx.working_messages));
+        sent_prompt_tokens = estimated_tokens;
 
         let (effective_threshold, effective_target_total) =
             resolve_proactive_limits(&state, &ctx.model);
@@ -693,6 +751,9 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
                         {
                             forward_body = bytes;
                             ctx.working_messages = result.messages.clone();
+                            sent_prompt_tokens = ctx
+                                .overhead_tokens
+                                .saturating_add(enc_adapter.estimate_tokens(&ctx.working_messages));
                             update_prefix_cache(
                                 &state,
                                 &ctx.session_id,
@@ -839,6 +900,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
                     return;
                 }
                 Ok(http::SsePeekOutcome::Forward(buffered)) => {
+                    record_succeeded_prompt_tokens(&state, &ctx.model, sent_prompt_tokens);
                     let _ = http::stream_sse_after_peek(
                         &mut client,
                         &resp_head,
@@ -884,6 +946,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
                     return;
                 }
                 Ok(http::SsePeekOutcome::Forward(buffered)) => {
+                    record_succeeded_prompt_tokens(&state, &ctx.model, sent_prompt_tokens);
                     let _ = http::stream_sse_after_peek(
                         &mut client,
                         &resp_head,
@@ -906,6 +969,11 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
     }
 
     // 5. Stream normal / SSE response directly to client.
+    if (200..300).contains(&resp_head.status_code)
+        && let Some(ctx) = wire_ctx.as_ref()
+    {
+        record_succeeded_prompt_tokens(&state, &ctx.model, sent_prompt_tokens);
+    }
     let _ = http::stream_response_to_client(&mut client, &resp_head, &mut upstream_reader, is_head);
 }
 
@@ -920,7 +988,10 @@ fn attempt_overflow_retry(
 ) -> bool {
     state.stats.overflow_retries.fetch_add(1, Ordering::Relaxed);
     let parsed_window = parse_overflow_context_window(error_body);
-    if let Some(window) = parsed_window {
+    let effective_parsed_window = parsed_window.filter(|&window| {
+        get_max_succeeded_prompt_tokens(state, &ctx.model).is_none_or(|floor| window >= floor)
+    });
+    if let Some(window) = effective_parsed_window {
         learn_model_context_window(state, &ctx.model, window);
     }
 
@@ -935,7 +1006,8 @@ fn attempt_overflow_retry(
     {
         target_total = target_total.min(cap);
     }
-    if let Some(window) = parsed_window.or_else(|| resolve_model_context_window(state, &ctx.model))
+    if let Some(window) =
+        effective_parsed_window.or_else(|| resolve_model_context_window(state, &ctx.model))
     {
         let window_target_pct = if state.config.budget_tier.is_some() {
             BUDGET_TIER_WINDOW_TARGET_PCT
@@ -1006,6 +1078,10 @@ fn attempt_overflow_retry(
     let Ok(retry_head) = http::read_response_head(&mut retry_reader) else {
         return false;
     };
+    if (200..300).contains(&retry_head.status_code) {
+        let retry_tokens = ctx.overhead_tokens.saturating_add(result.tokens_after);
+        record_succeeded_prompt_tokens(state, &ctx.model, retry_tokens);
+    }
     let _ = http::stream_response_to_client(client, &retry_head, &mut retry_reader, false);
     true
 }
@@ -1273,6 +1349,7 @@ mod tests {
             tls_config: None,
             prefix_cache: Mutex::new(PrefixCache::default()),
             learned_context_windows: Mutex::new(HashMap::new()),
+            max_succeeded_prompt_tokens: Mutex::new(HashMap::new()),
             stats: ProxyStats::default(),
         };
 
@@ -1319,6 +1396,7 @@ mod tests {
             tls_config: None,
             prefix_cache: Mutex::new(PrefixCache::default()),
             learned_context_windows: Mutex::new(HashMap::new()),
+            max_succeeded_prompt_tokens: Mutex::new(HashMap::new()),
             stats: ProxyStats::default(),
         };
 
@@ -1401,6 +1479,44 @@ mod tests {
         assert_eq!(
             explicit_cfg.effective_limits_for_request(None),
             (40_000, 39_999)
+        );
+    }
+
+    #[test]
+    fn learn_model_context_window_respects_succeeded_prompt_floor() {
+        let upstream = UpstreamUrl::parse("http://127.0.0.1:8080").unwrap();
+        let cfg = ProxyConfig::new("127.0.0.1:0", upstream);
+        let state = ProxyState {
+            config: cfg,
+            tls_config: None,
+            prefix_cache: Mutex::new(PrefixCache::default()),
+            learned_context_windows: Mutex::new(HashMap::new()),
+            max_succeeded_prompt_tokens: Mutex::new(HashMap::new()),
+            stats: ProxyStats::default(),
+        };
+
+        record_succeeded_prompt_tokens(&state, "local/custom-model", 20_000);
+        // Smaller prompt must not lower the floor.
+        record_succeeded_prompt_tokens(&state, "local/custom-model", 5_000);
+        assert_eq!(
+            get_max_succeeded_prompt_tokens(&state, "custom-model"),
+            Some(20_000)
+        );
+
+        // Bogus smaller window is ignored (both full and stripped model keys).
+        learn_model_context_window(&state, "local/custom-model", 4_096);
+        learn_model_context_window(&state, "custom-model", 4_096);
+        assert_eq!(resolve_model_context_window(&state, "custom-model"), None);
+        assert_eq!(
+            resolve_model_context_window(&state, "local/custom-model"),
+            None
+        );
+
+        // Valid window >= floor is learned normally.
+        learn_model_context_window(&state, "local/custom-model", 32_768);
+        assert_eq!(
+            resolve_model_context_window(&state, "custom-model"),
+            Some(32_768)
         );
     }
 }
