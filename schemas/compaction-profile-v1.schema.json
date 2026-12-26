@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergondev.org/schemas/agent-compaction/compaction-profile-v1.schema.json",
+  "title": "CompactionProfileV1",
+  "description": "Role-based compaction profile controlling thresholds, caps, retention, reasoning policy, chatter stripping, and optional pinned role contract.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "level",
+    "threshold_ratio",
+    "target_ratio",
+    "preserve_recent",
+    "reasoning_policy"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "level": {
+      "type": "string",
+      "enum": ["light", "balanced", "aggressive", "razor"]
+    },
+    "threshold_ratio": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 1
+    },
+    "target_ratio": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 1
+    },
+    "threshold_tokens_cap": {
+      "type": ["integer", "null"],
+      "minimum": 1
+    },
+    "target_tokens_cap": {
+      "type": ["integer", "null"],
+      "minimum": 1
+    },
+    "preserve_recent": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "reasoning_policy": {
+      "type": "string",
+      "enum": ["keep", "abridge", "strip_thinking_and_tool_traces"]
+    },
+    "role_contract": {
+      "type": ["string", "null"]
+    },
+    "strip_chatter": {
+      "type": "boolean",
+      "default": false
+    },
+    "supersede_keyed_state": {
+      "type": "boolean",
+      "default": true
+    },
+    "protect_latest_state_blocks": {
+      "type": "boolean",
+      "default": true
+    }
+  }
+}

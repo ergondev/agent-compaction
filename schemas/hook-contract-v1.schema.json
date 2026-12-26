@@ -1,0 +1,248 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergondev.org/schemas/agent-compaction/hook-contract-v1.schema.json",
+  "title": "HookContractV1",
+  "description": "Additive v1 hook contract covering PreCompact, PreEvict, and PostCompact payloads.",
+  "$defs": {
+    "hookEvent": {
+      "type": "string",
+      "enum": ["pre_compact", "pre-compact", "pre-evict", "pre_evict", "post_compact", "post-compact"]
+    },
+    "providerKind": {
+      "type": "string",
+      "enum": ["claude", "gemini", "codex", "opencode", "grok", "kimi", "pi", "zcode", "generic"]
+    },
+    "compactionTrigger": {
+      "type": "string",
+      "enum": ["periodic", "auto", "manual", "overflow"]
+    },
+    "compactionOutcome": {
+      "type": "string",
+      "enum": ["applied", "fallback", "deferred", "error"]
+    },
+    "hookDecision": {
+      "type": "string",
+      "enum": ["allow", "defer"]
+    },
+    "skillRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "path"],
+      "properties": {
+        "name": { "type": "string" },
+        "path": { "type": "string" }
+      }
+    },
+    "pinnedContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "text"],
+      "properties": {
+        "id": { "type": "string" },
+        "text": { "type": "string" }
+      }
+    },
+    "rehydrateBlock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "role", "text"],
+      "properties": {
+        "id": { "type": "string" },
+        "role": { "type": "string" },
+        "text": { "type": "string" }
+      }
+    },
+    "evictedItem": {
+      "$ref": "eviction-event-v1.schema.json"
+    },
+    "pinSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["index", "summary"],
+      "properties": {
+        "index": { "type": "integer", "minimum": 0 },
+        "summary": { "type": "string" }
+      }
+    },
+    "evictionCategory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["index", "category"],
+      "properties": {
+        "index": { "type": "integer", "minimum": 0 },
+        "category": { "type": "string" },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        }
+      }
+    },
+    "PreCompactInput": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "event",
+        "compaction_id",
+        "session_id",
+        "provider",
+        "model",
+        "trigger",
+        "tokens_before",
+        "target_tokens"
+      ],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "event": { "enum": ["pre_compact", "pre-compact"] },
+        "compaction_id": { "type": "string" },
+        "session_id": { "type": "string" },
+        "thread_id": { "type": ["string", "null"] },
+        "parent_thread_id": { "type": ["string", "null"] },
+        "run_id": { "type": ["string", "null"] },
+        "project": { "type": ["string", "null"] },
+        "provider": { "$ref": "#/$defs/providerKind" },
+        "model": { "type": "string" },
+        "trigger": { "$ref": "#/$defs/compactionTrigger" },
+        "tokens_before": { "type": "integer", "minimum": 0 },
+        "target_tokens": { "type": "integer", "minimum": 0 },
+        "cwd": { "type": ["string", "null"] },
+        "transcript_path": { "type": ["string", "null"] },
+        "issue_ids": { "type": "array", "items": { "type": "string" } },
+        "active_skills": { "type": "array", "items": { "$ref": "#/$defs/skillRef" } },
+        "messages": { "type": "array", "items": {} }
+      }
+    },
+    "PreCompactOutput": {
+      "type": "object",
+      "properties": {
+        "decision": { "$ref": "#/$defs/hookDecision" },
+        "reason": { "type": ["string", "null"] },
+        "protect_indices": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "protect_tool_use_ids": { "type": "array", "items": { "type": "string" } },
+        "pinned_context": { "type": "array", "items": { "$ref": "#/$defs/pinnedContext" } },
+        "extra_instructions": { "type": "array", "items": { "type": "string" } },
+        "pinned_skills": { "type": "array", "items": { "$ref": "#/$defs/skillRef" } },
+        "metadata": { "type": ["object", "null"] }
+      }
+    },
+    "PreEvictInput": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "event",
+        "compaction_id",
+        "session_id",
+        "evicted_items",
+        "context_tokens_before",
+        "target_tokens"
+      ],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "event": { "enum": ["pre-evict", "pre_evict"] },
+        "compaction_id": { "type": "string" },
+        "session_id": { "type": "string" },
+        "thread_id": { "type": ["string", "null"] },
+        "run_id": { "type": ["string", "null"] },
+        "project": { "type": ["string", "null"] },
+        "evicted_items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/evictedItem" }
+        },
+        "context_tokens_before": { "type": "integer", "minimum": 0 },
+        "target_tokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "PreEvictOutput": {
+      "type": "object",
+      "properties": {
+        "veto_indices": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 },
+          "default": []
+        },
+        "pin_summaries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/pinSummary" },
+          "default": []
+        },
+        "categorise": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/evictionCategory" },
+          "default": []
+        },
+        "continue_compaction": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "PostCompactInput": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "event",
+        "compaction_id",
+        "session_id",
+        "provider",
+        "model",
+        "trigger",
+        "outcome",
+        "tokens_before",
+        "tokens_after",
+        "duration_ms"
+      ],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "event": { "enum": ["post_compact", "post-compact"] },
+        "compaction_id": { "type": "string" },
+        "session_id": { "type": "string" },
+        "thread_id": { "type": ["string", "null"] },
+        "parent_thread_id": { "type": ["string", "null"] },
+        "run_id": { "type": ["string", "null"] },
+        "project": { "type": ["string", "null"] },
+        "provider": { "$ref": "#/$defs/providerKind" },
+        "model": { "type": "string" },
+        "trigger": { "$ref": "#/$defs/compactionTrigger" },
+        "outcome": { "$ref": "#/$defs/compactionOutcome" },
+        "reason": { "type": ["string", "null"] },
+        "tokens_before": { "type": "integer", "minimum": 0 },
+        "tokens_after": { "type": "integer", "minimum": 0 },
+        "duration_ms": { "type": "integer", "minimum": 0 },
+        "cwd": { "type": ["string", "null"] },
+        "transcript_path": { "type": ["string", "null"] },
+        "compacted_summary": { "type": ["string", "null"] },
+        "rehydrate_budget_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "active_skills": { "type": "array", "items": { "$ref": "#/$defs/skillRef" } },
+        "evicted_items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/evictedItem" },
+          "default": []
+        },
+        "metadata": { "type": "object", "default": {} }
+      }
+    },
+    "PostCompactOutput": {
+      "type": "object",
+      "properties": {
+        "rehydrate_blocks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/rehydrateBlock" },
+          "default": []
+        },
+        "reload_skills": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillRef" },
+          "default": []
+        }
+      }
+    }
+  },
+  "anyOf": [
+    { "$ref": "#/$defs/PreCompactInput" },
+    { "$ref": "#/$defs/PreCompactOutput" },
+    { "$ref": "#/$defs/PreEvictInput" },
+    { "$ref": "#/$defs/PreEvictOutput" },
+    { "$ref": "#/$defs/PostCompactInput" },
+    { "$ref": "#/$defs/PostCompactOutput" }
+  ]
+}

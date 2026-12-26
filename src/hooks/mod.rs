@@ -8,9 +8,12 @@ pub use discovery::{
 };
 pub use runner::{
     HookExecutionRecord, HookRunner, HookStatus, PostCompactReport, PreCompactReport,
+    PreEvictReport,
 };
 pub use schema::{
-    CompactionOutcome, CompactionTrigger, DEFAULT_HOOK_TIMEOUT_MS, HOOK_SCHEMA_VERSION_V1,
-    HookDecision, HookEvent, PinnedContext, PostCompactInput, PostCompactOutput, PreCompactInput,
-    PreCompactOutput, ProviderKind, RehydrateBlock, SkillRef,
+    CompactionOutcome, CompactionTrigger, DEFAULT_HOOK_TIMEOUT_MS, EvictedItem, EvictionAction,
+    EvictionCategory, HOOK_SCHEMA_VERSION_V1, HookDecision, HookEvent,
+    MAX_EVICTED_ITEM_CONTENT_BYTES, PinSummary, PinnedContext, PostCompactInput, PostCompactOutput,
+    PreCompactInput, PreCompactOutput, PreEvictInput, PreEvictOutput, ProviderKind, RehydrateBlock,
+    SkillRef, extract_evicted_content_preview, truncate_utf8_bytes,
 };

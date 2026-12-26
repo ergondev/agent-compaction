@@ -6,11 +6,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::adapters::{DecodedPayload, WireFormat, estimate_value_tokens};
+use crate::adapters::{
+    DecodedPayload, WireFormat, estimate_value_tokens, extract_tool_result_ids_any,
+    extract_tool_use_ids_any,
+};
 use crate::hooks::{
-    CompactionOutcome, CompactionTrigger, HOOK_SCHEMA_VERSION_V1, HookEvent, HookRunner,
-    PinnedContext, PostCompactInput, PostCompactReport, PreCompactInput, PreCompactReport,
-    ProviderKind, RehydrateBlock, SkillRef,
+    CompactionOutcome, CompactionTrigger, EvictedItem, EvictionAction, HOOK_SCHEMA_VERSION_V1,
+    HookEvent, HookRunner, MAX_EVICTED_ITEM_CONTENT_BYTES, PinnedContext, PostCompactInput,
+    PostCompactReport, PreCompactInput, PreCompactReport, PreEvictInput, PreEvictReport,
+    ProviderKind, RehydrateBlock, SkillRef, extract_evicted_content_preview,
 };
 use crate::profiles::CompactionProfile;
 use crate::scoring::{
@@ -324,9 +328,13 @@ where
 pub struct CompactionRequest {
     pub compaction_id: Option<String>,
     pub session_id: String,
+    #[serde(default)]
     pub thread_id: Option<String>,
+    #[serde(default)]
     pub parent_thread_id: Option<String>,
+    #[serde(default)]
     pub run_id: Option<String>,
+    #[serde(default)]
     pub project: Option<String>,
     pub provider: ProviderKind,
     pub model: String,
@@ -365,7 +373,11 @@ pub struct CompactionResult {
     pub rehydrate_blocks: Vec<RehydrateBlock>,
     pub reload_skills: Vec<SkillRef>,
     pub pre_compact_report: PreCompactReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_evict_report: Option<PreEvictReport>,
     pub post_compact_report: PostCompactReport,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evicted_items: Vec<EvictedItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub superseded: Vec<SupersededRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -473,6 +485,8 @@ impl CompactionEngine {
             dropped_count,
             superseded,
             live_state,
+            evicted_items,
+            pre_evict_report,
         ) = if pre_report.deferred && request.trigger != CompactionTrigger::Overflow {
             (
                 CompactionOutcome::Deferred,
@@ -487,6 +501,8 @@ impl CompactionEngine {
                 0,
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
+                None,
             )
         } else {
             let mut protect_indices: BTreeSet<usize> =
@@ -516,6 +532,7 @@ impl CompactionEngine {
             let superseded_messages: Vec<Value>;
             let mut superseded_records: Vec<SupersededRecord> = Vec::new();
             let mut live_state_entries: Vec<LiveStateEntry> = Vec::new();
+            let after_supersede_orig_indices: Vec<usize>;
             let after_supersede: &[Value] = if supersede_enabled {
                 let sup = supersede_keyed_state_blocks(&request.messages, &protect_indices);
                 let remapped_hook: BTreeSet<usize> = sup
@@ -542,15 +559,18 @@ impl CompactionEngine {
                 protect_indices = remapped_protect;
                 superseded_records = sup.superseded;
                 live_state_entries = sup.live_entries;
+                after_supersede_orig_indices = sup.original_indices;
                 superseded_messages = sup.messages;
                 &superseded_messages
             } else {
+                after_supersede_orig_indices = (0..request.messages.len()).collect();
                 &request.messages
             };
 
             // Apply profile pre-scoring transform (thinking/tool-trace/chatter stripping)
             // while preserving protected indices, skill spans, tool errors, and final summaries.
             let transformed_messages: Vec<Value>;
+            let working_orig_indices: Vec<usize>;
             let working_messages: &[Value] = if let Some(profile) = &request.profile {
                 let transformed = apply_profile_prescore_transform(
                     after_supersede,
@@ -570,6 +590,11 @@ impl CompactionEngine {
                         hook_protect_indices.contains(orig_idx).then_some(new_idx)
                     })
                     .collect();
+                working_orig_indices = transformed
+                    .original_indices
+                    .iter()
+                    .map(|&i| after_supersede_orig_indices[i])
+                    .collect();
                 transformed_messages = transformed.messages;
                 let refreshed =
                     detect_protected_skill_spans(&transformed_messages, &request.active_skills);
@@ -583,6 +608,7 @@ impl CompactionEngine {
                 }
                 &transformed_messages
             } else {
+                working_orig_indices = after_supersede_orig_indices;
                 after_supersede
             };
 
@@ -632,69 +658,125 @@ impl CompactionEngine {
                 pinned_context: &effective_pinned,
             };
 
-            match self
+            let run_result = match self
                 .strategy
                 .compact_with_preserve_recent(&plan, profile_preserve_recent)
             {
-                Ok(output) => {
-                    let dropped = messages_before.saturating_sub(output.messages.len());
+                Ok(output) => Ok((CompactionOutcome::Applied, None, output)),
+                Err(primary_err) => {
+                    if let Some(fallback) = &self.fallback {
+                        match fallback.fallback_with_preserve_recent(&plan, profile_preserve_recent)
+                        {
+                            Ok(fb_output) => Ok((
+                                CompactionOutcome::Fallback,
+                                Some(primary_err.to_string()),
+                                fb_output,
+                            )),
+                            Err(fb_err) => Err(format!("{primary_err}; fallback: {fb_err}")),
+                        }
+                    } else {
+                        Err(primary_err.to_string())
+                    }
+                }
+            };
+
+            match run_result {
+                Ok((run_outcome, run_reason, output)) => {
+                    let drop_reason = if run_outcome == CompactionOutcome::Fallback {
+                        "overflow_fallback"
+                    } else {
+                        "low_salience"
+                    };
+                    let mut candidate_evicted = collect_candidate_evicted_items(
+                        &request.messages,
+                        &superseded_records,
+                        &working_orig_indices,
+                        &output.messages,
+                        drop_reason,
+                    );
+
+                    let mut final_messages = output.messages;
+                    let mut final_tokens_after = output.tokens_after;
+                    let mut pre_evict_report = None;
+
+                    if !candidate_evicted.is_empty()
+                        && !self.hook_runner.discovered().pre_evict.is_empty()
+                    {
+                        let pre_evict_input = PreEvictInput {
+                            schema_version: HOOK_SCHEMA_VERSION_V1,
+                            event: HookEvent::PreEvict,
+                            compaction_id: compaction_id.clone(),
+                            session_id: request.session_id.clone(),
+                            thread_id: request.thread_id.clone(),
+                            run_id: request.run_id.clone(),
+                            project: request.project.clone(),
+                            evicted_items: candidate_evicted.clone(),
+                            context_tokens_before: tokens_before,
+                            target_tokens: effective_target_tokens,
+                        };
+                        let ev_report = self.hook_runner.run_pre_evict(&pre_evict_input);
+
+                        // Collect vetoed indices that were actually eviction candidates, plus
+                        // any paired tool_use/tool_result messages so pairs stay intact.
+                        let candidate_idx_set: BTreeSet<usize> =
+                            candidate_evicted.iter().map(|e| e.index).collect();
+                        let vetoed_orig: BTreeSet<usize> = expand_veto_indices_with_tool_pairs(
+                            &request.messages,
+                            &ev_report.veto_indices,
+                            &candidate_idx_set,
+                        );
+
+                        if !vetoed_orig.is_empty() {
+                            final_messages = reinsert_vetoed_messages(
+                                &request.messages,
+                                &final_messages,
+                                &vetoed_orig,
+                            );
+                            candidate_evicted.retain(|item| !vetoed_orig.contains(&item.index));
+                            superseded_records
+                                .retain(|rec| !vetoed_orig.contains(&rec.original_index));
+                        }
+
+                        if !ev_report.pin_summaries.is_empty() {
+                            inject_pin_summaries(&mut final_messages, &ev_report.pin_summaries);
+                        }
+
+                        if !vetoed_orig.is_empty() || !ev_report.pin_summaries.is_empty() {
+                            final_tokens_after =
+                                final_messages.iter().map(estimate_value_tokens).sum();
+                        }
+
+                        pre_evict_report = Some(ev_report);
+                    }
+
+                    let dropped = messages_before.saturating_sub(final_messages.len());
                     (
-                        CompactionOutcome::Applied,
-                        None,
-                        output.messages,
-                        output.tokens_after,
+                        run_outcome,
+                        run_reason,
+                        final_messages,
+                        final_tokens_after,
                         output.compacted_summary,
                         protected_count,
                         dropped,
                         superseded_records,
                         live_state_entries,
+                        candidate_evicted,
+                        pre_evict_report,
                     )
                 }
-                Err(primary_err) => {
-                    if let Some(fallback) = &self.fallback {
-                        match fallback.fallback_with_preserve_recent(&plan, profile_preserve_recent)
-                        {
-                            Ok(fb_output) => {
-                                let dropped =
-                                    messages_before.saturating_sub(fb_output.messages.len());
-                                (
-                                    CompactionOutcome::Fallback,
-                                    Some(primary_err.to_string()),
-                                    fb_output.messages,
-                                    fb_output.tokens_after,
-                                    fb_output.compacted_summary,
-                                    protected_count,
-                                    dropped,
-                                    superseded_records,
-                                    live_state_entries,
-                                )
-                            }
-                            Err(fb_err) => (
-                                CompactionOutcome::Error,
-                                Some(format!("{primary_err}; fallback: {fb_err}")),
-                                request.messages.clone(),
-                                tokens_before,
-                                None,
-                                protected_count,
-                                0,
-                                Vec::new(),
-                                Vec::new(),
-                            ),
-                        }
-                    } else {
-                        (
-                            CompactionOutcome::Error,
-                            Some(primary_err.to_string()),
-                            request.messages.clone(),
-                            tokens_before,
-                            None,
-                            protected_count,
-                            0,
-                            Vec::new(),
-                            Vec::new(),
-                        )
-                    }
-                }
+                Err(err_msg) => (
+                    CompactionOutcome::Error,
+                    Some(err_msg),
+                    request.messages.clone(),
+                    tokens_before,
+                    None,
+                    protected_count,
+                    0,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                ),
             }
         };
 
@@ -722,6 +804,7 @@ impl CompactionEngine {
             compacted_summary: compacted_summary.clone(),
             rehydrate_budget_tokens: request.rehydrate_budget_tokens,
             active_skills: request.active_skills,
+            evicted_items: evicted_items.clone(),
             metadata: serde_json::Map::new(),
         };
 
@@ -760,9 +843,210 @@ impl CompactionEngine {
             rehydrate_blocks,
             reload_skills,
             pre_compact_report: pre_report,
+            pre_evict_report,
             post_compact_report: post_report,
+            evicted_items,
             superseded,
             live_state,
+        }
+    }
+}
+
+fn message_role(msg: &Value) -> String {
+    msg.get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned()
+}
+
+fn collect_candidate_evicted_items(
+    original_messages: &[Value],
+    superseded_records: &[SupersededRecord],
+    working_orig_indices: &[usize],
+    output_messages: &[Value],
+    drop_reason: &str,
+) -> Vec<EvictedItem> {
+    let mut items = Vec::new();
+    let mut seen_indices = BTreeSet::new();
+
+    // 1. Superseded keyed live-state messages.
+    for rec in superseded_records {
+        if let Some(msg) = original_messages.get(rec.original_index)
+            && seen_indices.insert(rec.original_index)
+        {
+            items.push(EvictedItem {
+                index: rec.original_index,
+                action: EvictionAction::Supersede,
+                reason: format!("superseded_by:{}", rec.superseded_by_index),
+                score: None,
+                role: rec.role.clone(),
+                content: extract_evicted_content_preview(msg, MAX_EVICTED_ITEM_CONTENT_BYTES),
+                state_key: Some(rec.state_key.clone()),
+            });
+        }
+    }
+
+    // 2. Track exact surviving message occurrences (multiset count) so duplicate message
+    //    objects are handled accurately.
+    let mut surviving_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for msg in output_messages {
+        let key = msg.to_string();
+        *surviving_counts.entry(key).or_insert(0) += 1;
+    }
+
+    let working_orig_set: BTreeSet<usize> = working_orig_indices.iter().copied().collect();
+    for (orig_idx, msg) in original_messages.iter().enumerate() {
+        if seen_indices.contains(&orig_idx) {
+            continue;
+        }
+        let key = msg.to_string();
+        if let Some(count) = surviving_counts.get_mut(&key)
+            && *count > 0
+        {
+            *count -= 1;
+            continue;
+        }
+        // Messages dropped during prescore transform vs strategy/fallback.
+        let reason = if !working_orig_set.contains(&orig_idx) {
+            "prescore_drop".to_owned()
+        } else {
+            drop_reason.to_owned()
+        };
+        seen_indices.insert(orig_idx);
+        items.push(EvictedItem {
+            index: orig_idx,
+            action: EvictionAction::Drop,
+            reason,
+            score: None,
+            role: message_role(msg),
+            content: extract_evicted_content_preview(msg, MAX_EVICTED_ITEM_CONTENT_BYTES),
+            state_key: None,
+        });
+    }
+
+    items.sort_by_key(|item| item.index);
+    items
+}
+
+fn expand_veto_indices_with_tool_pairs(
+    original_messages: &[Value],
+    requested_vetos: &[usize],
+    candidate_indices: &BTreeSet<usize>,
+) -> BTreeSet<usize> {
+    let mut vetoed = BTreeSet::new();
+    let mut related_tool_ids = HashSet::new();
+
+    for &idx in requested_vetos {
+        if idx < original_messages.len() && candidate_indices.contains(&idx) {
+            vetoed.insert(idx);
+            let msg = &original_messages[idx];
+            related_tool_ids.extend(extract_tool_use_ids_any(msg));
+            related_tool_ids.extend(extract_tool_result_ids_any(msg));
+        }
+    }
+
+    let mut changed = !related_tool_ids.is_empty();
+    while changed {
+        changed = false;
+        for &cand_idx in candidate_indices {
+            if vetoed.contains(&cand_idx) {
+                continue;
+            }
+            let msg = &original_messages[cand_idx];
+            let use_ids = extract_tool_use_ids_any(msg);
+            let result_ids = extract_tool_result_ids_any(msg);
+            let shares_pair = use_ids
+                .iter()
+                .chain(result_ids.iter())
+                .any(|id| related_tool_ids.contains(id));
+            if shares_pair {
+                vetoed.insert(cand_idx);
+                related_tool_ids.extend(use_ids);
+                related_tool_ids.extend(result_ids);
+                changed = true;
+            }
+        }
+    }
+
+    vetoed
+}
+
+fn reinsert_vetoed_messages(
+    original_messages: &[Value],
+    current_messages: &[Value],
+    vetoed_orig_indices: &BTreeSet<usize>,
+) -> Vec<Value> {
+    let mut orig_pos_by_json: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, msg) in original_messages.iter().enumerate() {
+        orig_pos_by_json
+            .entry(msg.to_string())
+            .or_default()
+            .push(idx);
+    }
+
+    let mut pinned_prefix = Vec::new();
+    let mut keyed: Vec<(usize, Value)> = Vec::new();
+    let mut used_orig: BTreeSet<usize> = vetoed_orig_indices.clone();
+
+    for msg in current_messages {
+        let is_pinned = msg.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+        if is_pinned {
+            pinned_prefix.push(msg.clone());
+            continue;
+        }
+        let key = msg.to_string();
+        if let Some(positions) = orig_pos_by_json.get(&key)
+            && let Some(&pos) = positions.iter().find(|p| !used_orig.contains(p))
+        {
+            used_orig.insert(pos);
+            keyed.push((pos, msg.clone()));
+        } else {
+            keyed.push((usize::MAX, msg.clone()));
+        }
+    }
+
+    for &idx in vetoed_orig_indices {
+        if let Some(msg) = original_messages.get(idx) {
+            keyed.push((idx, msg.clone()));
+        }
+    }
+
+    keyed.sort_by_key(|(pos, _)| *pos);
+
+    let mut result = Vec::with_capacity(pinned_prefix.len() + keyed.len());
+    result.extend(pinned_prefix);
+    result.extend(keyed.into_iter().map(|(_, m)| m));
+    result
+}
+
+fn inject_pin_summaries(messages: &mut Vec<Value>, pin_summaries: &[crate::hooks::PinSummary]) {
+    let mut insert_at = messages
+        .iter()
+        .take_while(|m| m.get("pinned").and_then(Value::as_bool).unwrap_or(false))
+        .count();
+
+    for pin in pin_summaries {
+        let pin_id = format!("pre-evict-pin:{}", pin.index);
+        let already_present = messages.iter().any(|m| {
+            m.get("id").and_then(Value::as_str) == Some(pin_id.as_str())
+                || (m.get("pinned").and_then(Value::as_bool).unwrap_or(false)
+                    && m.get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c == pin.summary))
+        });
+        if !already_present {
+            messages.insert(
+                insert_at,
+                serde_json::json!({
+                    "role": "system",
+                    "id": pin_id,
+                    "content": pin.summary,
+                    "pinned": true,
+                }),
+            );
+            insert_at += 1;
         }
     }
 }

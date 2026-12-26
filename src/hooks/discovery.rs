@@ -37,7 +37,7 @@ pub struct HookDefinition {
 pub struct HookDiscoveryConfig {
     /// Raw `$AGENT_COMPACTION_HOOKS` value (inline JSON or path to a JSON file).
     pub hooks_env: Option<String>,
-    /// `<config_dir>` containing `hooks.d/pre-compact/` and `hooks.d/post-compact/`.
+    /// `<config_dir>` containing `hooks.d/pre-compact/`, `hooks.d/pre-evict/`, and `hooks.d/post-compact/`.
     pub config_dir: Option<PathBuf>,
     /// Default timeout in milliseconds when a hook does not specify `timeout_ms`.
     pub default_timeout_ms: u64,
@@ -85,6 +85,8 @@ impl HookDiscoveryConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiscoveredHooks {
     pub pre_compact: Vec<HookDefinition>,
+    #[serde(default)]
+    pub pre_evict: Vec<HookDefinition>,
     pub post_compact: Vec<HookDefinition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -94,12 +96,15 @@ impl DiscoveredHooks {
     pub fn for_event(&self, event: HookEvent) -> &[HookDefinition] {
         match event {
             HookEvent::PreCompact => &self.pre_compact,
+            HookEvent::PreEvict => &self.pre_evict,
             HookEvent::PostCompact => &self.post_compact,
         }
     }
 
     fn sort_all(&mut self) {
         self.pre_compact
+            .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.command.cmp(&b.command)));
+        self.pre_evict
             .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.command.cmp(&b.command)));
         self.post_compact
             .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.command.cmp(&b.command)));
@@ -171,6 +176,12 @@ pub fn discover_hooks(config: &HookDiscoveryConfig) -> DiscoveredHooks {
             &mut discovered,
         );
         load_drop_in_dir(
+            &hooks_d.join(HookEvent::PreEvict.dir_name()),
+            HookEvent::PreEvict,
+            config.default_timeout_ms,
+            &mut discovered,
+        );
+        load_drop_in_dir(
             &hooks_d.join(HookEvent::PostCompact.dir_name()),
             HookEvent::PostCompact,
             config.default_timeout_ms,
@@ -233,6 +244,7 @@ fn load_env_hooks(raw: &str, default_timeout_ms: u64, out: &mut DiscoveredHooks)
         };
         match def.event {
             HookEvent::PreCompact => out.pre_compact.push(def),
+            HookEvent::PreEvict => out.pre_evict.push(def),
             HookEvent::PostCompact => out.post_compact.push(def),
         }
     }
@@ -291,6 +303,7 @@ fn load_drop_in_dir(
 
         match event {
             HookEvent::PreCompact => out.pre_compact.push(def),
+            HookEvent::PreEvict => out.pre_evict.push(def),
             HookEvent::PostCompact => out.post_compact.push(def),
         }
     }

@@ -11,7 +11,8 @@ use crate::adapters::{TranscriptAdapter, WireFormat, resolve_adapter};
 use crate::engine::{CompactionEngine, CompactionRequest, DeterministicOverflowFallback};
 use crate::hooks::{
     CompactionOutcome, CompactionTrigger, HOOK_SCHEMA_VERSION_V1, HookDiscoveryConfig, HookEvent,
-    HookRunner, PostCompactInput, PreCompactInput, ProviderKind, SkillRef, discover_hooks,
+    HookRunner, PostCompactInput, PreCompactInput, PreEvictInput, ProviderKind, SkillRef,
+    discover_hooks,
 };
 use crate::pre_compact::{
     DEFAULT_SALIENCE_THRESHOLD, DEFAULT_TOP_TURNS, PreCompactOptions, PreCompactOutputFormat,
@@ -846,6 +847,22 @@ fn run_hooks(args: HooksArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<Str
                     let report = runner.run_pre_compact(&input);
                     serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
                 }
+                HookEvent::PreEvict => {
+                    let input = PreEvictInput {
+                        schema_version: HOOK_SCHEMA_VERSION_V1,
+                        event: HookEvent::PreEvict,
+                        compaction_id: "cmp_01dryrun0000000000".to_owned(),
+                        session_id: "dry-run".to_owned(),
+                        thread_id: None,
+                        run_id: None,
+                        project: None,
+                        evicted_items: Vec::new(),
+                        context_tokens_before: 100_000,
+                        target_tokens: 60_000,
+                    };
+                    let report = runner.run_pre_evict(&input);
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+                }
                 HookEvent::PostCompact => {
                     let input = PostCompactInput {
                         schema_version: HOOK_SCHEMA_VERSION_V1,
@@ -869,6 +886,7 @@ fn run_hooks(args: HooksArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<Str
                         compacted_summary: Some("dry-run summary".to_owned()),
                         rehydrate_budget_tokens: Some(4_000),
                         active_skills: Vec::new(),
+                        evicted_items: Vec::new(),
                         metadata: Map::new(),
                     };
                     let report = runner.run_post_compact(&input, &BTreeMap::new());

@@ -226,6 +226,7 @@ fn reload_binary_works_as_post_compact_hook_stdin_dropin() {
         compacted_summary: None,
         rehydrate_budget_tokens: Some(2_000),
         active_skills: Vec::new(),
+        evicted_items: Vec::new(),
         metadata: serde_json::Map::new(),
     };
 

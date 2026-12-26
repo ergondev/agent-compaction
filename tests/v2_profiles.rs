@@ -582,6 +582,7 @@ printf '{{"schema_version":{HOOK_SCHEMA_VERSION_V1},"decision":"allow","protect_
     };
     let runner = HookRunner::new(DiscoveredHooks {
         pre_compact: vec![hook],
+        pre_evict: Vec::new(),
         post_compact: Vec::new(),
         warnings: Vec::new(),
     });
