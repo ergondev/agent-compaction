@@ -1,11 +1,18 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde_json::Value;
 
-use crate::adapters::{is_system_message, is_tool_result_message_any, is_tool_use_message_any};
+use crate::adapters::{
+    extract_tool_result_ids_any, extract_tool_use_ids_any, is_system_message,
+    is_tool_result_message_any, is_tool_use_message_any,
+};
+use crate::profiles::{ROLE_CONTRACT_PIN_ID_PREFIX, ReasoningPolicy};
 use crate::skills::is_skill_protected_message;
 
 use super::groups::{extract_tool_names, is_plain_user_text, message_has_media};
+
+/// Default character limit when abridging thinking/reasoning blocks under `ReasoningPolicy::Abridge`.
+const REASONING_ABRIDGE_CHARS: usize = 200;
 
 /// Default character head/tail limits for abridging user text (never stubbed).
 const USER_HEAD_CHARS: usize = 1_200;
@@ -382,6 +389,336 @@ fn make_folded_narration_marker(count: usize, is_gemini: bool) -> Value {
             "content": text
         })
     }
+}
+
+/// Returns true if `msg` is a pinned role-contract message injected by a compaction profile.
+pub fn is_role_contract_message(msg: &Value) -> bool {
+    msg.get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.starts_with(ROLE_CONTRACT_PIN_ID_PREFIX))
+        || msg.get("pinned").and_then(Value::as_bool).unwrap_or(false)
+            && msg
+                .get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.contains("ROLE CONTRACT ("))
+}
+
+/// Applies profile-driven pre-scoring transforms across Anthropic, OpenAI Responses, OpenAI Chat,
+/// and Gemini message payloads:
+/// - Strips or abridges thinking/reasoning blocks (`thinking`, `redacted_thinking`, `reasoning`,
+///   and Gemini `thought: true` parts) according to `reasoning_policy`.
+/// - When `strip_chatter` is true, drops low-signal filler/acknowledgement turns and intermediate
+///   non-error tool traces when `reasoning_policy` is `StripThinkingAndToolTraces`.
+/// - Always preserves final summaries, tool errors (`is_error: true`), pinned role contracts,
+///   user messages, and protected skill spans.
+pub fn apply_profile_prescore_transform(
+    messages: &[Value],
+    reasoning_policy: ReasoningPolicy,
+    strip_chatter: bool,
+    protected_indices: &BTreeSet<usize>,
+    protected_tool_ids: &HashSet<String>,
+    preserve_recent: usize,
+) -> Vec<Value> {
+    if reasoning_policy == ReasoningPolicy::Keep && !strip_chatter {
+        return messages.to_vec();
+    }
+
+    // Collect IDs of tool results carrying errors so we never strip their paired tool calls.
+    let mut error_tool_ids: HashSet<String> = HashSet::new();
+    for msg in messages {
+        if message_has_error_flag(msg) {
+            error_tool_ids.extend(extract_tool_result_ids_any(msg));
+        }
+    }
+
+    let strip_tool_traces = reasoning_policy == ReasoningPolicy::StripThinkingAndToolTraces;
+    let n = messages.len();
+    let keep_recent_from = n.saturating_sub(preserve_recent);
+    // Track the last assistant/model text turn so final summaries are always preserved.
+    let last_assistant_idx = messages.iter().rposition(|m| {
+        matches!(
+            m.get("role").and_then(Value::as_str),
+            Some("assistant" | "model")
+        ) && !is_tool_use_message_any(m)
+    });
+
+    let mut out = Vec::with_capacity(n);
+    for (idx, msg) in messages.iter().enumerate() {
+        let is_protected = protected_indices.contains(&idx)
+            || is_skill_protected_message(msg)
+            || is_role_contract_message(msg)
+            || is_system_message(msg)
+            || message_references_any_tool_id(msg, protected_tool_ids);
+
+        if is_protected {
+            out.push(msg.clone());
+            continue;
+        }
+
+        let is_last_assistant = last_assistant_idx == Some(idx);
+        let has_error =
+            message_has_error_flag(msg) || message_references_any_tool_id(msg, &error_tool_ids);
+
+        // Under StripThinkingAndToolTraces, drop non-error intermediate tool call/result traces
+        // outside the preserved recent window.
+        if strip_tool_traces
+            && idx < keep_recent_from
+            && !has_error
+            && (is_tool_use_message_any(msg) || is_tool_result_message_any(msg))
+            && !is_last_assistant
+        {
+            continue;
+        }
+
+        // Apply thinking/reasoning policy inside the message.
+        let mut transformed = match reasoning_policy {
+            ReasoningPolicy::Keep => msg.clone(),
+            ReasoningPolicy::Abridge => transform_thinking_in_message(msg, false),
+            ReasoningPolicy::StripThinkingAndToolTraces => transform_thinking_in_message(msg, true),
+        };
+
+        // If stripping thinking left an assistant/model message completely empty, drop it.
+        if reasoning_policy == ReasoningPolicy::StripThinkingAndToolTraces
+            && is_empty_assistant_message(&transformed)
+        {
+            continue;
+        }
+
+        // Strip low-signal filler/acknowledgement turns when enabled (never drop recent,
+        // user, error, or final summary messages).
+        if strip_chatter
+            && idx < keep_recent_from
+            && !has_error
+            && !is_last_assistant
+            && is_low_signal_chatter_message(&transformed)
+        {
+            continue;
+        }
+
+        // Under StripThinkingAndToolTraces, also strip non-error tool_use/tool_result blocks
+        // embedded inside mixed content arrays outside the recent tail.
+        if strip_tool_traces && idx < keep_recent_from && !has_error {
+            strip_inline_tool_trace_blocks(&mut transformed);
+            if is_empty_assistant_message(&transformed) {
+                continue;
+            }
+        }
+
+        out.push(transformed);
+    }
+
+    out
+}
+
+fn message_has_error_flag(msg: &Value) -> bool {
+    if msg
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(blocks) = msg.get("content").and_then(Value::as_array)
+        && blocks
+            .iter()
+            .any(|b| b.get("is_error").and_then(Value::as_bool).unwrap_or(false))
+    {
+        return true;
+    }
+    if let Some(parts) = msg.get("parts").and_then(Value::as_array)
+        && parts.iter().any(|p| {
+            p.get("functionResponse")
+                .and_then(|fr| fr.get("response"))
+                .and_then(Value::as_object)
+                .is_some_and(|resp| {
+                    resp.contains_key("error")
+                        || resp
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                })
+        })
+    {
+        return true;
+    }
+    false
+}
+
+fn message_references_any_tool_id(msg: &Value, ids: &HashSet<String>) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    extract_tool_use_ids_any(msg)
+        .into_iter()
+        .chain(extract_tool_result_ids_any(msg))
+        .any(|id| ids.contains(&id))
+}
+
+fn is_thinking_block(block: &Value) -> bool {
+    if let Some(t) = block.get("type").and_then(Value::as_str)
+        && matches!(t, "thinking" | "redacted_thinking" | "reasoning")
+    {
+        return true;
+    }
+    block
+        .get("thought")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn transform_thinking_in_message(msg: &Value, strip: bool) -> Value {
+    // OpenAI Responses top-level `type: "reasoning"` item.
+    if msg
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| matches!(t, "reasoning" | "thinking" | "redacted_thinking"))
+    {
+        if strip {
+            return serde_json::json!({ "role": "assistant", "content": [] });
+        }
+        let mut cloned = msg.clone();
+        abridge_reasoning_item(&mut cloned);
+        return cloned;
+    }
+
+    let mut cloned = msg.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        if let Some(Value::Array(blocks)) = obj.get_mut("content") {
+            let mut next = Vec::with_capacity(blocks.len());
+            for mut block in std::mem::take(blocks) {
+                if is_thinking_block(&block) {
+                    if !strip {
+                        abridge_reasoning_item(&mut block);
+                        next.push(block);
+                    }
+                } else {
+                    next.push(block);
+                }
+            }
+            *blocks = next;
+        }
+        if let Some(Value::Array(parts)) = obj.get_mut("parts") {
+            let mut next = Vec::with_capacity(parts.len());
+            for mut part in std::mem::take(parts) {
+                if is_thinking_block(&part) {
+                    if !strip {
+                        abridge_reasoning_item(&mut part);
+                        next.push(part);
+                    }
+                } else {
+                    next.push(part);
+                }
+            }
+            *parts = next;
+        }
+    }
+    cloned
+}
+
+fn abridge_reasoning_item(value: &mut Value) {
+    if let Some(obj) = value.as_object_mut() {
+        for key in ["thinking", "text", "reasoning", "content"] {
+            if let Some(Value::String(s)) = obj.get_mut(key) {
+                *s = abridge_head_tail(s, REASONING_ABRIDGE_CHARS / 2, REASONING_ABRIDGE_CHARS / 2);
+            }
+        }
+        if let Some(Value::Array(summary)) = obj.get_mut("summary") {
+            for item in summary {
+                if let Some(Value::String(s)) = item.get_mut("text") {
+                    *s = abridge_head_tail(
+                        s,
+                        REASONING_ABRIDGE_CHARS / 2,
+                        REASONING_ABRIDGE_CHARS / 2,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn strip_inline_tool_trace_blocks(msg: &mut Value) {
+    if let Some(obj) = msg.as_object_mut() {
+        if let Some(Value::Array(blocks)) = obj.get_mut("content") {
+            blocks.retain(|b| {
+                !matches!(
+                    b.get("type").and_then(Value::as_str),
+                    Some("tool_use" | "tool_result")
+                ) || b.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+            });
+        }
+        if let Some(Value::Array(parts)) = obj.get_mut("parts") {
+            parts
+                .retain(|p| p.get("functionCall").is_none() && p.get("functionResponse").is_none());
+        }
+    }
+}
+
+fn is_empty_assistant_message(msg: &Value) -> bool {
+    let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+    if role != "assistant" && role != "model" {
+        return false;
+    }
+    if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+        return blocks.is_empty();
+    }
+    if let Some(parts) = msg.get("parts").and_then(Value::as_array) {
+        return parts.is_empty();
+    }
+    if let Some(s) = msg.get("content").and_then(Value::as_str) {
+        return s.trim().is_empty();
+    }
+    false
+}
+
+fn is_low_signal_chatter_message(msg: &Value) -> bool {
+    let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+    if role != "assistant" && role != "model" {
+        return false;
+    }
+    let Some(text) = extract_plain_assistant_text(msg) else {
+        return false;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Preserve errors, URLs, PR references, questions, and file paths.
+    if trimmed.contains('?')
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("panic")
+        || lower.contains("summary")
+        || lower.contains("src/")
+        || lower.contains("tests/")
+    {
+        return false;
+    }
+    // Common short filler/acknowledgement/narration turns.
+    trimmed.len() <= 160
+        && (matches!(
+            lower.trim_end_matches(['.', '!']),
+            "ok" | "okay"
+                | "got it"
+                | "sure"
+                | "understood"
+                | "acknowledged"
+                | "sounds good"
+                | "done"
+                | "on it"
+                | "working on it"
+                | "checking"
+                | "let me check"
+                | "one moment"
+        ) || lower.starts_with("let me ")
+            || lower.starts_with("i'll check ")
+            || lower.starts_with("i will check ")
+            || lower.starts_with("checking ")
+            || lower.starts_with("looking at ")
+            || lower.starts_with("now let's ")
+            || lower.starts_with("next, i'll "))
 }
 
 fn take_utf8_prefix(s: &str, max_bytes: usize) -> &str {

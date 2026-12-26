@@ -78,6 +78,24 @@ impl SalienceCompactionStrategy {
 
 impl CompactionStrategy for SalienceCompactionStrategy {
     fn compact(&self, plan: &CompactionPlan<'_>) -> Result<StrategyOutput, CompactionError> {
+        self.compact_inner(plan, self.config.preserve_recent)
+    }
+
+    fn compact_with_preserve_recent(
+        &self,
+        plan: &CompactionPlan<'_>,
+        preserve_recent: Option<usize>,
+    ) -> Result<StrategyOutput, CompactionError> {
+        self.compact_inner(plan, preserve_recent.unwrap_or(self.config.preserve_recent))
+    }
+}
+
+impl SalienceCompactionStrategy {
+    fn compact_inner(
+        &self,
+        plan: &CompactionPlan<'_>,
+        preserve_recent: usize,
+    ) -> Result<StrategyOutput, CompactionError> {
         let pinned_messages = build_pinned_messages(plan);
         let pinned_tokens: u64 = pinned_messages.iter().map(estimate_value_tokens).sum();
 
@@ -85,7 +103,7 @@ impl CompactionStrategy for SalienceCompactionStrategy {
             plan.messages,
             plan.protect_indices,
             plan.protect_tool_use_ids,
-            self.config.preserve_recent,
+            preserve_recent,
         );
 
         let goal = extract_goal_preview(plan.messages);

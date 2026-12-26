@@ -20,8 +20,9 @@ use crate::engine::{
     CompactionStrategy, DeterministicOverflowFallback, StrategyOutput,
 };
 use crate::hooks::{CompactionTrigger, HookDiscoveryConfig, HookRunner, ProviderKind, SkillRef};
+use crate::profiles::CompactionProfile;
 use crate::reload::StateStore;
-use crate::scoring::{SalienceCompactionStrategy, SalienceConfig, ScorerConfig};
+use crate::scoring::{SalienceCompactionStrategy, ScorerConfig};
 use crate::telemetry::TelemetrySink;
 
 pub use http::{
@@ -159,6 +160,7 @@ pub struct ProxyConfig {
     pub telemetry: Option<Arc<TelemetrySink>>,
     pub state_store: Option<StateStore>,
     pub strategy_factory: Option<StrategyFactory>,
+    pub profile: Option<CompactionProfile>,
 }
 
 impl ProxyConfig {
@@ -182,6 +184,7 @@ impl ProxyConfig {
             telemetry: None,
             state_store: None,
             strategy_factory: None,
+            profile: None,
         }
     }
 
@@ -205,7 +208,27 @@ impl ProxyConfig {
             telemetry: None,
             state_store: None,
             strategy_factory: None,
+            profile: None,
         }
+    }
+
+    /// Computes effective `(threshold_tokens, target_tokens)` for a given resolved model context
+    /// window, applying the profile's ratios and hard caps when set (always choosing the tighter limit).
+    pub fn effective_limits_for_request(&self, window: Option<u64>) -> (u64, u64) {
+        let (mut threshold, mut target) = match &self.profile {
+            Some(profile) => {
+                profile.effective_limits(window, self.threshold_tokens, self.target_tokens)
+            }
+            None => (self.threshold_tokens, self.target_tokens),
+        };
+        if let Some(window) = window {
+            threshold = threshold.min(window.saturating_mul(72) / 100).max(1);
+            target = target.min(window.saturating_mul(45) / 100).max(1);
+            if threshold > 1 && target >= threshold {
+                target = threshold - 1;
+            }
+        }
+        (threshold, target)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -345,16 +368,8 @@ fn learn_model_context_window(state: &ProxyState, model: &str, window: u64) {
 }
 
 fn resolve_proactive_limits(state: &ProxyState, model: &str) -> (u64, u64) {
-    let mut threshold = state.config.threshold_tokens;
-    let mut target = state.config.target_tokens;
-    if let Some(window) = resolve_model_context_window(state, model) {
-        threshold = threshold.min(window.saturating_mul(72) / 100).max(1);
-        target = target.min(window.saturating_mul(45) / 100).max(1);
-        if threshold > 1 && target >= threshold {
-            target = threshold - 1;
-        }
-    }
-    (threshold, target)
+    let window = resolve_model_context_window(state, model);
+    state.config.effective_limits_for_request(window)
 }
 
 /// Handle to a background loopback proxy server (primarily for embedding and integration tests).
@@ -887,6 +902,11 @@ fn attempt_overflow_retry(
         .saturating_add(adapter.estimate_tokens(&ctx.working_messages));
 
     let mut target_total = state.config.target_tokens.min(current_tokens / 2);
+    if let Some(profile) = &state.config.profile
+        && let Some(cap) = profile.target_tokens_cap
+    {
+        target_total = target_total.min(cap);
+    }
     if let Some(window) = parsed_window.or_else(|| resolve_model_context_window(state, &ctx.model))
     {
         target_total = target_total.min(window.saturating_mul(45) / 100);
@@ -1081,6 +1101,12 @@ fn run_compaction_bounded(
     let strategy_factory = state.config.strategy_factory.clone();
     let scorer_config = state.config.scorer_config.clone();
     let tls_config = state.tls_config.clone();
+    let salience_cfg = state
+        .config
+        .profile
+        .as_ref()
+        .map(CompactionProfile::salience_config)
+        .unwrap_or_default();
     let request = CompactionRequest {
         compaction_id: None,
         session_id: ctx.session_id.clone(),
@@ -1100,6 +1126,7 @@ fn run_compaction_bounded(
         issue_ids: Vec::new(),
         active_skills: ctx.active_skills.clone(),
         rehydrate_budget_tokens: state.config.rehydrate_budget_tokens,
+        profile: state.config.profile.clone(),
         messages: ctx.working_messages.clone(),
     };
 
@@ -1113,14 +1140,11 @@ fn run_compaction_bounded(
             factory()
         } else if let Some(sc) = scorer_config {
             match sc.build_scorer(tls_config) {
-                Ok(scorer) => Box::new(SalienceCompactionStrategy::new(
-                    scorer,
-                    SalienceConfig::default(),
-                )),
-                Err(_) => Box::new(SalienceCompactionStrategy::default()),
+                Ok(scorer) => Box::new(SalienceCompactionStrategy::new(scorer, salience_cfg)),
+                Err(_) => Box::new(SalienceCompactionStrategy::with_heuristic(salience_cfg)),
             }
         } else {
-            Box::new(SalienceCompactionStrategy::default())
+            Box::new(SalienceCompactionStrategy::with_heuristic(salience_cfg))
         };
         let engine = CompactionEngine::new(
             runner,

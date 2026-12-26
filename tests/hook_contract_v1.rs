@@ -48,6 +48,7 @@ fn sample_request(trigger: CompactionTrigger) -> CompactionRequest {
         issue_ids: vec!["issue-1".to_owned()],
         active_skills: vec![SkillRef::new("rust-dev", "/skills/rust-dev/SKILL.md")],
         rehydrate_budget_tokens: Some(4_000),
+        profile: None,
         messages: vec![
             json!({"role": "user", "content": "first message"}),
             json!({"role": "assistant", "content": "second message", "tool_use_id": "toolu_123"}),
