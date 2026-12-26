@@ -8,6 +8,7 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value};
 
 use crate::adapters::{TranscriptAdapter, WireFormat, resolve_adapter};
+use crate::config::BudgetTier;
 use crate::engine::{CompactionEngine, CompactionRequest, DeterministicOverflowFallback};
 use crate::hooks::{
     CompactionOutcome, CompactionTrigger, HOOK_SCHEMA_VERSION_V1, HookDiscoveryConfig, HookEvent,
@@ -123,6 +124,10 @@ pub struct PreCompactArgs {
     /// Role profile name (`inbox`, `orchestrator`, `worker`) or path to a custom JSON profile (or `$AGENT_COMPACTION_PROFILE`).
     #[arg(long)]
     pub profile: Option<String>,
+
+    /// Default context budget tier (`small`, `medium`, `frontier`, or `$AGENT_COMPACTION_BUDGET_TIER`).
+    #[arg(long, ignore_case = true)]
+    pub budget_tier: Option<BudgetTier>,
 }
 
 #[derive(Debug, Args)]
@@ -147,8 +152,9 @@ pub struct CompactArgs {
     #[arg(long, default_value = "session-local")]
     pub session_id: String,
 
-    #[arg(long, default_value_t = DEFAULT_TARGET_TOKENS)]
-    pub target_tokens: u64,
+    /// Target token budget after compaction (overrides `--budget-tier` default when specified).
+    #[arg(long)]
+    pub target_tokens: Option<u64>,
 
     #[arg(long)]
     pub tokens_before: Option<u64>,
@@ -191,6 +197,10 @@ pub struct CompactArgs {
     /// Role profile name (`inbox`, `orchestrator`, `worker`) or path to a custom JSON profile (or `$AGENT_COMPACTION_PROFILE`).
     #[arg(long)]
     pub profile: Option<String>,
+
+    /// Default context budget tier (`small`, `medium`, `frontier`, or `$AGENT_COMPACTION_BUDGET_TIER`).
+    #[arg(long, ignore_case = true)]
+    pub budget_tier: Option<BudgetTier>,
 }
 
 #[derive(Debug, Args)]
@@ -231,13 +241,17 @@ pub struct ProxyArgs {
     #[arg(long, default_value = "generic")]
     pub provider: ProviderKind,
 
-    /// Estimated token threshold that triggers automatic compaction.
-    #[arg(long, default_value_t = DEFAULT_THRESHOLD_TOKENS)]
-    pub threshold_tokens: u64,
+    /// Estimated token threshold that triggers automatic compaction (overrides `--budget-tier` default when specified).
+    #[arg(long)]
+    pub threshold_tokens: Option<u64>,
 
-    /// Target token budget after compaction.
-    #[arg(long, default_value_t = DEFAULT_TARGET_TOKENS)]
-    pub target_tokens: u64,
+    /// Target token budget after compaction (overrides `--budget-tier` default when specified).
+    #[arg(long)]
+    pub target_tokens: Option<u64>,
+
+    /// Default context budget tier (`small`, `medium`, `frontier`, or `$AGENT_COMPACTION_BUDGET_TIER`).
+    #[arg(long, ignore_case = true)]
+    pub budget_tier: Option<BudgetTier>,
 
     /// Per-model context window override in `<model>=<tokens>` form (repeatable; overrides `$AGENT_COMPACTION_MODEL_CONTEXT_WINDOWS`).
     #[arg(long = "model-context-window")]
@@ -403,6 +417,7 @@ pub fn run(cli: Cli) -> Result<String, String> {
                 log_file: args.log_file,
                 log_schema: args.log_schema,
                 profile: args.profile,
+                budget_tier: args.budget_tier,
             },
             &discovery_cfg,
             None,
@@ -445,7 +460,9 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
     let decoded = adapter
         .decode_payload(raw_json)
         .map_err(|e| e.to_string())?;
-    let effective_target = args.target_tokens.saturating_sub(decoded.overhead_tokens);
+    let budget_tier = BudgetTier::resolve_optional(args.budget_tier)?;
+    let target_tokens = resolve_compact_target_tokens(budget_tier, args.target_tokens);
+    let effective_target = target_tokens.saturating_sub(decoded.overhead_tokens);
 
     let active_skills = parse_skill_args(&args.skills)?;
     let runner = HookRunner::from_config(discovery_cfg);
@@ -587,9 +604,15 @@ fn run_proxy(args: ProxyArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<Str
     } else {
         None
     };
+    let budget_tier = BudgetTier::resolve_optional(args.budget_tier)?;
+    let (threshold_tokens, target_tokens, threshold_explicit, target_explicit) =
+        resolve_proxy_budget(budget_tier, args.threshold_tokens, args.target_tokens);
     cfg.provider = args.provider;
-    cfg.threshold_tokens = args.threshold_tokens;
-    cfg.target_tokens = args.target_tokens;
+    cfg.threshold_tokens = threshold_tokens;
+    cfg.target_tokens = target_tokens;
+    cfg.budget_tier = budget_tier;
+    cfg.threshold_tokens_explicit = threshold_explicit;
+    cfg.target_tokens_explicit = target_explicit;
     cfg.model_context_windows = model_context_windows;
     cfg.inline_wait_ms = args.inline_wait_ms;
     cfg.max_compact_bytes = args.max_compact_bytes;
@@ -895,6 +918,34 @@ fn parse_skill_args(raw_skills: &[String]) -> Result<Vec<SkillRef>, String> {
     Ok(parsed)
 }
 
+pub fn resolve_compact_target_tokens(
+    budget_tier: Option<BudgetTier>,
+    target_explicit: Option<u64>,
+) -> u64 {
+    target_explicit
+        .or_else(|| budget_tier.map(BudgetTier::target_tokens))
+        .unwrap_or(DEFAULT_TARGET_TOKENS)
+}
+
+pub fn resolve_proxy_budget(
+    budget_tier: Option<BudgetTier>,
+    threshold_explicit: Option<u64>,
+    target_explicit: Option<u64>,
+) -> (u64, u64, bool, bool) {
+    let threshold = threshold_explicit
+        .or_else(|| budget_tier.map(BudgetTier::threshold_tokens))
+        .unwrap_or(DEFAULT_THRESHOLD_TOKENS);
+    let target = target_explicit
+        .or_else(|| budget_tier.map(BudgetTier::target_tokens))
+        .unwrap_or(DEFAULT_TARGET_TOKENS);
+    (
+        threshold,
+        target,
+        threshold_explicit.is_some(),
+        target_explicit.is_some(),
+    )
+}
+
 pub fn parse_model_context_windows(
     env_raw: Option<&str>,
     cli_entries: &[String],
@@ -966,5 +1017,115 @@ mod tests {
         assert!(parse_model_context_windows(None, &["model=1023".to_owned()]).is_err());
         assert!(parse_model_context_windows(None, &["noequals".to_owned()]).is_err());
         assert!(parse_model_context_windows(Some("bad=abc"), &[]).is_err());
+    }
+
+    #[test]
+    fn resolve_budget_helpers_follow_precedence_and_legacy_defaults() {
+        assert_eq!(
+            resolve_proxy_budget(None, None, None),
+            (
+                DEFAULT_THRESHOLD_TOKENS,
+                DEFAULT_TARGET_TOKENS,
+                false,
+                false
+            )
+        );
+        assert_eq!(
+            resolve_proxy_budget(Some(BudgetTier::Small), None, None),
+            (48_000, 24_000, false, false)
+        );
+        assert_eq!(
+            resolve_proxy_budget(Some(BudgetTier::Medium), Some(90_000), None),
+            (90_000, 60_000, true, false)
+        );
+        assert_eq!(
+            resolve_proxy_budget(Some(BudgetTier::Frontier), None, Some(80_000)),
+            (200_000, 80_000, false, true)
+        );
+        assert_eq!(
+            resolve_proxy_budget(Some(BudgetTier::Small), Some(70_000), Some(35_000)),
+            (70_000, 35_000, true, true)
+        );
+
+        assert_eq!(
+            resolve_compact_target_tokens(None, None),
+            DEFAULT_TARGET_TOKENS
+        );
+        assert_eq!(
+            resolve_compact_target_tokens(Some(BudgetTier::Small), None),
+            24_000
+        );
+        assert_eq!(
+            resolve_compact_target_tokens(Some(BudgetTier::Medium), None),
+            60_000
+        );
+        assert_eq!(
+            resolve_compact_target_tokens(Some(BudgetTier::Frontier), None),
+            120_000
+        );
+        assert_eq!(
+            resolve_compact_target_tokens(Some(BudgetTier::Small), Some(32_000)),
+            32_000
+        );
+    }
+
+    #[test]
+    fn cli_parses_budget_tier_for_proxy_compact_and_pre_compact() {
+        let proxy = Cli::try_parse_from([
+            "agent-compaction",
+            "proxy",
+            "--upstream",
+            "http://127.0.0.1:8080",
+            "--budget-tier",
+            "MeDiUm",
+            "--threshold-tokens",
+            "85000",
+        ])
+        .unwrap();
+        match proxy.command {
+            Commands::Proxy(args) => {
+                assert_eq!(args.budget_tier, Some(BudgetTier::Medium));
+                assert_eq!(args.threshold_tokens, Some(85_000));
+                assert_eq!(args.target_tokens, None);
+            }
+            _ => panic!("expected proxy subcommand"),
+        }
+
+        let compact =
+            Cli::try_parse_from(["agent-compaction", "compact", "--budget-tier", "SMALL"]).unwrap();
+        match compact.command {
+            Commands::Compact(args) => {
+                assert_eq!(args.budget_tier, Some(BudgetTier::Small));
+                assert_eq!(args.target_tokens, None);
+            }
+            _ => panic!("expected compact subcommand"),
+        }
+
+        let pre = Cli::try_parse_from([
+            "agent-compaction",
+            "pre-compact",
+            "--budget-tier",
+            "frontier",
+        ])
+        .unwrap();
+        match pre.command {
+            Commands::PreCompact(args) => {
+                assert_eq!(args.budget_tier, Some(BudgetTier::Frontier));
+            }
+            _ => panic!("expected pre-compact subcommand"),
+        }
+
+        // Reject invalid tier values.
+        assert!(
+            Cli::try_parse_from([
+                "agent-compaction",
+                "proxy",
+                "--upstream",
+                "http://127.0.0.1:8080",
+                "--budget-tier",
+                "xl",
+            ])
+            .is_err()
+        );
     }
 }
