@@ -406,3 +406,263 @@ fn proxy_with_inbox_profile_compacts_at_razor_threshold_on_200k_model() {
 
     handle.shutdown();
 }
+
+#[test]
+fn inbox_profile_preserves_tool_pair_straddling_keep_recent_boundary() {
+    let profile = CompactionProfile::builtin("inbox").unwrap();
+    let preserve_recent = profile.preserve_recent;
+    let engine =
+        CompactionEngine::with_salience_defaults(HookRunner::default(), Box::new(AnthropicAdapter));
+
+    let mut messages = vec![
+        json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "Start task."}]
+        }),
+        json!({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Early thinking to strip."},
+                {"type": "tool_use", "id": "toolu_old", "name": "read", "input": {"path": "old.txt"}}
+            ]
+        }),
+        json!({
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_old", "is_error": false, "content": "old ok output"}
+            ]
+        }),
+        // Right before `keep_recent_from`: tool_use paired with the tool_result inside the tail.
+        json!({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Boundary thinking should stay paired with its tool call."},
+                {"type": "tool_use", "id": "toolu_boundary", "name": "read", "input": {"path": "boundary.txt"}}
+            ]
+        }),
+        // First message of `keep_recent_from..n`.
+        json!({
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_boundary", "is_error": false, "content": "boundary result payload"}
+            ]
+        }),
+    ];
+    for i in 1..preserve_recent {
+        messages.push(json!({
+            "role": if i % 2 == 1 { "assistant" } else { "user" },
+            "content": [{"type": "text", "text": format!("recent-msg-{i}")}]
+        }));
+    }
+
+    let result = engine.compact(make_request(
+        ProviderKind::Claude,
+        "claude-sonnet-4",
+        100_000,
+        Some(profile),
+        messages,
+    ));
+    assert_eq!(result.outcome, CompactionOutcome::Applied);
+
+    let serialized = Value::Array(result.messages).to_string();
+    assert!(
+        !serialized.contains("old ok output"),
+        "non-error intermediate tool pair must be stripped"
+    );
+    assert!(
+        serialized.contains("toolu_boundary") && serialized.contains("boundary.txt"),
+        "tool_use straddling keep_recent_from must be preserved"
+    );
+    assert!(
+        serialized.contains("boundary result payload"),
+        "paired tool_result inside keep_recent_from must be preserved"
+    );
+}
+
+#[test]
+fn inbox_profile_keeps_user_text_on_mixed_user_message_with_non_error_tool_result() {
+    let profile = CompactionProfile::builtin("inbox").unwrap();
+    let engine =
+        CompactionEngine::with_salience_defaults(HookRunner::default(), Box::new(AnthropicAdapter));
+
+    let messages = vec![
+        json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "Initial instruction."}]
+        }),
+        json!({
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "toolu_mixed", "name": "read", "input": {"path": "notes.md"}}
+            ]
+        }),
+        json!({
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_mixed", "is_error": false, "content": "verbose mixed ok output"},
+                {"type": "text", "text": "Owner directive: deploy only after staging passes."}
+            ]
+        }),
+        json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Final summary: noted."}]
+        }),
+        json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "Recent 1."}]
+        }),
+        json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Recent 2."}]
+        }),
+        json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "Recent 3."}]
+        }),
+        json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Recent 4."}]
+        }),
+    ];
+
+    let result = engine.compact(make_request(
+        ProviderKind::Claude,
+        "claude-sonnet-4",
+        100_000,
+        Some(profile),
+        messages,
+    ));
+    assert_eq!(result.outcome, CompactionOutcome::Applied);
+
+    let serialized = Value::Array(result.messages).to_string();
+    assert!(
+        serialized.contains("Owner directive: deploy only after staging passes."),
+        "user text inside a mixed user+tool_result message must be preserved"
+    );
+    assert!(
+        !serialized.contains("verbose mixed ok output"),
+        "non-error tool_result block inside a mixed user message must be stripped"
+    );
+}
+
+#[test]
+fn inbox_profile_remaps_and_preserves_hook_protected_indices_across_compaction() {
+    use agent_compaction::hooks::{
+        DiscoveredHooks, HOOK_SCHEMA_VERSION_V1, HookDefinition, HookEvent, HookSource,
+    };
+    use std::fs;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let hook_path = tmp.path().join("protect-idx.sh");
+    // Protect original index 3 (a short assistant narration / tool trace that inbox would
+    // otherwise strip and whose index shifts after indices 1 and 2 are dropped).
+    let script = format!(
+        r#"#!/bin/sh
+cat >/dev/null
+printf '{{"schema_version":{HOOK_SCHEMA_VERSION_V1},"decision":"allow","protect_indices":[3]}}\n'
+"#
+    );
+    fs::write(&hook_path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&hook_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&hook_path, perms).unwrap();
+    }
+
+    let hook = HookDefinition {
+        name: "protect-idx".to_owned(),
+        event: HookEvent::PreCompact,
+        command: hook_path,
+        args: Vec::new(),
+        timeout_ms: 2_000,
+        source: HookSource::EnvConfig,
+    };
+    let runner = HookRunner::new(DiscoveredHooks {
+        pre_compact: vec![hook],
+        post_compact: Vec::new(),
+        warnings: Vec::new(),
+    });
+    let engine = CompactionEngine::with_salience_defaults(runner, Box::new(AnthropicAdapter));
+    let profile = CompactionProfile::builtin("inbox").unwrap();
+
+    let messages = vec![
+        // idx 0: user prompt
+        json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "Track release."}]
+        }),
+        // idx 1: dropped non-error tool_use
+        json!({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_drop", "name": "read", "input": {"path": "tmp.log"}}]
+        }),
+        // idx 2: dropped non-error tool_result
+        json!({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "toolu_drop", "is_error": false, "content": "disposable ok log"}]
+        }),
+        // idx 3: hook-protected message that shifts to index 1 after idx 1..=2 are dropped.
+        json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "ok"}]
+        }),
+        // idx 4..10: bulky filler messages so salience compaction must drop unprotected turns.
+        json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": format!("bulky-4 {}", "b".repeat(1_600))}]
+        }),
+        json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": format!("bulky-5 {}", "b".repeat(1_600))}]
+        }),
+        json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "Tail 1."}]
+        }),
+        json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Tail 2."}]
+        }),
+        json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "Tail 3."}]
+        }),
+        json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Tail 4."}]
+        }),
+    ];
+
+    // Tight target forces SalienceCompactionStrategy to drop unprotected middle messages,
+    // verifying the remapped hook-protected index survives both prescore and salience passes.
+    let result = engine.compact(make_request(
+        ProviderKind::Claude,
+        "claude-sonnet-4",
+        200,
+        Some(profile),
+        messages,
+    ));
+    assert_eq!(result.outcome, CompactionOutcome::Applied);
+
+    let serialized = Value::Array(result.messages.clone()).to_string();
+    assert!(
+        !serialized.contains("disposable ok log"),
+        "unprotected non-error tool trace before the protected message should be dropped"
+    );
+    assert!(
+        result.messages.iter().any(|m| {
+            m.get("role").and_then(Value::as_str) == Some("assistant")
+                && m.get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| {
+                        blocks
+                            .iter()
+                            .any(|b| b.get("text").and_then(Value::as_str) == Some("ok"))
+                    })
+        }),
+        "hook-protected index 3 must survive prescore transform and salience compaction"
+    );
+}

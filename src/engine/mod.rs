@@ -482,6 +482,7 @@ impl CompactionEngine {
         } else {
             let mut protect_indices: BTreeSet<usize> =
                 pre_report.protect_indices.iter().copied().collect();
+            let hook_protect_indices = protect_indices.clone();
             let mut protect_tool_use_ids: HashSet<String> =
                 pre_report.protect_tool_use_ids.iter().cloned().collect();
 
@@ -495,7 +496,7 @@ impl CompactionEngine {
             // while preserving protected indices, skill spans, tool errors, and final summaries.
             let transformed_messages: Vec<Value>;
             let working_messages: &[Value] = if let Some(profile) = &request.profile {
-                transformed_messages = apply_profile_prescore_transform(
+                let transformed = apply_profile_prescore_transform(
                     &request.messages,
                     profile.reasoning_policy,
                     profile.strip_chatter,
@@ -503,10 +504,21 @@ impl CompactionEngine {
                     &protect_tool_use_ids,
                     profile.preserve_recent,
                 );
-                // Recompute protected indices against the transformed message list.
+                // Remap hook-supplied protect_indices onto the surviving message slice and union
+                // with recomputed active-skill spans so hook protection is never lost.
+                let mut remapped_protect: BTreeSet<usize> = transformed
+                    .original_indices
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(new_idx, orig_idx)| {
+                        hook_protect_indices.contains(orig_idx).then_some(new_idx)
+                    })
+                    .collect();
+                transformed_messages = transformed.messages;
                 let refreshed =
                     detect_protected_skill_spans(&transformed_messages, &request.active_skills);
-                protect_indices = refreshed.protected_indices;
+                remapped_protect.extend(refreshed.protected_indices);
+                protect_indices = remapped_protect;
                 protect_tool_use_ids.extend(refreshed.protected_tool_ids);
                 for (idx, msg) in transformed_messages.iter().enumerate() {
                     if crate::scoring::is_role_contract_message(msg) {

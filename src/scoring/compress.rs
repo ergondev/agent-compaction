@@ -403,6 +403,14 @@ pub fn is_role_contract_message(msg: &Value) -> bool {
                 .is_some_and(|c| c.contains("ROLE CONTRACT ("))
 }
 
+/// Result of `apply_profile_prescore_transform`, pairing surviving messages with their original
+/// indices in the input slice so callers can remap hook-protected indices.
+#[derive(Debug, Clone)]
+pub struct PrescoreTransformOutput {
+    pub messages: Vec<Value>,
+    pub original_indices: Vec<usize>,
+}
+
 /// Applies profile-driven pre-scoring transforms across Anthropic, OpenAI Responses, OpenAI Chat,
 /// and Gemini message payloads:
 /// - Strips or abridges thinking/reasoning blocks (`thinking`, `redacted_thinking`, `reasoning`,
@@ -410,7 +418,8 @@ pub fn is_role_contract_message(msg: &Value) -> bool {
 /// - When `strip_chatter` is true, drops low-signal filler/acknowledgement turns and intermediate
 ///   non-error tool traces when `reasoning_policy` is `StripThinkingAndToolTraces`.
 /// - Always preserves final summaries, tool errors (`is_error: true`), pinned role contracts,
-///   user messages, and protected skill spans.
+///   user messages (stripping only non-error inline tool blocks on mixed user turns), protected
+///   skill spans, and tool_use/tool_result pairs straddling `keep_recent_from` or protected turns.
 pub fn apply_profile_prescore_transform(
     messages: &[Value],
     reasoning_policy: ReasoningPolicy,
@@ -418,22 +427,39 @@ pub fn apply_profile_prescore_transform(
     protected_indices: &BTreeSet<usize>,
     protected_tool_ids: &HashSet<String>,
     preserve_recent: usize,
-) -> Vec<Value> {
+) -> PrescoreTransformOutput {
+    let n = messages.len();
     if reasoning_policy == ReasoningPolicy::Keep && !strip_chatter {
-        return messages.to_vec();
-    }
-
-    // Collect IDs of tool results carrying errors so we never strip their paired tool calls.
-    let mut error_tool_ids: HashSet<String> = HashSet::new();
-    for msg in messages {
-        if message_has_error_flag(msg) {
-            error_tool_ids.extend(extract_tool_result_ids_any(msg));
-        }
+        return PrescoreTransformOutput {
+            messages: messages.to_vec(),
+            original_indices: (0..n).collect(),
+        };
     }
 
     let strip_tool_traces = reasoning_policy == ReasoningPolicy::StripThinkingAndToolTraces;
-    let n = messages.len();
     let keep_recent_from = n.saturating_sub(preserve_recent);
+
+    // Collect IDs of tool results carrying errors so we never strip their paired tool calls.
+    let mut error_tool_ids: HashSet<String> = HashSet::new();
+    // Collect IDs of all tool calls/results referenced by protected messages or messages in the
+    // preserved recent window so neither half of a boundary-straddling or hook-protected pair is
+    // ever dropped or stripped.
+    let mut preserved_tool_ids: HashSet<String> = protected_tool_ids.clone();
+    for (idx, msg) in messages.iter().enumerate() {
+        if message_has_error_flag(msg) {
+            error_tool_ids.extend(extract_tool_result_ids_any(msg));
+        }
+        let msg_is_protected = protected_indices.contains(&idx)
+            || is_skill_protected_message(msg)
+            || is_role_contract_message(msg)
+            || is_system_message(msg)
+            || message_references_any_tool_id(msg, protected_tool_ids);
+        if msg_is_protected || idx >= keep_recent_from {
+            preserved_tool_ids.extend(extract_tool_use_ids_any(msg));
+            preserved_tool_ids.extend(extract_tool_result_ids_any(msg));
+        }
+    }
+
     // Track the last assistant/model text turn so final summaries are always preserved.
     let last_assistant_idx = messages.iter().rposition(|m| {
         matches!(
@@ -443,15 +469,17 @@ pub fn apply_profile_prescore_transform(
     });
 
     let mut out = Vec::with_capacity(n);
+    let mut original_indices = Vec::with_capacity(n);
     for (idx, msg) in messages.iter().enumerate() {
         let is_protected = protected_indices.contains(&idx)
             || is_skill_protected_message(msg)
             || is_role_contract_message(msg)
             || is_system_message(msg)
-            || message_references_any_tool_id(msg, protected_tool_ids);
+            || message_references_any_tool_id(msg, &preserved_tool_ids);
 
         if is_protected {
             out.push(msg.clone());
+            original_indices.push(idx);
             continue;
         }
 
@@ -460,11 +488,13 @@ pub fn apply_profile_prescore_transform(
             message_has_error_flag(msg) || message_references_any_tool_id(msg, &error_tool_ids);
 
         // Under StripThinkingAndToolTraces, drop non-error intermediate tool call/result traces
-        // outside the preserved recent window.
+        // outside the preserved recent window. Never drop mixed `role: "user"` messages that also
+        // contain non-tool user text; strip only their non-error tool blocks below.
         if strip_tool_traces
             && idx < keep_recent_from
             && !has_error
             && (is_tool_use_message_any(msg) || is_tool_result_message_any(msg))
+            && !has_non_tool_user_text(msg)
             && !is_last_assistant
         {
             continue;
@@ -498,16 +528,96 @@ pub fn apply_profile_prescore_transform(
         // Under StripThinkingAndToolTraces, also strip non-error tool_use/tool_result blocks
         // embedded inside mixed content arrays outside the recent tail.
         if strip_tool_traces && idx < keep_recent_from && !has_error {
-            strip_inline_tool_trace_blocks(&mut transformed);
+            strip_inline_tool_trace_blocks(&mut transformed, &preserved_tool_ids);
             if is_empty_assistant_message(&transformed) {
                 continue;
             }
         }
 
         out.push(transformed);
+        original_indices.push(idx);
     }
 
-    out
+    PrescoreTransformOutput {
+        messages: out,
+        original_indices,
+    }
+}
+
+fn gemini_part_has_error(part: &Value) -> bool {
+    part.get("functionResponse")
+        .and_then(|fr| fr.get("response"))
+        .and_then(Value::as_object)
+        .is_some_and(|resp| {
+            resp.contains_key("error")
+                || resp
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+        })
+}
+
+fn has_non_tool_user_text(msg: &Value) -> bool {
+    if msg.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    if let Some(s) = msg.get("content").and_then(Value::as_str) {
+        return !s.trim().is_empty();
+    }
+    if let Some(blocks) = msg.get("content").and_then(Value::as_array)
+        && blocks.iter().any(|b| {
+            b.get("type").and_then(Value::as_str) == Some("text")
+                && b.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| !t.trim().is_empty())
+        })
+    {
+        return true;
+    }
+    if let Some(parts) = msg.get("parts").and_then(Value::as_array)
+        && parts.iter().any(|p| {
+            p.get("functionCall").is_none()
+                && p.get("functionResponse").is_none()
+                && !is_thinking_block(p)
+                && p.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| !t.trim().is_empty())
+        })
+    {
+        return true;
+    }
+    false
+}
+
+fn tool_block_references_any_id(block: &Value, ids: &HashSet<String>) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    for key in [
+        "id",
+        "tool_use_id",
+        "tool_call_id",
+        "call_id",
+        "toolUseId",
+        "toolCallId",
+    ] {
+        if let Some(id) = block.get(key).and_then(Value::as_str)
+            && ids.contains(id)
+        {
+            return true;
+        }
+    }
+    for nested_key in ["functionCall", "functionResponse"] {
+        if let Some(id) = block
+            .get(nested_key)
+            .and_then(|v| v.get("id"))
+            .and_then(Value::as_str)
+            && ids.contains(id)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn message_has_error_flag(msg: &Value) -> bool {
@@ -526,18 +636,7 @@ fn message_has_error_flag(msg: &Value) -> bool {
         return true;
     }
     if let Some(parts) = msg.get("parts").and_then(Value::as_array)
-        && parts.iter().any(|p| {
-            p.get("functionResponse")
-                .and_then(|fr| fr.get("response"))
-                .and_then(Value::as_object)
-                .is_some_and(|resp| {
-                    resp.contains_key("error")
-                        || resp
-                            .get("is_error")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false)
-                })
-        })
+        && parts.iter().any(gemini_part_has_error)
     {
         return true;
     }
@@ -636,19 +735,27 @@ fn abridge_reasoning_item(value: &mut Value) {
     }
 }
 
-fn strip_inline_tool_trace_blocks(msg: &mut Value) {
+fn strip_inline_tool_trace_blocks(msg: &mut Value, preserved_tool_ids: &HashSet<String>) {
     if let Some(obj) = msg.as_object_mut() {
         if let Some(Value::Array(blocks)) = obj.get_mut("content") {
             blocks.retain(|b| {
-                !matches!(
+                if !matches!(
                     b.get("type").and_then(Value::as_str),
                     Some("tool_use" | "tool_result")
-                ) || b.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+                ) {
+                    return true;
+                }
+                b.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+                    || tool_block_references_any_id(b, preserved_tool_ids)
             });
         }
         if let Some(Value::Array(parts)) = obj.get_mut("parts") {
-            parts
-                .retain(|p| p.get("functionCall").is_none() && p.get("functionResponse").is_none());
+            parts.retain(|p| {
+                if p.get("functionCall").is_none() && p.get("functionResponse").is_none() {
+                    return true;
+                }
+                gemini_part_has_error(p) || tool_block_references_any_id(p, preserved_tool_ids)
+            });
         }
     }
 }

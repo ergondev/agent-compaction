@@ -37,8 +37,8 @@ pub const DEFAULT_SCORER_TIMEOUT_MS: u64 = 4_000;
 const MAX_SCORER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 pub use compress::{
-    abridge_message, apply_profile_prescore_transform, fold_short_narration,
-    is_role_contract_message, truncate_tool_result_preserving_failures,
+    PrescoreTransformOutput, abridge_message, apply_profile_prescore_transform,
+    fold_short_narration, is_role_contract_message, truncate_tool_result_preserving_failures,
 };
 pub use groups::{AtomicGroup, build_atomic_groups, is_mutating_tool_name, safe_tail_start};
 pub use strategy::{SalienceCompactionStrategy, SalienceConfig, compact_deterministic_overflow};
