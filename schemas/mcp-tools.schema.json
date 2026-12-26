@@ -1,0 +1,248 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergondev.org/schemas/agent-compaction/mcp-tools.schema.json",
+  "title": "AgentCompactionMcpTools",
+  "description": "Draft 2020-12 JSON Schema for the agent-compaction stdio JSON-RPC 2.0 MCP server tool inputs and outputs.",
+  "$defs": {
+    "skillInput": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "path"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "path": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "compactMessagesInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["messages"],
+      "properties": {
+        "messages": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "profile": {
+          "oneOf": [
+            { "type": "string", "enum": ["inbox", "orchestrator", "worker"] },
+            { "$ref": "compaction-profile-v1.schema.json" }
+          ]
+        },
+        "level": {
+          "type": "string",
+          "enum": ["l1", "l2", "l3", "light", "balanced", "aggressive", "razor"]
+        },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "anthropic",
+            "claude",
+            "openai",
+            "codex",
+            "gemini",
+            "opencode",
+            "grok",
+            "kimi",
+            "pi",
+            "zcode",
+            "generic"
+          ]
+        },
+        "model": { "type": "string" },
+        "session_id": { "type": "string" },
+        "trigger": {
+          "type": "string",
+          "enum": ["periodic", "auto", "manual", "overflow"]
+        },
+        "tokens_before": { "type": "integer", "minimum": 0 },
+        "threshold_tokens": { "type": "integer", "minimum": 1 },
+        "target_tokens": { "type": "integer", "minimum": 1 },
+        "budget_tier": {
+          "type": "string",
+          "enum": ["small", "medium", "frontier"]
+        },
+        "supersede_live_state": { "type": "boolean" },
+        "state_key_override": { "type": "string" },
+        "discover_hooks": { "type": "boolean", "default": false },
+        "rehydrate_budget_tokens": { "type": "integer", "minimum": 0 },
+        "active_skills": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillInput" },
+          "default": []
+        }
+      }
+    },
+    "compactMessagesOutput": {
+      "type": "object",
+      "required": [
+        "compaction_id",
+        "outcome",
+        "messages",
+        "evicted_items",
+        "superseded_records",
+        "live_state_entries",
+        "tokens_before",
+        "tokens_after"
+      ],
+      "properties": {
+        "compaction_id": { "type": "string" },
+        "outcome": { "type": "string", "enum": ["applied", "fallback", "deferred", "error"] },
+        "reason": { "type": ["string", "null"] },
+        "messages": { "type": "array", "items": { "type": "object" } },
+        "evicted_items": {
+          "type": "array",
+          "items": { "$ref": "eviction-event-v1.schema.json" }
+        },
+        "superseded_records": { "type": "array", "items": { "type": "object" } },
+        "live_state_entries": { "type": "array", "items": { "type": "object" } },
+        "tokens_before": { "type": "integer", "minimum": 0 },
+        "tokens_after": { "type": "integer", "minimum": 0 },
+        "protected_count": { "type": "integer", "minimum": 0 },
+        "dropped_count": { "type": "integer", "minimum": 0 },
+        "duration_ms": { "type": "integer", "minimum": 0 },
+        "compacted_summary": { "type": ["string", "null"] },
+        "rehydrate_blocks": { "type": "array", "items": { "type": "object" } },
+        "reload_skills": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "supersedeLiveStateInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["messages"],
+      "properties": {
+        "messages": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "state_key_override": { "type": "string" },
+        "protected_indices": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 },
+          "default": []
+        }
+      }
+    },
+    "supersedeLiveStateOutput": {
+      "type": "object",
+      "required": ["messages", "superseded", "live_state"],
+      "properties": {
+        "messages": { "type": "array", "items": { "type": "object" } },
+        "superseded": { "type": "array", "items": { "type": "object" } },
+        "live_state": { "type": "array", "items": { "type": "object" } },
+        "original_indices": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        },
+        "latest_indices": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "listProfilesInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "listProfilesOutput": {
+      "type": "object",
+      "required": ["profiles", "budget_tiers"],
+      "properties": {
+        "profiles": {
+          "type": "array",
+          "items": { "$ref": "compaction-profile-v1.schema.json" }
+        },
+        "budget_tiers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["tier", "threshold_tokens", "target_tokens"],
+            "properties": {
+              "tier": { "type": "string", "enum": ["small", "medium", "frontier"] },
+              "threshold_tokens": { "type": "integer", "minimum": 1 },
+              "target_tokens": { "type": "integer", "minimum": 1 }
+            }
+          }
+        },
+        "default_profile": { "type": ["string", "null"] },
+        "default_budget_tier": { "type": ["string", "null"] }
+      }
+    },
+    "inspectHooksInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hooks_dir": { "type": "string" },
+        "hooks_dirs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        }
+      }
+    },
+    "inspectHooksOutput": {
+      "type": "object",
+      "required": ["schema_version", "schemas", "pre_compact", "pre_evict", "post_compact"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "schemas": { "type": "object" },
+        "inspected_dirs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "pre_compact": { "type": "array", "items": { "type": "object" } },
+        "pre_evict": { "type": "array", "items": { "type": "object" } },
+        "post_compact": { "type": "array", "items": { "type": "object" } },
+        "warnings": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "rehydrateSkillsInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "skills": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillInput" },
+          "default": []
+        },
+        "skills_dirs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        },
+        "budget_tokens": { "type": "integer", "minimum": 0 },
+        "state_context": {},
+        "live_state": { "type": "object" }
+      }
+    },
+    "rehydrateSkillsOutput": {
+      "type": "object",
+      "required": ["rehydrate_blocks", "reload_skills", "discovered_count"],
+      "properties": {
+        "rehydrate_blocks": { "type": "array", "items": { "type": "object" } },
+        "reload_skills": { "type": "array", "items": { "type": "object" } },
+        "discovered_count": { "type": "integer", "minimum": 0 }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/compactMessagesInput" },
+    { "$ref": "#/$defs/compactMessagesOutput" },
+    { "$ref": "#/$defs/supersedeLiveStateInput" },
+    { "$ref": "#/$defs/supersedeLiveStateOutput" },
+    { "$ref": "#/$defs/listProfilesInput" },
+    { "$ref": "#/$defs/listProfilesOutput" },
+    { "$ref": "#/$defs/inspectHooksInput" },
+    { "$ref": "#/$defs/inspectHooksOutput" },
+    { "$ref": "#/$defs/rehydrateSkillsInput" },
+    { "$ref": "#/$defs/rehydrateSkillsOutput" }
+  ]
+}
