@@ -554,3 +554,188 @@ fn proxy_overflow_400_retries_once_with_deterministic_fallback() {
 
     handle.shutdown();
 }
+
+fn make_sized_openai_payload(model: &str, turns: usize, repeat_per_turn: usize) -> Value {
+    let mut messages = vec![json!({"role": "system", "content": "You are a helpful assistant."})];
+    for idx in 0..turns {
+        let role = if idx % 2 == 0 { "user" } else { "assistant" };
+        let filler = format!(
+            "turn-{idx} {}",
+            "alpha beta gamma delta ".repeat(repeat_per_turn)
+        );
+        messages.push(json!({"role": role, "content": filler}));
+    }
+    json!({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.2
+    })
+}
+
+#[test]
+fn proxy_per_model_context_window_triggers_proactive_compaction() {
+    let upstream = MockUpstream::start(|_req, stream| {
+        let ok = r#"{"ok":true}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok.len(),
+            ok
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    });
+
+    let mut cfg = ProxyConfig::new("127.0.0.1:0", upstream.url());
+    cfg.threshold_tokens = 200_000;
+    cfg.target_tokens = 120_000;
+    cfg.model_context_windows = agent_compaction::cli::parse_model_context_windows(
+        Some("claude-200k-test=200000"),
+        &["qwen4-35b-a3b-abliterated=65536".to_owned()],
+    )
+    .expect("parse model context windows");
+    let handle = ProxyServer::start(cfg).expect("start proxy");
+
+    // ~52K estimated tokens: above 72% of 65,536 (47,185), well below 200K.
+    let small_model_payload = make_sized_openai_payload("qwen4-35b-a3b-abliterated", 20, 440);
+    let small_orig_bytes = serde_json::to_vec(&small_model_payload).unwrap().len();
+    let (status1, _, _) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-qwen",
+        &small_model_payload,
+    );
+    assert_eq!(status1, 200);
+
+    // Same size payload for a 200K model must pass through untouched.
+    let large_model_payload = make_sized_openai_payload("claude-200k-test", 20, 440);
+    let large_orig_len = large_model_payload["messages"].as_array().unwrap().len();
+    let large_orig_bytes = serde_json::to_vec(&large_model_payload).unwrap().len();
+    let (status2, _, _) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-200k",
+        &large_model_payload,
+    );
+    assert_eq!(status2, 200);
+
+    let recorded = upstream.requests();
+    assert_eq!(recorded.len(), 2);
+    let fwd_large: Value = serde_json::from_slice(&recorded[1].body).unwrap();
+    assert!(
+        recorded[0].body.len() < small_orig_bytes,
+        "expected proactive compaction to shrink payload for 65536-window model ({} vs {})",
+        recorded[0].body.len(),
+        small_orig_bytes
+    );
+    assert_eq!(
+        fwd_large["messages"].as_array().unwrap().len(),
+        large_orig_len,
+        "expected 200K model to remain untouched"
+    );
+    assert_eq!(
+        recorded[1].body.len(),
+        large_orig_bytes,
+        "expected 200K model payload bytes to remain untouched"
+    );
+
+    let stats = handle.stats();
+    assert_eq!(stats.compactions_triggered, 1);
+    assert_eq!(stats.compactions_applied, 1);
+
+    handle.shutdown();
+}
+
+#[test]
+fn proxy_http_500_overflow_learns_window_and_scales_retry_target() {
+    let attempt_counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&attempt_counter);
+
+    let upstream = MockUpstream::start(move |_req, stream| {
+        let attempt = counter_clone.fetch_add(1, Ordering::SeqCst);
+        if attempt == 0 {
+            let err = r#"{"error":{"message":"request exceeds the context window: prompt (79021 tokens) leaves no room to answer in the context (65536); requests are never truncated"}}"#;
+            let resp = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err.len(),
+                err
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        } else {
+            let ok = r#"{"id":"retry-ok"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ok.len(),
+                ok
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut cfg = ProxyConfig::new("127.0.0.1:0", upstream.url());
+    cfg.threshold_tokens = 200_000;
+    cfg.target_tokens = 120_000;
+    let handle = ProxyServer::start(cfg).expect("start proxy");
+
+    // First request: ~52K estimated tokens (< 200K), hits HTTP 500 reporting prompt=79021, context=65536.
+    // Should reactively compact with scaled target, retry successfully, AND learn 65536.
+    let req1 = make_sized_openai_payload("local/qwen4-35b-a3b-abliterated", 20, 440);
+    let orig_len = req1["messages"].as_array().unwrap().len();
+    let req1_orig_bytes = serde_json::to_vec(&req1).unwrap().len();
+    let (status1, _, body1) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-learn-1",
+        &req1,
+    );
+    assert_eq!(status1, 200);
+    assert_eq!(String::from_utf8_lossy(&body1), r#"{"id":"retry-ok"}"#);
+    assert_eq!(handle.stats().overflow_retries, 1);
+
+    // Second request (new session, same model): ~52K estimated tokens (> 72% of learned 65,536).
+    // Should compact proactively without hitting upstream 500.
+    let req2 = make_sized_openai_payload("qwen4-35b-a3b-abliterated", 20, 440);
+    let req2_orig_bytes = serde_json::to_vec(&req2).unwrap().len();
+    let (status2, _, _) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-learn-2",
+        &req2,
+    );
+    assert_eq!(status2, 200);
+
+    let recorded = upstream.requests();
+    assert_eq!(
+        recorded.len(),
+        3,
+        "expected initial + retry + proactive request"
+    );
+
+    let retry_payload: Value = serde_json::from_slice(&recorded[1].body).unwrap();
+    let retry_msgs = retry_payload["messages"].as_array().unwrap();
+    assert!(retry_msgs.len() < orig_len);
+    // Target scaled by current_tokens / 79021 must shrink the retry significantly below half the original size.
+    assert!(
+        recorded[1].body.len() < req1_orig_bytes / 2,
+        "expected aggressive scaled retry compaction ({} vs {} bytes, {} of {} messages)",
+        recorded[1].body.len(),
+        req1_orig_bytes,
+        retry_msgs.len(),
+        orig_len
+    );
+
+    assert!(
+        recorded[2].body.len() < req2_orig_bytes,
+        "expected learned 65536 window to trigger proactive compaction on next request ({} vs {} bytes)",
+        recorded[2].body.len(),
+        req2_orig_bytes
+    );
+
+    let stats = handle.stats();
+    assert_eq!(stats.overflow_retries, 1);
+    assert_eq!(stats.compactions_triggered, 1);
+    assert_eq!(stats.compactions_applied, 1);
+
+    handle.shutdown();
+}

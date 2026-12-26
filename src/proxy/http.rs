@@ -636,9 +636,132 @@ pub fn is_overflow_message(body: &[u8]) -> bool {
     PATTERNS.iter().any(|p| lower.contains(p))
 }
 
-/// Detects standard provider context-length-exceeded / overflow error responses (400/413/422).
+/// Minimum context window token count accepted when parsing overflow error messages.
+const MIN_PARSED_CONTEXT_WINDOW: u64 = 1_024;
+
+/// Maximum context window token count accepted when parsing overflow error messages.
+const MAX_PARSED_CONTEXT_WINDOW: u64 = 10_000_000;
+
+/// Detects standard provider context-length-exceeded / overflow error responses (400/413/422/500).
 pub fn is_overflow_error(status_code: u16, body: &[u8]) -> bool {
-    matches!(status_code, 400 | 413 | 422) && is_overflow_message(body)
+    matches!(status_code, 400 | 413 | 422 | 500) && is_overflow_message(body)
+}
+
+/// Extracts a model context-window token limit from common provider overflow error messages.
+///
+/// Matches case-insensitively, strips thousands commas, and sanity-bounds results to
+/// `1_024..=10_000_000`.
+pub fn parse_overflow_context_window(body: &[u8]) -> Option<u64> {
+    const MARKERS: &[&str] = &[
+        "in the context (",
+        "context size (",
+        "context window (",
+        "maximum context length is ",
+        "maximum context length:",
+        "max_context_length:",
+        "context window of ",
+        "exceeds the maximum number of tokens (",
+        "limit of ",
+        "maximum of ",
+        "max tokens:",
+        "context (",
+    ];
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    find_valid_number_after_markers(
+        &lower,
+        MARKERS,
+        MIN_PARSED_CONTEXT_WINDOW,
+        MAX_PARSED_CONTEXT_WINDOW,
+    )
+    .or_else(|| {
+        find_number_before_maximum(&lower, MIN_PARSED_CONTEXT_WINDOW, MAX_PARSED_CONTEXT_WINDOW)
+    })
+}
+
+/// Extracts the upstream-reported prompt token count from common overflow error messages.
+pub fn parse_overflow_prompt_tokens(body: &[u8]) -> Option<u64> {
+    const MARKERS: &[&str] = &[
+        "prompt (",
+        "prompt is too long:",
+        "prompt is ",
+        "resulted in ",
+        "input has ",
+    ];
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    for marker in MARKERS {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = lower[search_from..].find(marker) {
+            let after_idx = search_from + rel_idx + marker.len();
+            if let Some((num, consumed)) = parse_number_at_start(&lower[after_idx..]) {
+                let tail = lower[after_idx + consumed..].trim_start();
+                if num > 0 && tail.starts_with("token") {
+                    return Some(num);
+                }
+            }
+            search_from = after_idx;
+        }
+    }
+    None
+}
+
+fn parse_number_at_start(s: &str) -> Option<(u64, usize)> {
+    let trimmed_len = s.len() - s.trim_start().len();
+    let rest = &s[trimmed_len..];
+    let mut digits = String::new();
+    let mut consumed = 0usize;
+    let mut saw_digit = false;
+    for ch in rest.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+            saw_digit = true;
+            consumed += ch.len_utf8();
+        } else if ch == ',' && saw_digit {
+            consumed += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    let val = digits.parse::<u64>().ok()?;
+    Some((val, trimmed_len + consumed))
+}
+
+fn find_valid_number_after_markers(
+    lower: &str,
+    markers: &[&str],
+    min: u64,
+    max: u64,
+) -> Option<u64> {
+    for marker in markers {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = lower[search_from..].find(marker) {
+            let after_idx = search_from + rel_idx + marker.len();
+            if let Some((num, _)) = parse_number_at_start(&lower[after_idx..])
+                && (min..=max).contains(&num)
+            {
+                return Some(num);
+            }
+            search_from = after_idx;
+        }
+    }
+    None
+}
+
+fn find_number_before_maximum(lower: &str, min: u64, max: u64) -> Option<u64> {
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = lower[search_from..].find('>') {
+        let after_idx = search_from + rel_idx + 1;
+        if let Some((num, consumed)) = parse_number_at_start(&lower[after_idx..]) {
+            let tail = lower[after_idx + consumed..].trim_start();
+            if tail.starts_with("maximum") && (min..=max).contains(&num) {
+                return Some(num);
+            }
+        }
+        search_from = after_idx;
+    }
+    None
 }
 
 /// Incremental HTTP/1.1 chunked transfer-encoding decoder implementing `Read`.
@@ -725,7 +848,8 @@ impl<R: BufRead> Read for ChunkedDecoder<R> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SsePeekOutcome {
     /// An early `response.failed` / `error` SSE event reported context-length overflow.
-    OverflowDetected,
+    /// Carries the raw matching SSE event bytes for error parsing and dynamic limit learning.
+    OverflowDetected(Vec<u8>),
     /// Normal stream; flush `buffered` bytes and continue zero-buffer streaming.
     Forward(Vec<u8>),
 }
@@ -774,7 +898,7 @@ pub fn peek_sse_for_overflow<R: BufRead>(
 
         let event_slice = &buffered[event_start..];
         if is_sse_overflow_event(event_slice) {
-            return Ok(SsePeekOutcome::OverflowDetected);
+            return Ok(SsePeekOutcome::OverflowDetected(event_slice.to_vec()));
         }
         if !is_sse_preamble_event(event_slice) {
             break;
@@ -1179,7 +1303,7 @@ mod tests {
         let outcome = peek_sse_for_overflow(&mut reader, 64).unwrap();
         match outcome {
             SsePeekOutcome::Forward(buf) => assert_eq!(buf.len(), 64),
-            SsePeekOutcome::OverflowDetected => panic!("expected Forward"),
+            SsePeekOutcome::OverflowDetected(_) => panic!("expected Forward"),
         }
     }
 
@@ -1238,5 +1362,90 @@ mod tests {
         let raw = String::from_utf8(reader_handle.join().unwrap()).unwrap();
         let (_, body_part) = raw.split_once("\r\n\r\n").unwrap();
         assert_eq!(body_part, "data: hello");
+    }
+
+    #[test]
+    fn parse_overflow_context_window_extracts_common_provider_formats() {
+        let llama_cpp = br#"request exceeds the context window: prompt (79021 tokens) leaves no room to answer in the context (65536); requests are never truncated"#;
+        assert_eq!(parse_overflow_context_window(llama_cpp), Some(65_536));
+
+        let openai = br#"{"error":{"message":"This model's maximum context length is 65536 tokens. However, your messages resulted in 79021 tokens."}}"#;
+        assert_eq!(parse_overflow_context_window(openai), Some(65_536));
+
+        let openai_commas = br#"This model's maximum context length: 128,000 tokens."#;
+        assert_eq!(parse_overflow_context_window(openai_commas), Some(128_000));
+
+        let snake_case = br#"{"error":"max_context_length: 32768 exceeded"}"#;
+        assert_eq!(parse_overflow_context_window(snake_case), Some(32_768));
+
+        let anthropic = br#"prompt is too long: 210000 tokens > 200000 maximum"#;
+        assert_eq!(parse_overflow_context_window(anthropic), Some(200_000));
+
+        let context_window_of = br#"Exceeds context window of 65,536 tokens"#;
+        assert_eq!(
+            parse_overflow_context_window(context_window_of),
+            Some(65_536)
+        );
+
+        let context_size = br#"context size (16384) is too small"#;
+        assert_eq!(parse_overflow_context_window(context_size), Some(16_384));
+
+        let context_window_paren = br#"context window (49152) exceeded"#;
+        assert_eq!(
+            parse_overflow_context_window(context_window_paren),
+            Some(49_152)
+        );
+
+        let exceeds_max = br#"Input exceeds the maximum number of tokens (8192)"#;
+        assert_eq!(parse_overflow_context_window(exceeds_max), Some(8_192));
+
+        let limit_of = br#"Token limit of 100000 exceeded"#;
+        assert_eq!(parse_overflow_context_window(limit_of), Some(100_000));
+
+        let max_of = br#"maximum of 64000 tokens allowed"#;
+        assert_eq!(parse_overflow_context_window(max_of), Some(64_000));
+
+        let max_tokens = br#"max tokens: 4096"#;
+        assert_eq!(parse_overflow_context_window(max_tokens), Some(4_096));
+
+        // Out-of-range or non-matching strings return None.
+        assert_eq!(parse_overflow_context_window(b"context (512)"), None);
+        assert_eq!(parse_overflow_context_window(b"context (50000000)"), None);
+        assert_eq!(
+            parse_overflow_context_window(b"internal server error"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_overflow_prompt_tokens_extracts_common_provider_formats() {
+        let llama_cpp = br#"request exceeds the context window: prompt (79021 tokens) leaves no room to answer in the context (65536); requests are never truncated"#;
+        assert_eq!(parse_overflow_prompt_tokens(llama_cpp), Some(79_021));
+
+        let openai = br#"This model's maximum context length is 65536 tokens. However, your messages resulted in 79021 tokens."#;
+        assert_eq!(parse_overflow_prompt_tokens(openai), Some(79_021));
+
+        let anthropic = br#"prompt is too long: 210000 tokens > 200000 maximum"#;
+        assert_eq!(parse_overflow_prompt_tokens(anthropic), Some(210_000));
+
+        let prompt_is = br#"prompt is 98,765 tokens which is too big"#;
+        assert_eq!(parse_overflow_prompt_tokens(prompt_is), Some(98_765));
+
+        let input_has = br#"input has 55000 tokens"#;
+        assert_eq!(parse_overflow_prompt_tokens(input_has), Some(55_000));
+
+        assert_eq!(parse_overflow_prompt_tokens(b"internal server error"), None);
+        assert_eq!(parse_overflow_prompt_tokens(b"prompt (abc tokens)"), None);
+    }
+
+    #[test]
+    fn is_overflow_error_accepts_500_when_message_matches() {
+        let body = br#"request exceeds the context window: prompt (79021 tokens) leaves no room to answer in the context (65536)"#;
+        assert!(is_overflow_error(500, body));
+        assert!(is_overflow_error(400, body));
+        assert!(is_overflow_error(413, body));
+        assert!(is_overflow_error(422, body));
+        assert!(!is_overflow_error(500, b"internal server error"));
+        assert!(!is_overflow_error(502, body));
     }
 }

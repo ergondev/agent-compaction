@@ -19,7 +19,8 @@ use crate::pre_compact::{
 };
 use crate::proxy::{
     DEFAULT_INLINE_WAIT_MS, DEFAULT_MAX_COMPACT_BYTES, DEFAULT_TARGET_TOKENS,
-    DEFAULT_THRESHOLD_TOKENS, ProxyConfig, ProxyServer, RouteRule, UpstreamUrl,
+    DEFAULT_THRESHOLD_TOKENS, ENV_AGENT_COMPACTION_MODEL_CONTEXT_WINDOWS,
+    MIN_MODEL_CONTEXT_WINDOW_TOKENS, ProxyConfig, ProxyServer, RouteRule, UpstreamUrl,
 };
 use crate::reload::{
     ReloadOutputFormat, StateStore, TrackStdinFormat, build_reload_output, empty_reload_output,
@@ -227,6 +228,10 @@ pub struct ProxyArgs {
     /// Target token budget after compaction.
     #[arg(long, default_value_t = DEFAULT_TARGET_TOKENS)]
     pub target_tokens: u64,
+
+    /// Per-model context window override in `<model>=<tokens>` form (repeatable; overrides `$AGENT_COMPACTION_MODEL_CONTEXT_WINDOWS`).
+    #[arg(long = "model-context-window")]
+    pub model_context_windows: Vec<String>,
 
     /// Maximum inline wait time in milliseconds before failing open.
     #[arg(long, default_value_t = DEFAULT_INLINE_WAIT_MS)]
@@ -543,6 +548,9 @@ fn run_proxy(args: ProxyArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<Str
     )?;
 
     let active_skills = parse_skill_args(&args.skills)?;
+    let env_model_windows = std::env::var(ENV_AGENT_COMPACTION_MODEL_CONTEXT_WINDOWS).ok();
+    let model_context_windows =
+        parse_model_context_windows(env_model_windows.as_deref(), &args.model_context_windows)?;
     let telemetry = TelemetrySink::from_options(args.log_file, args.log_schema).map(Arc::new);
     let state_store = StateStore::resolve(args.state_dir, discovery_cfg.config_dir.as_deref());
 
@@ -564,6 +572,7 @@ fn run_proxy(args: ProxyArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<Str
     cfg.provider = args.provider;
     cfg.threshold_tokens = args.threshold_tokens;
     cfg.target_tokens = args.target_tokens;
+    cfg.model_context_windows = model_context_windows;
     cfg.inline_wait_ms = args.inline_wait_ms;
     cfg.max_compact_bytes = args.max_compact_bytes;
     cfg.rehydrate_budget_tokens = args.rehydrate_budget_tokens;
@@ -859,4 +868,78 @@ fn parse_skill_args(raw_skills: &[String]) -> Result<Vec<SkillRef>, String> {
         parsed.push(SkillRef::new(name.trim(), path.trim()));
     }
     Ok(parsed)
+}
+
+pub fn parse_model_context_windows(
+    env_raw: Option<&str>,
+    cli_entries: &[String],
+) -> Result<BTreeMap<String, u64>, String> {
+    let mut map = BTreeMap::new();
+    if let Some(raw) = env_raw {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (model, tokens) = parse_model_context_window_entry(
+                trimmed,
+                ENV_AGENT_COMPACTION_MODEL_CONTEXT_WINDOWS,
+            )?;
+            map.insert(model, tokens);
+        }
+    }
+    for entry in cli_entries {
+        let (model, tokens) = parse_model_context_window_entry(entry, "--model-context-window")?;
+        map.insert(model, tokens);
+    }
+    Ok(map)
+}
+
+fn parse_model_context_window_entry(raw: &str, source: &str) -> Result<(String, u64), String> {
+    let Some((raw_model, raw_tokens)) = raw.split_once('=') else {
+        return Err(format!(
+            "invalid {source} entry '{raw}'; expected '<model>=<tokens>'"
+        ));
+    };
+    let model = raw_model.trim().to_ascii_lowercase();
+    if model.is_empty() {
+        return Err(format!(
+            "invalid {source} entry '{raw}'; model name must be non-empty"
+        ));
+    }
+    let tokens_str = raw_tokens.trim();
+    let tokens = tokens_str
+        .parse::<u64>()
+        .map_err(|e| format!("invalid {source} token count '{tokens_str}' in '{raw}': {e}"))?;
+    if tokens < MIN_MODEL_CONTEXT_WINDOW_TOKENS {
+        return Err(format!(
+            "invalid {source} entry '{raw}'; context window must be >= {MIN_MODEL_CONTEXT_WINDOW_TOKENS} tokens"
+        ));
+    }
+    Ok((model, tokens))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_model_context_windows_normalizes_and_overrides() {
+        let map = parse_model_context_windows(
+            Some("  Qwen4-35B = 32768 , claude-200k = 200000 , "),
+            &["qwen4-35b=65536".to_owned(), "*=128000".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(map.get("qwen4-35b"), Some(&65_536));
+        assert_eq!(map.get("claude-200k"), Some(&200_000));
+        assert_eq!(map.get("*"), Some(&128_000));
+    }
+
+    #[test]
+    fn parse_model_context_windows_rejects_invalid_entries() {
+        assert!(parse_model_context_windows(None, &["=65536".to_owned()]).is_err());
+        assert!(parse_model_context_windows(None, &["model=1023".to_owned()]).is_err());
+        assert!(parse_model_context_windows(None, &["noequals".to_owned()]).is_err());
+        assert!(parse_model_context_windows(Some("bad=abc"), &[]).is_err());
+    }
 }
