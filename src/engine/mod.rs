@@ -946,18 +946,25 @@ fn expand_veto_indices_with_tool_pairs(
         }
     }
 
-    if !related_tool_ids.is_empty() {
+    let mut changed = !related_tool_ids.is_empty();
+    while changed {
+        changed = false;
         for &cand_idx in candidate_indices {
             if vetoed.contains(&cand_idx) {
                 continue;
             }
             let msg = &original_messages[cand_idx];
-            let shares_pair = extract_tool_use_ids_any(msg)
-                .into_iter()
-                .chain(extract_tool_result_ids_any(msg))
-                .any(|id| related_tool_ids.contains(&id));
+            let use_ids = extract_tool_use_ids_any(msg);
+            let result_ids = extract_tool_result_ids_any(msg);
+            let shares_pair = use_ids
+                .iter()
+                .chain(result_ids.iter())
+                .any(|id| related_tool_ids.contains(id));
             if shares_pair {
                 vetoed.insert(cand_idx);
+                related_tool_ids.extend(use_ids);
+                related_tool_ids.extend(result_ids);
+                changed = true;
             }
         }
     }

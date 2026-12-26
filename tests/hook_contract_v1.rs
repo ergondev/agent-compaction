@@ -13,7 +13,7 @@ use agent_compaction::hooks::{
     CompactionOutcome, CompactionTrigger, HOOK_SCHEMA_VERSION_V1, HookDecision,
     HookDiscoveryConfig, HookEvent, HookRunner, HookStatus, PinnedContext, PostCompactInput,
     PostCompactOutput, PreCompactInput, PreCompactOutput, ProviderKind, RehydrateBlock, SkillRef,
-    discover_hooks,
+    discover_hooks, truncate_utf8_bytes,
 };
 
 fn write_executable_script(path: &Path, body: &str) {
@@ -696,4 +696,148 @@ fn pre_evict_fail_open_on_timeout_nonzero_exit_and_invalid_json() {
         HookStatus::InvalidJson { .. }
     ));
     assert_eq!(report.executions[3].status, HookStatus::Ok);
+}
+
+#[test]
+fn pre_evict_veto_expands_fixed_point_across_multi_tool_group() {
+    let dir = TempDir::new().expect("tempdir");
+    let pre_evict_dir = dir.path().join("hooks.d/pre-evict");
+
+    // Veto only index 1 (t1's tool_result). The assistant message (index 0) emitted both t1 and t2,
+    // and t2's tool_result is at index 2. Fixed-point expansion must pull back index 0 and index 2.
+    write_executable_script(
+        &pre_evict_dir.join("10-veto-t1.sh"),
+        "#!/bin/sh\ncat >/dev/null\necho '{\"veto_indices\":[1]}'\n",
+    );
+
+    let cfg = HookDiscoveryConfig::default().with_config_dir(dir.path());
+    let runner = HookRunner::from_config(&cfg);
+    let engine = CompactionEngine::with_defaults(runner, ProviderKind::Claude);
+
+    let mut req = sample_request(CompactionTrigger::Manual);
+    req.target_tokens = 15;
+    req.messages = vec![
+        json!({
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "t1", "name": "read", "input": {"path": "a"}},
+                {"type": "tool_use", "id": "t2", "name": "read", "input": {"path": "b"}}
+            ]
+        }),
+        json!({
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "result for t1 with extra padding text"}
+            ]
+        }),
+        json!({
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "t2", "content": "result for t2 with extra padding text"}
+            ]
+        }),
+        json!({"role": "user", "content": "tail"}),
+    ];
+
+    let result = engine.compact(req);
+    assert_eq!(result.outcome, CompactionOutcome::Applied);
+
+    let has_assistant_multi_tool = result.messages.iter().any(|m| {
+        m.get("role").and_then(Value::as_str) == Some("assistant")
+            && m.get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.len() == 2)
+    });
+    let has_t1_result = result.messages.iter().any(|m| {
+        m.get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|b| b.get("tool_use_id").and_then(Value::as_str) == Some("t1"))
+            })
+    });
+    let has_t2_result = result.messages.iter().any(|m| {
+        m.get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|b| b.get("tool_use_id").and_then(Value::as_str) == Some("t2"))
+            })
+    });
+
+    assert!(
+        has_assistant_multi_tool,
+        "assistant message with t1+t2 must be restored"
+    );
+    assert!(has_t1_result, "vetoed t1 tool_result must be restored");
+    assert!(
+        has_t2_result,
+        "t2 tool_result must be restored via fixed-point expansion: {:?}",
+        result.messages
+    );
+    assert!(
+        !result
+            .evicted_items
+            .iter()
+            .any(|it| matches!(it.index, 0..=2)),
+        "multi-tool group indices 0..=2 must be removed from evicted_items: {:?}",
+        result.evicted_items
+    );
+}
+
+#[test]
+fn truncate_utf8_bytes_respects_multibyte_boundaries() {
+    let input = "aé🚀z"; // byte offsets: 'a'=0..1, 'é'=1..3, '🚀'=3..7, 'z'=7..8
+    assert_eq!(truncate_utf8_bytes(input, 0), "");
+    assert_eq!(truncate_utf8_bytes(input, 1), "a");
+    assert_eq!(truncate_utf8_bytes(input, 2), "a");
+    assert_eq!(truncate_utf8_bytes(input, 3), "aé");
+    assert_eq!(truncate_utf8_bytes(input, 6), "aé");
+    assert_eq!(truncate_utf8_bytes(input, 7), "aé🚀");
+    assert_eq!(truncate_utf8_bytes(input, 8), "aé🚀z");
+    assert_eq!(truncate_utf8_bytes(input, 16), "aé🚀z");
+
+    for max_bytes in 0..=input.len() {
+        let out = truncate_utf8_bytes(input, max_bytes);
+        assert!(out.len() <= max_bytes);
+        assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+    }
+}
+
+#[test]
+fn post_compact_input_omits_empty_evicted_items() {
+    let post_in = PostCompactInput {
+        schema_version: HOOK_SCHEMA_VERSION_V1,
+        event: HookEvent::PostCompact,
+        compaction_id: "cmp_01empty".to_owned(),
+        session_id: "sess_1".to_owned(),
+        thread_id: None,
+        parent_thread_id: None,
+        run_id: None,
+        project: None,
+        provider: ProviderKind::Claude,
+        model: "claude-sonnet".to_owned(),
+        trigger: CompactionTrigger::Manual,
+        outcome: CompactionOutcome::Applied,
+        reason: None,
+        tokens_before: 100,
+        tokens_after: 50,
+        duration_ms: 10,
+        cwd: None,
+        transcript_path: None,
+        compacted_summary: None,
+        rehydrate_budget_tokens: None,
+        active_skills: Vec::new(),
+        evicted_items: Vec::new(),
+        metadata: Map::new(),
+    };
+
+    let json = serde_json::to_value(&post_in).expect("serialize PostCompactInput");
+    assert!(
+        json.get("evicted_items").is_none(),
+        "empty evicted_items must be omitted: {json}"
+    );
+    let roundtrip: PostCompactInput =
+        serde_json::from_value(json).expect("deserialize PostCompactInput");
+    assert!(roundtrip.evicted_items.is_empty());
 }

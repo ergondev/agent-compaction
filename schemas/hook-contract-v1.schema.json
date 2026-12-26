@@ -237,7 +237,7 @@
       }
     }
   },
-  "oneOf": [
+  "anyOf": [
     { "$ref": "#/$defs/PreCompactInput" },
     { "$ref": "#/$defs/PreCompactOutput" },
     { "$ref": "#/$defs/PreEvictInput" },
