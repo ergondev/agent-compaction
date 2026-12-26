@@ -24,9 +24,10 @@ use crate::proxy::{
     MIN_MODEL_CONTEXT_WINDOW_TOKENS, ProxyConfig, ProxyServer, RouteRule, UpstreamUrl,
 };
 use crate::reload::{
-    ReloadOutputFormat, StateStore, TrackStdinFormat, build_reload_output, empty_reload_output,
-    empty_track_stdin_output, extract_session_id_from_json, extract_skills_from_tool_hook_json,
-    is_compaction_trigger_json, render_reload_output, render_track_stdin_output,
+    ReloadOutputFormat, StateStore, TrackStdinFormat, build_reload_output_with_live_state,
+    empty_reload_output, empty_track_stdin_output, extract_session_id_from_json,
+    extract_skills_from_tool_hook_json, is_compaction_trigger_json, render_reload_output,
+    render_track_stdin_output,
 };
 use crate::scoring::{
     ENV_AGENT_COMPACTION_CA_CERT, SalienceCompactionStrategy, SalienceConfig, ScorerConfig,
@@ -724,6 +725,7 @@ fn run_reload(args: ReloadArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<S
     };
 
     let mut state_context: Option<Value> = None;
+    let mut live_state: Option<BTreeMap<String, crate::state_blocks::LiveStateEntry>> = None;
     if let Some(store) = resolved_store
         && (args.state_dir.is_some()
             || std::env::var(crate::reload::ENV_AGENT_COMPACTION_STATE_DIR).is_ok()
@@ -735,6 +737,9 @@ fn run_reload(args: ReloadArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<S
                     skills_store.pin(skill);
                 }
                 state_context = session.state_context;
+                if !session.live_state.is_empty() {
+                    live_state = Some(session.live_state);
+                }
             }
             Err(err) => {
                 if args.hook_stdin {
@@ -755,9 +760,10 @@ fn run_reload(args: ReloadArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<S
         skills_store.pin(skill);
     }
 
-    let output = build_reload_output(
+    let output = build_reload_output_with_live_state(
         skills_store.list(),
         state_context.as_ref(),
+        live_state.as_ref(),
         effective_budget,
     );
 

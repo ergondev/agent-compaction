@@ -17,6 +17,7 @@ use crate::scoring::{
     SalienceCompactionStrategy, apply_profile_prescore_transform, compact_deterministic_overflow,
 };
 use crate::skills::detect_protected_skill_spans;
+use crate::state_blocks::{LiveStateEntry, SupersededRecord, supersede_keyed_state_blocks};
 
 static COMPACTION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -365,6 +366,10 @@ pub struct CompactionResult {
     pub reload_skills: Vec<SkillRef>,
     pub pre_compact_report: PreCompactReport,
     pub post_compact_report: PostCompactReport,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded: Vec<SupersededRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_state: Vec<LiveStateEntry>,
 }
 
 /// End-to-end compaction pipeline integrating `PreCompact`, strategy/fallback, and `PostCompact`.
@@ -466,6 +471,8 @@ impl CompactionEngine {
             compacted_summary,
             protected_count,
             dropped_count,
+            superseded,
+            live_state,
         ) = if pre_report.deferred && request.trigger != CompactionTrigger::Overflow {
             (
                 CompactionOutcome::Deferred,
@@ -478,11 +485,13 @@ impl CompactionEngine {
                 None,
                 0,
                 0,
+                Vec::new(),
+                Vec::new(),
             )
         } else {
             let mut protect_indices: BTreeSet<usize> =
                 pre_report.protect_indices.iter().copied().collect();
-            let hook_protect_indices = protect_indices.clone();
+            let mut hook_protect_indices = protect_indices.clone();
             let mut protect_tool_use_ids: HashSet<String> =
                 pre_report.protect_tool_use_ids.iter().cloned().collect();
 
@@ -492,20 +501,67 @@ impl CompactionEngine {
             protect_indices.extend(skill_protection.protected_indices);
             protect_tool_use_ids.extend(skill_protection.protected_tool_ids);
 
+            // Supersede duplicate keyed live-state blocks before prescore/salience passes.
+            let supersede_enabled = request
+                .profile
+                .as_ref()
+                .map(|p| p.supersede_keyed_state)
+                .unwrap_or(true);
+            let protect_latest_state = request
+                .profile
+                .as_ref()
+                .map(|p| p.protect_latest_state_blocks)
+                .unwrap_or(true);
+
+            let superseded_messages: Vec<Value>;
+            let mut superseded_records: Vec<SupersededRecord> = Vec::new();
+            let mut live_state_entries: Vec<LiveStateEntry> = Vec::new();
+            let after_supersede: &[Value] = if supersede_enabled {
+                let sup = supersede_keyed_state_blocks(&request.messages, &protect_indices);
+                let remapped_hook: BTreeSet<usize> = sup
+                    .original_indices
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(new_idx, orig_idx)| {
+                        hook_protect_indices.contains(orig_idx).then_some(new_idx)
+                    })
+                    .collect();
+                let mut remapped_protect: BTreeSet<usize> = sup
+                    .original_indices
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(new_idx, orig_idx)| {
+                        protect_indices.contains(orig_idx).then_some(new_idx)
+                    })
+                    .collect();
+                hook_protect_indices = remapped_hook;
+                if protect_latest_state {
+                    remapped_protect.extend(sup.latest_indices.iter().copied());
+                    hook_protect_indices.extend(sup.latest_indices.iter().copied());
+                }
+                protect_indices = remapped_protect;
+                superseded_records = sup.superseded;
+                live_state_entries = sup.live_entries;
+                superseded_messages = sup.messages;
+                &superseded_messages
+            } else {
+                &request.messages
+            };
+
             // Apply profile pre-scoring transform (thinking/tool-trace/chatter stripping)
             // while preserving protected indices, skill spans, tool errors, and final summaries.
             let transformed_messages: Vec<Value>;
             let working_messages: &[Value] = if let Some(profile) = &request.profile {
                 let transformed = apply_profile_prescore_transform(
-                    &request.messages,
+                    after_supersede,
                     profile.reasoning_policy,
                     profile.strip_chatter,
                     &protect_indices,
                     &protect_tool_use_ids,
                     profile.preserve_recent,
                 );
-                // Remap hook-supplied protect_indices onto the surviving message slice and union
-                // with recomputed active-skill spans so hook protection is never lost.
+                // Remap hook-supplied (and latest live-state) protect_indices onto the surviving
+                // message slice and union with recomputed active-skill spans so protection is never lost.
                 let mut remapped_protect: BTreeSet<usize> = transformed
                     .original_indices
                     .iter()
@@ -527,7 +583,7 @@ impl CompactionEngine {
                 }
                 &transformed_messages
             } else {
-                &request.messages
+                after_supersede
             };
 
             // Inject profile role_contract into pinned_context unless already present
@@ -590,6 +646,8 @@ impl CompactionEngine {
                         output.compacted_summary,
                         protected_count,
                         dropped,
+                        superseded_records,
+                        live_state_entries,
                     )
                 }
                 Err(primary_err) => {
@@ -607,6 +665,8 @@ impl CompactionEngine {
                                     fb_output.compacted_summary,
                                     protected_count,
                                     dropped,
+                                    superseded_records,
+                                    live_state_entries,
                                 )
                             }
                             Err(fb_err) => (
@@ -617,6 +677,8 @@ impl CompactionEngine {
                                 None,
                                 protected_count,
                                 0,
+                                Vec::new(),
+                                Vec::new(),
                             ),
                         }
                     } else {
@@ -628,6 +690,8 @@ impl CompactionEngine {
                             None,
                             protected_count,
                             0,
+                            Vec::new(),
+                            Vec::new(),
                         )
                     }
                 }
@@ -697,6 +761,8 @@ impl CompactionEngine {
             reload_skills,
             pre_compact_report: pre_report,
             post_compact_report: post_report,
+            superseded,
+            live_state,
         }
     }
 }

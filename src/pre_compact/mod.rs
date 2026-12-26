@@ -360,6 +360,17 @@ pub fn run_pre_compact(
         score_and_select_turns(&recent_turns, &options)
     };
 
+    // 5b. Extract and persist keyed live-state snapshots when a StateStore is available.
+    if let Some(ref store) = state_store
+        && !raw_messages.is_empty()
+    {
+        let superseded =
+            crate::state_blocks::supersede_keyed_state_blocks(&raw_messages, &Default::default());
+        if !superseded.live_entries.is_empty() {
+            let _ = store.upsert_live_state(&session_id, &superseded.live_entries);
+        }
+    }
+
     // 6. Load session-pinned skills from StateStore.
     let mut pinned_skills: Vec<SkillRef> = Vec::new();
     let mut seen_skills: HashSet<(String, String)> = HashSet::new();
