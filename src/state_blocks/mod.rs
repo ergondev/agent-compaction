@@ -3,7 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::adapters::{extract_tool_result_ids_any, extract_tool_use_ids_any};
+use crate::adapters::{
+    extract_tool_result_ids_any, extract_tool_use_ids_any, is_tool_result_message_any,
+    is_tool_use_message_any,
+};
 use crate::telemetry::current_utc_rfc3339;
 
 /// Maximum allowed length (in characters) for a normalized state key.
@@ -220,10 +223,19 @@ fn preserve_tool_pairing(messages: &[Value], keep: &mut [bool]) {
     let mut result_indices_by_id: HashMap<String, Vec<usize>> = HashMap::new();
 
     for (idx, msg) in messages.iter().enumerate() {
-        for id in extract_tool_use_ids_any(msg) {
+        let use_ids = extract_tool_use_ids_any(msg);
+        let result_ids = extract_tool_result_ids_any(msg);
+        // Gemini `functionCall` / `functionResponse` parts may omit an explicit `id`.
+        // Conservatively retain ID-less tool messages so superseding never orphans a counterpart.
+        if (is_tool_use_message_any(msg) && use_ids.is_empty())
+            || (is_tool_result_message_any(msg) && result_ids.is_empty())
+        {
+            keep[idx] = true;
+        }
+        for id in use_ids {
             use_indices_by_id.entry(id).or_default().push(idx);
         }
-        for id in extract_tool_result_ids_any(msg) {
+        for id in result_ids {
             result_indices_by_id.entry(id).or_default().push(idx);
         }
     }
@@ -828,5 +840,46 @@ mod tests {
         assert_eq!(out.live_entries.len(), 1);
         assert_eq!(out.live_entries[0].state_key, "status");
         assert_eq!(out.live_entries[0].content, "v4 (latest)");
+    }
+
+    #[test]
+    fn supersede_preserves_idless_gemini_function_call_and_response() {
+        let messages = vec![
+            json!({
+                "role": "model",
+                "state_key": "status",
+                "parts": [
+                    {"functionCall": {"name": "check_status", "args": {"id": 1}}}
+                ]
+            }),
+            json!({
+                "role": "user",
+                "state_key": "status",
+                "parts": [
+                    {"functionResponse": {"name": "check_status", "response": {"ok": true}}}
+                ]
+            }),
+            json!({
+                "role": "model",
+                "state_key": "status",
+                "parts": [{"text": "stale status"}]
+            }),
+            json!({
+                "role": "model",
+                "state_key": "status",
+                "parts": [{"text": "latest status"}]
+            }),
+        ];
+
+        let out = supersede_keyed_state_blocks(&messages, &BTreeSet::new());
+
+        // idx 0 (ID-less functionCall) and idx 1 (ID-less functionResponse) must be retained
+        // so neither half of the Gemini tool exchange is orphaned.
+        // idx 2 is superseded by idx 3.
+        assert_eq!(out.original_indices, vec![0, 1, 3]);
+        assert_eq!(out.superseded.len(), 1);
+        assert_eq!(out.superseded[0].original_index, 2);
+        assert_eq!(out.superseded[0].superseded_by_index, 3);
+        assert!(out.latest_indices.contains(&2));
     }
 }
