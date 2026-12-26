@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File};
 use std::io::Read;
@@ -11,6 +12,7 @@ use thiserror::Error;
 
 use crate::hooks::{PostCompactOutput, RehydrateBlock, SkillRef, default_config_dir};
 use crate::skills::estimate_tokens_str;
+use crate::state_blocks::LiveStateEntry;
 use crate::telemetry::current_utc_rfc3339;
 
 /// Environment variable overriding the directory used for per-session reload state persistence.
@@ -90,6 +92,8 @@ pub struct SessionState {
     pub pinned_skills: Vec<SkillRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_context: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub live_state: BTreeMap<String, LiveStateEntry>,
     #[serde(default)]
     pub updated_at: String,
 }
@@ -100,6 +104,7 @@ impl SessionState {
             session_id: session_id.into(),
             pinned_skills: Vec::new(),
             state_context: None,
+            live_state: BTreeMap::new(),
             updated_at: current_utc_rfc3339(),
         }
     }
@@ -264,6 +269,25 @@ impl StateStore {
         Ok(self.load_session(session_id)?.state_context)
     }
 
+    /// Upserts live-state entries keyed by `state_key` atomically into the session state file.
+    pub fn upsert_live_state(
+        &self,
+        session_id: &str,
+        entries: &[LiveStateEntry],
+    ) -> Result<(), ReloadError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.load_session(session_id)?;
+        for entry in entries {
+            state
+                .live_state
+                .insert(entry.state_key.clone(), entry.clone());
+        }
+        state.updated_at = current_utc_rfc3339();
+        self.save_session(&state)
+    }
+
     /// Computes the sanitized watermark file path for `session_id`.
     pub fn watermark_file_path(&self, session_id: &str) -> PathBuf {
         let safe = sanitize_session_id(session_id);
@@ -377,11 +401,44 @@ pub fn read_skill_file_bounded(path: &Path, max_bytes: usize) -> Option<String> 
     Some(text)
 }
 
+/// Formats a `BTreeMap` of persisted `LiveStateEntry` snapshots as a concise `## Live State` markdown section.
+pub fn format_live_state_section(live_state: &BTreeMap<String, LiveStateEntry>) -> Option<String> {
+    if live_state.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(live_state.len() + 1);
+    lines.push("## Live State".to_owned());
+    for (key, entry) in live_state {
+        let collapsed = entry
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let preview = truncate_utf8_prefix(&collapsed, 400);
+        if preview.len() < collapsed.len() {
+            lines.push(format!("- **{key}** ({}): {preview}...", entry.role));
+        } else {
+            lines.push(format!("- **{key}** ({}): {preview}", entry.role));
+        }
+    }
+    Some(lines.join("\n"))
+}
+
 /// Formats `<reloaded_skill name="..." path="...">...</reloaded_skill>` blocks and optional
 /// `STATE_CONTEXT` into a `PostCompactOutput` payload respecting `budget_tokens`.
 pub fn build_reload_output(
     skills: &[SkillRef],
     state_context: Option<&Value>,
+    budget_tokens: Option<u64>,
+) -> PostCompactOutput {
+    build_reload_output_with_live_state(skills, state_context, None, budget_tokens)
+}
+
+/// Formats reload blocks including optional `STATE_CONTEXT` and persisted `## Live State` snapshots.
+pub fn build_reload_output_with_live_state(
+    skills: &[SkillRef],
+    state_context: Option<&Value>,
+    live_state: Option<&BTreeMap<String, LiveStateEntry>>,
     budget_tokens: Option<u64>,
 ) -> PostCompactOutput {
     let mut remaining = budget_tokens;
@@ -408,6 +465,28 @@ pub fn build_reload_output(
                 id: "state-context".to_owned(),
                 role: "user".to_owned(),
                 text: formatted,
+            });
+        }
+    }
+
+    // Include concise `## Live State` section when persisted live-state entries exist.
+    if let Some(entries) = live_state
+        && let Some(section) = format_live_state_section(entries)
+    {
+        let cost = estimate_tokens_str(&section);
+        let fits = match remaining {
+            Some(budget) if cost <= budget => {
+                remaining = Some(budget - cost);
+                true
+            }
+            Some(_) => false,
+            None => true,
+        };
+        if fits {
+            rehydrate_blocks.push(RehydrateBlock {
+                id: "live-state".to_owned(),
+                role: "user".to_owned(),
+                text: section,
             });
         }
     }

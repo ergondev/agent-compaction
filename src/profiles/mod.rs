@@ -84,6 +84,14 @@ pub struct CompactionProfile {
     pub role_contract: Option<String>,
     #[serde(default)]
     pub strip_chatter: bool,
+    #[serde(default = "default_true")]
+    pub supersede_keyed_state: bool,
+    #[serde(default = "default_true")]
+    pub protect_latest_state_blocks: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl CompactionProfile {
@@ -104,6 +112,8 @@ impl CompactionProfile {
                         .to_owned(),
                 ),
                 strip_chatter: true,
+                supersede_keyed_state: true,
+                protect_latest_state_blocks: true,
             }),
             "orchestrator" => Some(Self {
                 name: "orchestrator".to_owned(),
@@ -119,6 +129,8 @@ impl CompactionProfile {
                         .to_owned(),
                 ),
                 strip_chatter: true,
+                supersede_keyed_state: true,
+                protect_latest_state_blocks: true,
             }),
             "worker" => Some(Self {
                 name: "worker".to_owned(),
@@ -131,6 +143,8 @@ impl CompactionProfile {
                 reasoning_policy: ReasoningPolicy::Keep,
                 role_contract: None,
                 strip_chatter: false,
+                supersede_keyed_state: true,
+                protect_latest_state_blocks: false,
             }),
             _ => None,
         }
@@ -362,6 +376,8 @@ mod tests {
             reasoning_policy: ReasoningPolicy::StripThinkingAndToolTraces,
             role_contract: Some("ROLE CONTRACT (CUSTOM): Stay brief.".to_owned()),
             strip_chatter: true,
+            supersede_keyed_state: true,
+            protect_latest_state_blocks: true,
         };
         fs::write(&path, serde_json::to_string_pretty(&custom).unwrap()).unwrap();
 

@@ -8,4 +8,5 @@ pub mod proxy;
 pub mod reload;
 pub mod scoring;
 pub mod skills;
+pub mod state_blocks;
 pub mod telemetry;
