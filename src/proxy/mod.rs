@@ -1,6 +1,7 @@
 pub mod http;
 pub mod prefix_cache;
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -25,7 +26,8 @@ use crate::telemetry::TelemetrySink;
 
 pub use http::{
     DEFAULT_MAX_COMPACT_BYTES, MAX_SSE_PEEK_BYTES, UpstreamStream, UpstreamUrl,
-    build_tls_client_config, is_overflow_error, is_overflow_message,
+    build_tls_client_config, is_overflow_error, is_overflow_message, parse_overflow_context_window,
+    parse_overflow_prompt_tokens,
 };
 pub use prefix_cache::{PrefixCache, PrefixSnapshot, fingerprint_messages};
 
@@ -37,6 +39,13 @@ pub const DEFAULT_TARGET_TOKENS: u64 = 120_000;
 
 /// Default bounded inline wait ceiling in milliseconds before failing open.
 pub const DEFAULT_INLINE_WAIT_MS: u64 = 6_000;
+
+/// Minimum allowed context-window token count for `--model-context-window`.
+pub const MIN_MODEL_CONTEXT_WINDOW_TOKENS: u64 = 1_024;
+
+/// Environment variable supplying comma-separated `<model>=<tokens>` context windows.
+pub const ENV_AGENT_COMPACTION_MODEL_CONTEXT_WINDOWS: &str =
+    "AGENT_COMPACTION_MODEL_CONTEXT_WINDOWS";
 
 static PORT_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -141,6 +150,7 @@ pub struct ProxyConfig {
     pub provider: ProviderKind,
     pub threshold_tokens: u64,
     pub target_tokens: u64,
+    pub model_context_windows: BTreeMap<String, u64>,
     pub inline_wait_ms: u64,
     pub max_compact_bytes: usize,
     pub rehydrate_budget_tokens: Option<u64>,
@@ -163,6 +173,7 @@ impl ProxyConfig {
             provider: ProviderKind::Generic,
             threshold_tokens: DEFAULT_THRESHOLD_TOKENS,
             target_tokens: DEFAULT_TARGET_TOKENS,
+            model_context_windows: BTreeMap::new(),
             inline_wait_ms: DEFAULT_INLINE_WAIT_MS,
             max_compact_bytes: DEFAULT_MAX_COMPACT_BYTES,
             rehydrate_budget_tokens: None,
@@ -185,6 +196,7 @@ impl ProxyConfig {
             provider: ProviderKind::Generic,
             threshold_tokens: DEFAULT_THRESHOLD_TOKENS,
             target_tokens: DEFAULT_TARGET_TOKENS,
+            model_context_windows: BTreeMap::new(),
             inline_wait_ms: DEFAULT_INLINE_WAIT_MS,
             max_compact_bytes: DEFAULT_MAX_COMPACT_BYTES,
             rehydrate_budget_tokens: None,
@@ -267,7 +279,82 @@ struct ProxyState {
     config: ProxyConfig,
     tls_config: Option<Arc<ClientConfig>>,
     prefix_cache: Mutex<PrefixCache>,
+    learned_context_windows: Mutex<HashMap<String, u64>>,
     stats: ProxyStats,
+}
+
+fn normalize_model_key(model: &str) -> String {
+    model.trim().to_ascii_lowercase()
+}
+
+fn resolve_model_context_window(state: &ProxyState, model: &str) -> Option<u64> {
+    let normalized = normalize_model_key(model);
+    if normalized.is_empty() {
+        return state.config.model_context_windows.get("*").copied();
+    }
+
+    // 1. Exact match in configured map.
+    if let Some(&window) = state.config.model_context_windows.get(&normalized) {
+        return Some(window);
+    }
+
+    // 2. Exact match in learned map.
+    {
+        let learned = state
+            .learned_context_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&window) = learned.get(&normalized) {
+            return Some(window);
+        }
+
+        // 3. Stripped `provider/` prefix in configured then learned maps.
+        if let Some((_, stripped)) = normalized.split_once('/') {
+            let stripped = stripped.trim();
+            if !stripped.is_empty() {
+                if let Some(&window) = state.config.model_context_windows.get(stripped) {
+                    return Some(window);
+                }
+                if let Some(&window) = learned.get(stripped) {
+                    return Some(window);
+                }
+            }
+        }
+    }
+
+    // 4. Wildcard `*` entry in configured map.
+    state.config.model_context_windows.get("*").copied()
+}
+
+fn learn_model_context_window(state: &ProxyState, model: &str, window: u64) {
+    let normalized = normalize_model_key(model);
+    if normalized.is_empty() || normalized == "unknown" {
+        return;
+    }
+    let mut learned = state
+        .learned_context_windows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    learned.insert(normalized.clone(), window);
+    if let Some((_, stripped)) = normalized.split_once('/') {
+        let stripped = stripped.trim();
+        if !stripped.is_empty() {
+            learned.insert(stripped.to_owned(), window);
+        }
+    }
+}
+
+fn resolve_proactive_limits(state: &ProxyState, model: &str) -> (u64, u64) {
+    let mut threshold = state.config.threshold_tokens;
+    let mut target = state.config.target_tokens;
+    if let Some(window) = resolve_model_context_window(state, model) {
+        threshold = threshold.min(window.saturating_mul(72) / 100).max(1);
+        target = target.min(window.saturating_mul(45) / 100).max(1);
+        if threshold > 1 && target >= threshold {
+            target = threshold - 1;
+        }
+    }
+    (threshold, target)
 }
 
 /// Handle to a background loopback proxy server (primarily for embedding and integration tests).
@@ -383,6 +470,7 @@ fn prepare_listener_and_state(
         config,
         tls_config,
         prefix_cache: Mutex::new(PrefixCache::default()),
+        learned_context_windows: Mutex::new(HashMap::new()),
         stats: ProxyStats::default(),
     });
 
@@ -533,14 +621,14 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
             .overhead_tokens
             .saturating_add(adapter.estimate_tokens(&ctx.working_messages));
 
-        if estimated_tokens > state.config.threshold_tokens {
+        let (effective_threshold, effective_target_total) =
+            resolve_proactive_limits(&state, &ctx.model);
+        if estimated_tokens > effective_threshold {
             state
                 .stats
                 .compactions_triggered
                 .fetch_add(1, Ordering::Relaxed);
-            let effective_target = state
-                .config
-                .target_tokens
+            let effective_target = effective_target_total
                 .saturating_sub(ctx.overhead_tokens)
                 .max(1);
 
@@ -633,8 +721,8 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
         }
     };
 
-    // 4a. Check for upstream HTTP overflow errors (400/413/422) and retry once.
-    if matches!(resp_head.status_code, 400 | 413 | 422)
+    // 4a. Check for upstream HTTP overflow errors (400/413/422/500) and retry once.
+    if matches!(resp_head.status_code, 400 | 413 | 422 | 500)
         && !is_head
         && let Some(ctx) = wire_ctx.as_mut()
     {
@@ -656,7 +744,15 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
         };
 
         if is_overflow_error(resp_head.status_code, &err_body)
-            && attempt_overflow_retry(&mut client, &state, ctx, upstream, &req, &forward_target)
+            && attempt_overflow_retry(
+                &mut client,
+                &state,
+                ctx,
+                upstream,
+                &req,
+                &forward_target,
+                &err_body,
+            )
         {
             return;
         }
@@ -675,7 +771,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
         if resp_head.is_chunked() {
             let mut decoded_reader = BufReader::new(http::ChunkedDecoder::new(upstream_reader));
             match http::peek_sse_for_overflow(&mut decoded_reader, MAX_SSE_PEEK_BYTES) {
-                Ok(http::SsePeekOutcome::OverflowDetected) => {
+                Ok(http::SsePeekOutcome::OverflowDetected(event_bytes)) => {
                     drop(decoded_reader);
                     state
                         .stats
@@ -688,6 +784,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
                         upstream,
                         &req,
                         &forward_target,
+                        &event_bytes,
                     ) {
                         http::write_proxy_error(
                             &mut client,
@@ -719,7 +816,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
             }
         } else {
             match http::peek_sse_for_overflow(&mut upstream_reader, MAX_SSE_PEEK_BYTES) {
-                Ok(http::SsePeekOutcome::OverflowDetected) => {
+                Ok(http::SsePeekOutcome::OverflowDetected(event_bytes)) => {
                     drop(upstream_reader);
                     state
                         .stats
@@ -732,6 +829,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
                         upstream,
                         &req,
                         &forward_target,
+                        &event_bytes,
                     ) {
                         http::write_proxy_error(
                             &mut client,
@@ -775,18 +873,32 @@ fn attempt_overflow_retry(
     upstream: &UpstreamUrl,
     req: &http::HttpRequest,
     forward_target: &str,
+    error_body: &[u8],
 ) -> bool {
     state.stats.overflow_retries.fetch_add(1, Ordering::Relaxed);
+    let parsed_window = parse_overflow_context_window(error_body);
+    if let Some(window) = parsed_window {
+        learn_model_context_window(state, &ctx.model, window);
+    }
+
     let adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
     let current_tokens = ctx
         .overhead_tokens
         .saturating_add(adapter.estimate_tokens(&ctx.working_messages));
-    let overflow_target = state
-        .config
-        .target_tokens
-        .min(current_tokens / 2)
-        .saturating_sub(ctx.overhead_tokens)
-        .max(1);
+
+    let mut target_total = state.config.target_tokens.min(current_tokens / 2);
+    if let Some(window) = parsed_window.or_else(|| resolve_model_context_window(state, &ctx.model))
+    {
+        target_total = target_total.min(window.saturating_mul(45) / 100);
+    }
+    if let Some(reported_prompt) = parse_overflow_prompt_tokens(error_body)
+        && reported_prompt > current_tokens
+        && current_tokens > 0
+    {
+        target_total =
+            ((target_total as u128 * current_tokens as u128) / reported_prompt as u128) as u64;
+    }
+    let overflow_target = target_total.saturating_sub(ctx.overhead_tokens).max(1);
 
     let Some(result) = run_compaction_bounded(
         state,
@@ -1086,6 +1198,81 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "expected no temp files left behind, found: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_model_context_window_follows_precedence_order() {
+        let upstream = UpstreamUrl::parse("http://127.0.0.1:8080").unwrap();
+        let mut cfg = ProxyConfig::new("127.0.0.1:0", upstream);
+        cfg.model_context_windows.insert("*".to_owned(), 128_000);
+        cfg.model_context_windows
+            .insert("qwen4-35b".to_owned(), 65_536);
+        cfg.model_context_windows
+            .insert("acme/qwen4-35b".to_owned(), 32_768);
+
+        let state = ProxyState {
+            config: cfg,
+            tls_config: None,
+            prefix_cache: Mutex::new(PrefixCache::default()),
+            learned_context_windows: Mutex::new(HashMap::new()),
+            stats: ProxyStats::default(),
+        };
+
+        // 1. Exact configured match wins over stripped prefix and wildcard.
+        assert_eq!(
+            resolve_model_context_window(&state, "  ACME/Qwen4-35B "),
+            Some(32_768)
+        );
+        // 2. Exact learned match wins over configured stripped prefix.
+        learn_model_context_window(&state, "other/qwen4-35b", 49_152);
+        assert_eq!(
+            resolve_model_context_window(&state, "other/qwen4-35b"),
+            Some(49_152)
+        );
+        // 3. Stripped prefix in configured map wins over learned stripped prefix.
+        assert_eq!(
+            resolve_model_context_window(&state, "vendor/qwen4-35b"),
+            Some(65_536)
+        );
+        // 3b. Stripped prefix in learned map wins over wildcard.
+        learn_model_context_window(&state, "local/new-model", 16_384);
+        assert_eq!(
+            resolve_model_context_window(&state, "another/new-model"),
+            Some(16_384)
+        );
+        // 4. Wildcard fallback.
+        assert_eq!(
+            resolve_model_context_window(&state, "unknown-model"),
+            Some(128_000)
+        );
+    }
+
+    #[test]
+    fn resolve_proactive_limits_caps_and_keeps_target_below_threshold() {
+        let upstream = UpstreamUrl::parse("http://127.0.0.1:8080").unwrap();
+        let mut cfg = ProxyConfig::new("127.0.0.1:0", upstream);
+        cfg.threshold_tokens = 200_000;
+        cfg.target_tokens = 120_000;
+        cfg.model_context_windows
+            .insert("qwen4-35b".to_owned(), 65_536);
+
+        let state = ProxyState {
+            config: cfg,
+            tls_config: None,
+            prefix_cache: Mutex::new(PrefixCache::default()),
+            learned_context_windows: Mutex::new(HashMap::new()),
+            stats: ProxyStats::default(),
+        };
+
+        assert_eq!(
+            resolve_proactive_limits(&state, "qwen4-35b"),
+            (65_536 * 72 / 100, 65_536 * 45 / 100)
+        );
+        // Unconfigured model retains global defaults.
+        assert_eq!(
+            resolve_proactive_limits(&state, "claude-test-200k"),
+            (200_000, 120_000)
         );
     }
 }
