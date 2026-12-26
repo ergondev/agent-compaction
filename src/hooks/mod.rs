@@ -7,8 +7,8 @@ pub use discovery::{
     discover_hooks,
 };
 pub use runner::{
-    HookExecutionRecord, HookRunner, HookStatus, PostCompactReport, PreCompactReport,
-    PreEvictReport,
+    HookExecutionRecord, HookRunner, HookStatus, PostCompactCallback, PostCompactReport,
+    PreCompactReport, PreEvictCallback, PreEvictReport,
 };
 pub use schema::{
     CompactionOutcome, CompactionTrigger, DEFAULT_HOOK_TIMEOUT_MS, EvictedItem, EvictionAction,
