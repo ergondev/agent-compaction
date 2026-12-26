@@ -174,6 +174,37 @@ agent-compaction hooks test --event pre-compact
 agent-compaction hooks test --event post-compact --outcome applied
 ```
 
+### `mcp`
+
+Run `agent-compaction` as a stdio JSON-RPC 2.0 MCP server (newline-delimited JSON on stdin/stdout; diagnostics go exclusively to stderr):
+
+```bash
+agent-compaction mcp \
+  --default-profile orchestrator \
+  --budget-tier medium \
+  --hooks-dir ~/.config/agent-compaction \
+  --skills-dir ./skills
+```
+
+Exposed MCP tools (see [schemas/mcp-tools.schema.json](schemas/mcp-tools.schema.json)):
+
+| Tool | Purpose |
+| --- | --- |
+| `compact_messages` | Run compaction via the v2 `Compactor` facade with optional `profile`, `level`, `provider`, `threshold_tokens`, `target_tokens`, `budget_tier`, `supersede_live_state`, `state_key_override`, and `discover_hooks` (default `false`). |
+| `supersede_live_state` | Run deterministic keyed live-state superseding (`Compactor::supersede_live_state_only`) without full compaction or hooks. |
+| `list_profiles` | List built-in profiles (`inbox`, `orchestrator`, `worker`) and `BudgetTier` defaults (`small`, `medium`, `frontier`). |
+| `inspect_hooks` | Read-only discovery of configured `PreCompact`, `PreEvict`, and `PostCompact` hooks with schema paths and version. |
+| `rehydrate_skills` | Build deterministic post-compact skill rehydration context blocks from requested skill refs or directories. |
+
+Example session over stdio:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_profiles","arguments":{}}}
+```
+
 ## Supported Wire Formats
 
 | Format | CLI `--format` | Auto-Detection Markers |

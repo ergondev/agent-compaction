@@ -58,6 +58,7 @@ fn all_schemas_are_valid_draft_2020_12_json() {
         "schemas/compaction-profile-v1.schema.json",
         "schemas/hook-contract-v1.schema.json",
         "schemas/eviction-event-v1.schema.json",
+        "schemas/mcp-tools.schema.json",
     ] {
         let schema = load_json(rel);
         assert_eq!(

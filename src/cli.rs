@@ -10,11 +10,13 @@ use serde_json::{Map, Value};
 use crate::adapters::{TranscriptAdapter, WireFormat, resolve_adapter};
 use crate::config::BudgetTier;
 use crate::engine::{CompactionEngine, CompactionRequest, DeterministicOverflowFallback};
+use crate::facade::BuiltinProfile;
 use crate::hooks::{
     CompactionOutcome, CompactionTrigger, HOOK_SCHEMA_VERSION_V1, HookDiscoveryConfig, HookEvent,
     HookRunner, PostCompactInput, PreCompactInput, PreEvictInput, ProviderKind, SkillRef,
     discover_hooks,
 };
+use crate::mcp::{McpServer, McpServerConfig};
 use crate::pre_compact::{
     DEFAULT_SALIENCE_THRESHOLD, DEFAULT_TOP_TURNS, PreCompactOptions, PreCompactOutputFormat,
     run_pre_compact,
@@ -62,6 +64,27 @@ pub enum Commands {
     Reload(ReloadArgs),
     /// Inspect or dry-run configured PreCompact/PostCompact hooks.
     Hooks(HooksArgs),
+    /// Run the stdio JSON-RPC 2.0 MCP server.
+    Mcp(McpArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Default built-in compaction profile (`inbox`, `orchestrator`, or `worker`).
+    #[arg(long)]
+    pub default_profile: Option<String>,
+
+    /// Default context budget tier (`small`, `medium`, or `frontier`).
+    #[arg(long, ignore_case = true)]
+    pub budget_tier: Option<BudgetTier>,
+
+    /// Config directory containing `hooks.d/` drop-ins for hook inspection/execution (repeatable).
+    #[arg(long = "hooks-dir")]
+    pub hooks_dirs: Vec<PathBuf>,
+
+    /// Directory containing `SKILL.md` skills for rehydration (repeatable).
+    #[arg(long = "skills-dir")]
+    pub skills_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -426,7 +449,35 @@ pub fn run(cli: Cli) -> Result<String, String> {
         Commands::Proxy(args) => run_proxy(args, &discovery_cfg),
         Commands::Reload(args) => run_reload(args, &discovery_cfg),
         Commands::Hooks(args) => run_hooks(args, &discovery_cfg),
+        Commands::Mcp(args) => run_mcp(args),
     }
+}
+
+fn run_mcp(args: McpArgs) -> Result<String, String> {
+    let default_profile = match args.default_profile.as_deref() {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "inbox" => Some(BuiltinProfile::Inbox),
+            "orchestrator" => Some(BuiltinProfile::Orchestrator),
+            "worker" => Some(BuiltinProfile::Worker),
+            other => {
+                return Err(format!(
+                    "invalid --default-profile '{other}'; expected one of: inbox, orchestrator, worker"
+                ));
+            }
+        },
+        None => None,
+    };
+
+    let server = McpServer::new(McpServerConfig {
+        default_profile,
+        budget_tier: args.budget_tier,
+        hooks_dirs: args.hooks_dirs,
+        skills_dirs: args.skills_dirs,
+    });
+    server
+        .serve_stdio()
+        .map_err(|e| format!("mcp server error: {e}"))?;
+    Ok(String::new())
 }
 
 fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<String, String> {

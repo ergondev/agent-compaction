@@ -4,6 +4,7 @@ pub mod config;
 pub mod engine;
 pub mod facade;
 pub mod hooks;
+pub mod mcp;
 pub mod pre_compact;
 pub mod profiles;
 pub mod proxy;
@@ -28,6 +29,7 @@ pub use hooks::{
     PreCompactOutput, PreCompactReport, PreEvictCallback, PreEvictInput, PreEvictOutput,
     PreEvictReport, ProviderKind, RehydrateBlock, SkillRef,
 };
+pub use mcp::{DEFAULT_MCP_PROTOCOL_VERSION, McpServer, McpServerConfig};
 pub use profiles::{CompactionLevel, CompactionProfile, ReasoningPolicy};
 pub use scoring::{
     ChainedSalienceScorer, DEFAULT_SCORER_TIMEOUT_MS, FnScoreCache, GatewayScorer,
