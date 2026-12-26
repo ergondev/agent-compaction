@@ -12,7 +12,10 @@ use crate::hooks::{
     PinnedContext, PostCompactInput, PostCompactReport, PreCompactInput, PreCompactReport,
     ProviderKind, RehydrateBlock, SkillRef,
 };
-use crate::scoring::{SalienceCompactionStrategy, compact_deterministic_overflow};
+use crate::profiles::CompactionProfile;
+use crate::scoring::{
+    SalienceCompactionStrategy, apply_profile_prescore_transform, compact_deterministic_overflow,
+};
 use crate::skills::detect_protected_skill_spans;
 
 static COMPACTION_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -147,11 +150,30 @@ pub struct StrategyOutput {
 /// Pluggable primary compaction strategy (e.g. model-assisted summarization or pruning).
 pub trait CompactionStrategy: Send + Sync {
     fn compact(&self, plan: &CompactionPlan<'_>) -> Result<StrategyOutput, CompactionError>;
+
+    /// Compacts using an optional role-profile `preserve_recent` override.
+    /// Strategies without a `preserve_recent` knob default to calling `compact`.
+    fn compact_with_preserve_recent(
+        &self,
+        plan: &CompactionPlan<'_>,
+        _preserve_recent: Option<usize>,
+    ) -> Result<StrategyOutput, CompactionError> {
+        self.compact(plan)
+    }
 }
 
 /// Deterministic fallback invoked when the primary strategy fails.
 pub trait OverflowFallback: Send + Sync {
     fn fallback(&self, plan: &CompactionPlan<'_>) -> Result<StrategyOutput, CompactionError>;
+
+    /// Runs the fallback using an optional role-profile `preserve_recent` override.
+    fn fallback_with_preserve_recent(
+        &self,
+        plan: &CompactionPlan<'_>,
+        _preserve_recent: Option<usize>,
+    ) -> Result<StrategyOutput, CompactionError> {
+        self.fallback(plan)
+    }
 }
 
 /// Built-in deterministic strategy that preserves protected messages and keeps the newest
@@ -173,6 +195,18 @@ pub struct DeterministicOverflowFallback;
 impl OverflowFallback for DeterministicOverflowFallback {
     fn fallback(&self, plan: &CompactionPlan<'_>) -> Result<StrategyOutput, CompactionError> {
         Ok(compact_deterministic_overflow(plan, 6, 300))
+    }
+
+    fn fallback_with_preserve_recent(
+        &self,
+        plan: &CompactionPlan<'_>,
+        preserve_recent: Option<usize>,
+    ) -> Result<StrategyOutput, CompactionError> {
+        Ok(compact_deterministic_overflow(
+            plan,
+            preserve_recent.unwrap_or(6),
+            300,
+        ))
     }
 }
 
@@ -307,6 +341,8 @@ pub struct CompactionRequest {
     #[serde(default)]
     pub rehydrate_budget_tokens: Option<u64>,
     #[serde(default)]
+    pub profile: Option<CompactionProfile>,
+    #[serde(default)]
     pub messages: Vec<Value>,
 }
 
@@ -389,6 +425,14 @@ impl CompactionEngine {
             .tokens_before
             .unwrap_or_else(|| self.adapter.estimate_tokens(&request.messages));
 
+        let effective_target_tokens = match &request.profile {
+            Some(profile) => match profile.target_tokens_cap {
+                Some(cap) => request.target_tokens.min(cap).max(1),
+                None => request.target_tokens,
+            },
+            None => request.target_tokens,
+        };
+
         let pre_input = PreCompactInput {
             schema_version: HOOK_SCHEMA_VERSION_V1,
             event: HookEvent::PreCompact,
@@ -402,7 +446,7 @@ impl CompactionEngine {
             model: request.model.clone(),
             trigger: request.trigger,
             tokens_before,
-            target_tokens: request.target_tokens,
+            target_tokens: effective_target_tokens,
             cwd: request.cwd.clone(),
             transcript_path: request.transcript_path.clone(),
             issue_ids: request.issue_ids.clone(),
@@ -438,6 +482,7 @@ impl CompactionEngine {
         } else {
             let mut protect_indices: BTreeSet<usize> =
                 pre_report.protect_indices.iter().copied().collect();
+            let hook_protect_indices = protect_indices.clone();
             let mut protect_tool_use_ids: HashSet<String> =
                 pre_report.protect_tool_use_ids.iter().cloned().collect();
 
@@ -447,8 +492,69 @@ impl CompactionEngine {
             protect_indices.extend(skill_protection.protected_indices);
             protect_tool_use_ids.extend(skill_protection.protected_tool_ids);
 
-            let protected_count = request
-                .messages
+            // Apply profile pre-scoring transform (thinking/tool-trace/chatter stripping)
+            // while preserving protected indices, skill spans, tool errors, and final summaries.
+            let transformed_messages: Vec<Value>;
+            let working_messages: &[Value] = if let Some(profile) = &request.profile {
+                let transformed = apply_profile_prescore_transform(
+                    &request.messages,
+                    profile.reasoning_policy,
+                    profile.strip_chatter,
+                    &protect_indices,
+                    &protect_tool_use_ids,
+                    profile.preserve_recent,
+                );
+                // Remap hook-supplied protect_indices onto the surviving message slice and union
+                // with recomputed active-skill spans so hook protection is never lost.
+                let mut remapped_protect: BTreeSet<usize> = transformed
+                    .original_indices
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(new_idx, orig_idx)| {
+                        hook_protect_indices.contains(orig_idx).then_some(new_idx)
+                    })
+                    .collect();
+                transformed_messages = transformed.messages;
+                let refreshed =
+                    detect_protected_skill_spans(&transformed_messages, &request.active_skills);
+                remapped_protect.extend(refreshed.protected_indices);
+                protect_indices = remapped_protect;
+                protect_tool_use_ids.extend(refreshed.protected_tool_ids);
+                for (idx, msg) in transformed_messages.iter().enumerate() {
+                    if crate::scoring::is_role_contract_message(msg) {
+                        protect_indices.insert(idx);
+                    }
+                }
+                &transformed_messages
+            } else {
+                &request.messages
+            };
+
+            // Inject profile role_contract into pinned_context unless already present
+            // in messages or pinned_context (prevents duplicate injection across repeated compactions).
+            let mut effective_pinned: Vec<PinnedContext> = pre_report.pinned_context.clone();
+            if let Some(profile) = &request.profile
+                && let Some(contract) = &profile.role_contract
+            {
+                let pin_id = profile.role_contract_pin_id();
+                let already_pinned = effective_pinned
+                    .iter()
+                    .any(|p| p.id == pin_id || p.text == *contract);
+                let already_in_messages = working_messages.iter().any(|m| {
+                    m.get("id").and_then(Value::as_str) == Some(pin_id.as_str())
+                        || m.get("content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|c| c.contains(contract.as_str()))
+                });
+                if !already_pinned && !already_in_messages {
+                    effective_pinned.push(PinnedContext {
+                        id: pin_id,
+                        text: contract.clone(),
+                    });
+                }
+            }
+
+            let protected_count = working_messages
                 .iter()
                 .enumerate()
                 .filter(|(idx, msg)| {
@@ -457,18 +563,23 @@ impl CompactionEngine {
                 })
                 .count();
 
+            let profile_preserve_recent = request.profile.as_ref().map(|p| p.preserve_recent);
+
             let plan = CompactionPlan {
                 provider: request.provider,
                 model: &request.model,
                 trigger: request.trigger,
-                target_tokens: request.target_tokens,
-                messages: &request.messages,
+                target_tokens: effective_target_tokens,
+                messages: working_messages,
                 protect_indices: &protect_indices,
                 protect_tool_use_ids: &protect_tool_use_ids,
-                pinned_context: &pre_report.pinned_context,
+                pinned_context: &effective_pinned,
             };
 
-            match self.strategy.compact(&plan) {
+            match self
+                .strategy
+                .compact_with_preserve_recent(&plan, profile_preserve_recent)
+            {
                 Ok(output) => {
                     let dropped = messages_before.saturating_sub(output.messages.len());
                     (
@@ -483,7 +594,8 @@ impl CompactionEngine {
                 }
                 Err(primary_err) => {
                     if let Some(fallback) = &self.fallback {
-                        match fallback.fallback(&plan) {
+                        match fallback.fallback_with_preserve_recent(&plan, profile_preserve_recent)
+                        {
                             Ok(fb_output) => {
                                 let dropped =
                                     messages_before.saturating_sub(fb_output.messages.len());

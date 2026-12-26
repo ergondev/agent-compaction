@@ -17,6 +17,7 @@ use crate::pre_compact::{
     DEFAULT_SALIENCE_THRESHOLD, DEFAULT_TOP_TURNS, PreCompactOptions, PreCompactOutputFormat,
     run_pre_compact,
 };
+use crate::profiles::CompactionProfile;
 use crate::proxy::{
     DEFAULT_INLINE_WAIT_MS, DEFAULT_MAX_COMPACT_BYTES, DEFAULT_TARGET_TOKENS,
     DEFAULT_THRESHOLD_TOKENS, ENV_AGENT_COMPACTION_MODEL_CONTEXT_WINDOWS,
@@ -117,6 +118,10 @@ pub struct PreCompactArgs {
     /// Schema identifier for JSONL telemetry events (default `agent-compaction/v1`).
     #[arg(long)]
     pub log_schema: Option<String>,
+
+    /// Role profile name (`inbox`, `orchestrator`, `worker`) or path to a custom JSON profile (or `$AGENT_COMPACTION_PROFILE`).
+    #[arg(long)]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -181,6 +186,10 @@ pub struct CompactArgs {
     /// Optional PEM root CA certificate bundle for HTTPS scorer endpoints (or `$AGENT_COMPACTION_CA_CERT`).
     #[arg(long)]
     pub ca_cert: Option<PathBuf>,
+
+    /// Role profile name (`inbox`, `orchestrator`, `worker`) or path to a custom JSON profile (or `$AGENT_COMPACTION_PROFILE`).
+    #[arg(long)]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -260,6 +269,10 @@ pub struct ProxyArgs {
     /// Schema identifier for JSONL telemetry events (default `agent-compaction/v1`).
     #[arg(long)]
     pub log_schema: Option<String>,
+
+    /// Role profile name (`inbox`, `orchestrator`, `worker`) or path to a custom JSON profile (or `$AGENT_COMPACTION_PROFILE`).
+    #[arg(long)]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -388,6 +401,7 @@ pub fn run(cli: Cli) -> Result<String, String> {
                 ca_cert: args.ca_cert,
                 log_file: args.log_file,
                 log_schema: args.log_schema,
+                profile: args.profile,
             },
             &discovery_cfg,
             None,
@@ -442,10 +456,12 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
         args.ca_cert,
     )?;
     let scorer = scorer_cfg.build_scorer(None)?;
-    let strategy = Box::new(SalienceCompactionStrategy::new(
-        scorer,
-        SalienceConfig::default(),
-    ));
+    let profile = CompactionProfile::resolve_optional(args.profile.as_deref())?;
+    let salience_cfg = profile
+        .as_ref()
+        .map(CompactionProfile::salience_config)
+        .unwrap_or_else(SalienceConfig::default);
+    let strategy = Box::new(SalienceCompactionStrategy::new(scorer, salience_cfg));
     let engine = CompactionEngine::new(
         runner,
         adapter,
@@ -478,6 +494,7 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
         issue_ids: Vec::new(),
         active_skills,
         rehydrate_budget_tokens: args.rehydrate_budget_tokens,
+        profile,
         messages: decoded.messages,
     });
 
@@ -576,10 +593,12 @@ fn run_proxy(args: ProxyArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<Str
     cfg.inline_wait_ms = args.inline_wait_ms;
     cfg.max_compact_bytes = args.max_compact_bytes;
     cfg.rehydrate_budget_tokens = args.rehydrate_budget_tokens;
+    let profile = CompactionProfile::resolve_optional(args.profile.as_deref())?;
     cfg.active_skills = active_skills;
     cfg.hook_discovery = discovery_cfg.clone();
     cfg.telemetry = telemetry;
     cfg.state_store = state_store;
+    cfg.profile = profile;
 
     ProxyServer::serve(cfg).map_err(|e| format!("proxy server error: {e}"))?;
     Ok(String::new())

@@ -107,6 +107,7 @@ pub struct PreCompactOptions {
     pub ca_cert: Option<PathBuf>,
     pub log_file: Option<PathBuf>,
     pub log_schema: Option<String>,
+    pub profile: Option<String>,
 }
 
 impl Default for PreCompactOptions {
@@ -126,6 +127,7 @@ impl Default for PreCompactOptions {
             ca_cert: None,
             log_file: None,
             log_schema: None,
+            profile: None,
         }
     }
 }
@@ -374,6 +376,13 @@ pub fn run_pre_compact(
     // 7. Invoke configured `hooks.d/pre-compact/` drop-ins (passing v1 PreCompactInput)
     // and merge returned `extra_instructions`, `pinned_context`, and `pinned_skills`.
     let mut extra_instructions: Vec<String> = Vec::new();
+    let resolved_profile =
+        crate::profiles::CompactionProfile::resolve_optional(options.profile.as_deref())?;
+    if let Some(ref profile) = resolved_profile
+        && let Some(ref contract) = profile.role_contract
+    {
+        push_unique_non_empty(&mut extra_instructions, contract);
+    }
     let runner = HookRunner::from_config(discovery_cfg);
     if !runner.discovered().pre_compact.is_empty() {
         let tokens_before: u64 = recent_turns
