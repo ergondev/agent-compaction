@@ -149,8 +149,34 @@ pub struct ScoreRequest {
 }
 
 /// Pluggable salience scorer returning relevance scores in `[0.0, 1.0]` keyed by candidate ID.
+///
+/// Embedded Rust hosts (for example using `ergondev/agent-gateway`) can implement this trait
+/// in a few lines to route scoring through their own SDK or local inference client:
+///
+/// ```rust
+/// use std::collections::HashMap;
+/// use agent_compaction::{CompactionError, SalienceScorer, ScoreRequest};
+///
+/// struct ConstantScorer(f64);
+///
+/// impl SalienceScorer for ConstantScorer {
+///     fn score(&self, request: &ScoreRequest) -> Result<HashMap<String, f64>, CompactionError> {
+///         Ok(request
+///             .candidates
+///             .iter()
+///             .map(|c| (c.id.clone(), self.0.clamp(0.0, 1.0)))
+///             .collect())
+///     }
+/// }
+/// ```
 pub trait SalienceScorer: Send + Sync {
     fn score(&self, request: &ScoreRequest) -> Result<HashMap<String, f64>, CompactionError>;
+}
+
+impl<T: SalienceScorer + ?Sized> SalienceScorer for Arc<T> {
+    fn score(&self, request: &ScoreRequest) -> Result<HashMap<String, f64>, CompactionError> {
+        (**self).score(request)
+    }
 }
 
 /// Deterministic offline heuristic salience scorer.
@@ -264,6 +290,23 @@ impl HttpSalienceScorer {
     pub fn endpoint_url(&self) -> &str {
         &self.endpoint_url
     }
+
+    /// Convenience builder returning a [`GatewayScorer`] targeting an OpenAI-compatible
+    /// `/v1/chat/completions` endpoint exposed by `agent-gateway` or a local inference server.
+    ///
+    /// Performs zero raw OAuth flows: callers supply an explicit endpoint URL, model name,
+    /// and optional bearer API key for gateway, local, or paid endpoints.
+    pub fn for_gateway(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        api_key: Option<impl Into<String>>,
+    ) -> GatewayScorer {
+        let mut cfg = GatewayScorerConfig::new(base_url, model);
+        if let Some(key) = api_key {
+            cfg = cfg.with_api_key(key);
+        }
+        cfg.build()
+    }
 }
 
 impl SalienceScorer for HttpSalienceScorer {
@@ -341,6 +384,266 @@ impl SalienceScorer for HttpSalienceScorer {
         }
         Ok(scores)
     }
+}
+
+/// Configuration for [`GatewayScorer`], targeting standard OpenAI-compatible
+/// `/v1/chat/completions` endpoints exposed by `agent-gateway` or local inference servers.
+///
+/// This scorer never performs raw OAuth flows; it only connects to an explicit caller-supplied
+/// base URL with an optional bearer API key.
+#[derive(Clone)]
+pub struct GatewayScorerConfig {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub timeout: Duration,
+    pub fallback_to_heuristic: bool,
+    pub tls_config: Option<Arc<ClientConfig>>,
+}
+
+impl std::fmt::Debug for GatewayScorerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayScorerConfig")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("timeout", &self.timeout)
+            .field("fallback_to_heuristic", &self.fallback_to_heuristic)
+            .field("has_tls_config", &self.tls_config.is_some())
+            .finish()
+    }
+}
+
+impl GatewayScorerConfig {
+    pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            model: model.into(),
+            api_key: None,
+            timeout: Duration::from_millis(DEFAULT_SCORER_TIMEOUT_MS),
+            fallback_to_heuristic: true,
+            tls_config: None,
+        }
+    }
+
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key = Some(api_key.into());
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn with_fallback_to_heuristic(mut self, enabled: bool) -> Self {
+        self.fallback_to_heuristic = enabled;
+        self
+    }
+
+    pub fn with_tls_config(mut self, tls_config: Arc<ClientConfig>) -> Self {
+        self.tls_config = Some(tls_config);
+        self
+    }
+
+    pub fn completions_url(&self) -> String {
+        let trimmed = self.base_url.trim().trim_end_matches('/');
+        if trimmed.ends_with("/v1/chat/completions") {
+            trimmed.to_owned()
+        } else if trimmed.ends_with("/v1") {
+            format!("{trimmed}/chat/completions")
+        } else {
+            format!("{trimmed}/v1/chat/completions")
+        }
+    }
+
+    pub fn build(self) -> GatewayScorer {
+        GatewayScorer { config: self }
+    }
+}
+
+/// Ready-to-use `SalienceScorer` targeting OpenAI-compatible `/v1/chat/completions` endpoints
+/// exposed by `agent-gateway` or local inference servers.
+///
+/// By default (`fallback_to_heuristic = true`), network, HTTP, timeout, and JSON parse errors
+/// fail open to deterministic local [`HeuristicScorer`] scoring.
+#[derive(Debug, Clone)]
+pub struct GatewayScorer {
+    config: GatewayScorerConfig,
+}
+
+impl GatewayScorer {
+    pub fn new(config: GatewayScorerConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &GatewayScorerConfig {
+        &self.config
+    }
+
+    pub fn completions_url(&self) -> String {
+        self.config.completions_url()
+    }
+
+    fn score_remote(
+        &self,
+        request: &ScoreRequest,
+    ) -> Result<HashMap<String, f64>, CompactionError> {
+        let endpoint = self.completions_url();
+        let upstream = UpstreamUrl::parse(&endpoint).map_err(|e| {
+            CompactionError::StrategyFailed(format!("invalid gateway scorer URL: {e}"))
+        })?;
+        let path = if upstream.base_path.is_empty() {
+            "/v1/chat/completions"
+        } else {
+            upstream.base_path.as_str()
+        };
+
+        let request_json = serde_json::to_string(request).map_err(|e| {
+            CompactionError::StrategyFailed(format!("serialize score request: {e}"))
+        })?;
+
+        let payload = serde_json::json!({
+            "model": self.config.model,
+            "temperature": 0.0,
+            "response_format": { "type": "json_object" },
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Score each candidate message for relevance to the goal on a scale from 0.0 to 1.0. Respond ONLY with a JSON object of the form {\"scores\":{\"<id>\":<float>}}."
+                },
+                {
+                    "role": "user",
+                    "content": request_json
+                }
+            ]
+        });
+
+        let body = serde_json::to_vec(&payload).map_err(|e| {
+            CompactionError::StrategyFailed(format!("serialize gateway scorer payload: {e}"))
+        })?;
+
+        let mut stream = UpstreamStream::connect(
+            &upstream,
+            self.config.tls_config.as_ref(),
+            Some(self.config.timeout),
+        )
+        .map_err(|e| {
+            CompactionError::StrategyFailed(format!(
+                "connect to gateway scorer '{}': {e}",
+                upstream.connect_addr()
+            ))
+        })?;
+
+        let mut req_head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            upstream.host_header,
+            body.len()
+        );
+        if let Some(key) = &self.config.api_key {
+            req_head.push_str(&format!("Authorization: Bearer {key}\r\n"));
+        }
+        req_head.push_str("\r\n");
+
+        stream
+            .write_all(req_head.as_bytes())
+            .and_then(|_| stream.write_all(&body))
+            .and_then(|_| stream.flush())
+            .map_err(|e| {
+                CompactionError::StrategyFailed(format!("send gateway scorer request: {e}"))
+            })?;
+
+        let mut reader = BufReader::new(stream);
+        let resp_head = read_response_head(&mut reader).map_err(|e| {
+            CompactionError::StrategyFailed(format!("read gateway scorer response: {e}"))
+        })?;
+
+        if !(200..300).contains(&resp_head.status_code) {
+            return Err(CompactionError::StrategyFailed(format!(
+                "gateway scorer returned HTTP {}",
+                resp_head.status_code
+            )));
+        }
+
+        let resp_body =
+            read_response_body_bounded(&mut reader, &resp_head, MAX_SCORER_RESPONSE_BYTES)
+                .map_err(|e| {
+                    CompactionError::StrategyFailed(format!(
+                        "read gateway scorer response body: {e}"
+                    ))
+                })?;
+
+        parse_gateway_completion_scores(&resp_body)
+    }
+}
+
+impl SalienceScorer for GatewayScorer {
+    fn score(&self, request: &ScoreRequest) -> Result<HashMap<String, f64>, CompactionError> {
+        match self.score_remote(request) {
+            Ok(scores) => Ok(scores),
+            Err(err) if self.config.fallback_to_heuristic => {
+                HeuristicScorer.score(request).or(Err(err))
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn parse_gateway_completion_scores(
+    resp_body: &[u8],
+) -> Result<HashMap<String, f64>, CompactionError> {
+    let envelope: Value = serde_json::from_slice(resp_body).map_err(|e| {
+        CompactionError::StrategyFailed(format!("invalid JSON from gateway scorer: {e}"))
+    })?;
+
+    let content = envelope
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+        .and_then(|msg| msg.get("content"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CompactionError::StrategyFailed(
+                "gateway scorer response missing choices[0].message.content string".to_owned(),
+            )
+        })?;
+
+    let json_text = strip_markdown_json_fence(content);
+    let parsed: Value = serde_json::from_str(json_text).map_err(|e| {
+        CompactionError::StrategyFailed(format!(
+            "invalid JSON score map in gateway scorer content: {e}"
+        ))
+    })?;
+
+    let map_val = parsed.get("scores").unwrap_or(&parsed);
+    let Some(obj) = map_val.as_object() else {
+        return Err(CompactionError::StrategyFailed(
+            "gateway scorer content must be a JSON object of id -> score".to_owned(),
+        ));
+    };
+
+    let mut scores = HashMap::new();
+    for (k, v) in obj {
+        if let Some(score) = v.as_f64() {
+            scores.insert(k.clone(), score.clamp(0.0, 1.0));
+        }
+    }
+    Ok(scores)
+}
+
+fn strip_markdown_json_fence(text: &str) -> &str {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest);
+        if let Some(end) = after_lang.rfind("```") {
+            return after_lang[..end].trim();
+        }
+    }
+    trimmed
 }
 
 /// Ordered failover chain of `SalienceScorer` implementations.

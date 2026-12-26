@@ -20,6 +20,49 @@ cargo build --release
 
 The compiled binary is at `target/release/agent-compaction`.
 
+## Embedding as a Rust Library
+
+Use `Compactor::builder()` and `CompactionRequest::builder()` to embed compaction, role profiles, keyed live-state superseding, pluggable scorers, and in-process `PreEvict` / `PostCompact` callbacks directly in a Rust host:
+
+```rust
+use std::sync::Arc;
+use agent_compaction::{
+    BuiltinProfile, CompactionRequest, CompactionTrigger, Compactor, GatewayScorerConfig,
+    PreEvictInput, PreEvictOutput, ProviderKind,
+};
+use serde_json::json;
+
+# async fn example() -> Result<(), agent_compaction::CompactionError> {
+let compactor = Compactor::builder()
+    .with_builtin_profile(BuiltinProfile::Orchestrator)
+    .with_gateway_scorer(
+        GatewayScorerConfig::new("http://127.0.0.1:8080", "scorer-model")
+            .with_api_key("optional-api-key"),
+    )
+    .with_live_state_superseding(true)
+    .with_in_process_pre_evict(Arc::new(|input: &PreEvictInput| {
+        let _ = input.evicted_items.len();
+        PreEvictOutput::default()
+    }))
+    .build()?;
+
+let request = CompactionRequest::builder()
+    .messages(vec![json!({ "role": "user", "content": "Keep the latest state." })])
+    .provider(ProviderKind::Claude)
+    .model("claude-sonnet-4")
+    .session_id("session-1")
+    .trigger(CompactionTrigger::Auto)
+    .token_budget(55_000)
+    .build();
+
+let result = compactor.compact(request).await?;
+assert!(!result.messages.is_empty());
+# Ok(())
+# }
+```
+
+To implement a custom scorer (for example backed by an SDK client), implement `SalienceScorer` and pass it via `.with_scorer(Arc::new(my_scorer))`.
+
 ## CLI Usage
 
 ### `compact`

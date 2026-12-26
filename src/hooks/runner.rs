@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -82,15 +83,74 @@ pub struct PostCompactReport {
     pub executions: Vec<HookExecutionRecord>,
 }
 
-/// Executes discovered `PreCompact` and `PostCompact` hooks under the v1 contract.
-#[derive(Debug, Clone, Default)]
+/// In-process callback invoked during `PreEvict` without spawning a subprocess.
+pub trait PreEvictCallback: Send + Sync {
+    fn name(&self) -> &str {
+        "in_process_pre_evict"
+    }
+
+    fn on_pre_evict(&self, input: &PreEvictInput) -> PreEvictOutput;
+}
+
+impl<F> PreEvictCallback for F
+where
+    F: Fn(&PreEvictInput) -> PreEvictOutput + Send + Sync,
+{
+    fn on_pre_evict(&self, input: &PreEvictInput) -> PreEvictOutput {
+        self(input)
+    }
+}
+
+/// In-process callback invoked during `PostCompact` without spawning a subprocess.
+pub trait PostCompactCallback: Send + Sync {
+    fn name(&self) -> &str {
+        "in_process_post_compact"
+    }
+
+    fn on_post_compact(&self, input: &PostCompactInput) -> PostCompactOutput;
+}
+
+impl<F> PostCompactCallback for F
+where
+    F: Fn(&PostCompactInput) -> PostCompactOutput + Send + Sync,
+{
+    fn on_post_compact(&self, input: &PostCompactInput) -> PostCompactOutput {
+        self(input)
+    }
+}
+
+/// Executes discovered `PreCompact`, `PreEvict`, and `PostCompact` hooks under the v1 contract,
+/// plus optional in-process Rust callbacks for embedded hosts.
+#[derive(Clone, Default)]
 pub struct HookRunner {
     hooks: DiscoveredHooks,
+    in_process_pre_evict: Vec<Arc<dyn PreEvictCallback>>,
+    in_process_post_compact: Vec<Arc<dyn PostCompactCallback>>,
+}
+
+impl std::fmt::Debug for HookRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookRunner")
+            .field("hooks", &self.hooks)
+            .field(
+                "in_process_pre_evict_count",
+                &self.in_process_pre_evict.len(),
+            )
+            .field(
+                "in_process_post_compact_count",
+                &self.in_process_post_compact.len(),
+            )
+            .finish()
+    }
 }
 
 impl HookRunner {
     pub fn new(hooks: DiscoveredHooks) -> Self {
-        Self { hooks }
+        Self {
+            hooks,
+            in_process_pre_evict: Vec::new(),
+            in_process_post_compact: Vec::new(),
+        }
     }
 
     pub fn from_config(config: &HookDiscoveryConfig) -> Self {
@@ -101,8 +161,26 @@ impl HookRunner {
         Self::from_config(&HookDiscoveryConfig::from_env())
     }
 
+    pub fn with_in_process_pre_evict(mut self, callback: Arc<dyn PreEvictCallback>) -> Self {
+        self.in_process_pre_evict.push(callback);
+        self
+    }
+
+    pub fn with_in_process_post_compact(mut self, callback: Arc<dyn PostCompactCallback>) -> Self {
+        self.in_process_post_compact.push(callback);
+        self
+    }
+
     pub fn discovered(&self) -> &DiscoveredHooks {
         &self.hooks
+    }
+
+    pub fn has_pre_evict_hooks(&self) -> bool {
+        !self.hooks.pre_evict.is_empty() || !self.in_process_pre_evict.is_empty()
+    }
+
+    pub fn has_post_compact_hooks(&self) -> bool {
+        !self.hooks.post_compact.is_empty() || !self.in_process_post_compact.is_empty()
     }
 
     /// Runs all `PreCompact` hooks in lexicographical order with fail-open semantics.
@@ -247,6 +325,19 @@ impl HookRunner {
             });
         }
 
+        for callback in &self.in_process_pre_evict {
+            let start = Instant::now();
+            let output = callback.on_pre_evict(input);
+            let duration_ms = start.elapsed().as_millis() as u64;
+            merge_pre_evict_output(output, &mut report, &mut veto_set, &mut seen_pins);
+            report.executions.push(HookExecutionRecord {
+                name: callback.name().to_owned(),
+                event: HookEvent::PreEvict,
+                status: HookStatus::Ok,
+                duration_ms,
+            });
+        }
+
         report.veto_indices = veto_set.into_iter().collect();
         report
     }
@@ -314,7 +405,60 @@ impl HookRunner {
             });
         }
 
+        for callback in &self.in_process_post_compact {
+            let mut hook_input = base_input.clone();
+            hook_input.metadata = metadata_by_hook
+                .get(callback.name())
+                .cloned()
+                .unwrap_or_default();
+            let start = Instant::now();
+            let output = callback.on_post_compact(&hook_input);
+            let duration_ms = start.elapsed().as_millis() as u64;
+            if allow_rehydration {
+                report.rehydrate_blocks.extend(output.rehydrate_blocks);
+                for skill in output.reload_skills {
+                    if seen_skills.insert(skill.clone()) {
+                        report.reload_skills.push(skill);
+                    }
+                }
+            }
+            report.executions.push(HookExecutionRecord {
+                name: callback.name().to_owned(),
+                event: HookEvent::PostCompact,
+                status: HookStatus::Ok,
+                duration_ms,
+            });
+        }
+
         report
+    }
+}
+
+fn merge_pre_evict_output(
+    output: PreEvictOutput,
+    report: &mut PreEvictReport,
+    veto_set: &mut BTreeSet<usize>,
+    seen_pins: &mut HashSet<PinSummary>,
+) {
+    for idx in output.veto_indices {
+        veto_set.insert(idx);
+    }
+    for pin in output.pin_summaries {
+        let cleaned = pin.summary.trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let normalized = PinSummary {
+            index: pin.index,
+            summary: cleaned.to_owned(),
+        };
+        if seen_pins.insert(normalized.clone()) {
+            report.pin_summaries.push(normalized);
+        }
+    }
+    report.categorise.extend(output.categorise);
+    if !output.continue_compaction {
+        report.continue_compaction = false;
     }
 }
 

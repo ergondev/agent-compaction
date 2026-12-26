@@ -390,6 +390,7 @@ pub struct CompactionEngine {
     adapter: Box<dyn WireAdapter>,
     strategy: Box<dyn CompactionStrategy>,
     fallback: Option<Box<dyn OverflowFallback>>,
+    live_state_superseding_override: Option<bool>,
 }
 
 impl CompactionEngine {
@@ -404,7 +405,13 @@ impl CompactionEngine {
             adapter,
             strategy,
             fallback,
+            live_state_superseding_override: None,
         }
+    }
+
+    pub fn with_live_state_superseding(mut self, enabled: bool) -> Self {
+        self.live_state_superseding_override = Some(enabled);
+        self
     }
 
     pub fn with_defaults(hook_runner: HookRunner, provider: ProviderKind) -> Self {
@@ -518,11 +525,13 @@ impl CompactionEngine {
             protect_tool_use_ids.extend(skill_protection.protected_tool_ids);
 
             // Supersede duplicate keyed live-state blocks before prescore/salience passes.
-            let supersede_enabled = request
-                .profile
-                .as_ref()
-                .map(|p| p.supersede_keyed_state)
-                .unwrap_or(true);
+            let supersede_enabled = self.live_state_superseding_override.unwrap_or_else(|| {
+                request
+                    .profile
+                    .as_ref()
+                    .map(|p| p.supersede_keyed_state)
+                    .unwrap_or(true)
+            });
             let protect_latest_state = request
                 .profile
                 .as_ref()
@@ -699,9 +708,7 @@ impl CompactionEngine {
                     let mut final_tokens_after = output.tokens_after;
                     let mut pre_evict_report = None;
 
-                    if !candidate_evicted.is_empty()
-                        && !self.hook_runner.discovered().pre_evict.is_empty()
-                    {
+                    if !candidate_evicted.is_empty() && self.hook_runner.has_pre_evict_hooks() {
                         let pre_evict_input = PreEvictInput {
                             schema_version: HOOK_SCHEMA_VERSION_V1,
                             event: HookEvent::PreEvict,
