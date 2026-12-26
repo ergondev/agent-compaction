@@ -1,5 +1,6 @@
 pub mod adapters;
 pub mod cli;
+pub mod config;
 pub mod engine;
 pub mod facade;
 pub mod hooks;
@@ -12,6 +13,7 @@ pub mod skills;
 pub mod state_blocks;
 pub mod telemetry;
 
+pub use config::BudgetTier;
 pub use engine::{
     CompactionEngine, CompactionError, CompactionPlan, CompactionRequest, CompactionResult,
     CompactionStrategy, DeterministicOverflowFallback, GenericWireAdapter, OverflowFallback,

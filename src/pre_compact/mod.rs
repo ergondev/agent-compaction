@@ -9,6 +9,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::config::BudgetTier;
 use crate::hooks::{
     CompactionTrigger, HOOK_SCHEMA_VERSION_V1, HookDiscoveryConfig, HookEvent, HookRunner,
     PreCompactInput, ProviderKind, SkillRef,
@@ -108,6 +109,7 @@ pub struct PreCompactOptions {
     pub log_file: Option<PathBuf>,
     pub log_schema: Option<String>,
     pub profile: Option<String>,
+    pub budget_tier: Option<BudgetTier>,
 }
 
 impl Default for PreCompactOptions {
@@ -128,6 +130,7 @@ impl Default for PreCompactOptions {
             log_file: None,
             log_schema: None,
             profile: None,
+            budget_tier: None,
         }
     }
 }
@@ -151,6 +154,8 @@ pub struct PreCompactMeta {
     pub threshold: f64,
     pub top: usize,
     pub gated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_tier: Option<BudgetTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript_bytes: Option<u64>,
     pub duration_ms: u64,
@@ -387,6 +392,7 @@ pub fn run_pre_compact(
     // 7. Invoke configured `hooks.d/pre-compact/` drop-ins (passing v1 PreCompactInput)
     // and merge returned `extra_instructions`, `pinned_context`, and `pinned_skills`.
     let mut extra_instructions: Vec<String> = Vec::new();
+    let resolved_budget_tier = BudgetTier::resolve_optional(options.budget_tier)?;
     let resolved_profile =
         crate::profiles::CompactionProfile::resolve_optional(options.profile.as_deref())?;
     if let Some(ref profile) = resolved_profile
@@ -414,7 +420,7 @@ pub fn run_pre_compact(
             model: "native-hook".to_owned(),
             trigger: CompactionTrigger::Auto,
             tokens_before,
-            target_tokens: 0,
+            target_tokens: resolved_budget_tier.map_or(0, BudgetTier::target_tokens),
             cwd,
             transcript_path: transcript_path.as_ref().map(|p| p.display().to_string()),
             issue_ids: Vec::new(),
@@ -503,6 +509,7 @@ pub fn run_pre_compact(
         threshold: options.threshold,
         top: options.top,
         gated: false,
+        budget_tier: resolved_budget_tier,
         transcript_bytes,
         duration_ms,
     };
@@ -639,6 +646,7 @@ fn empty_output_for_format(
                     threshold: options.threshold,
                     top: options.top,
                     gated,
+                    budget_tier: options.budget_tier,
                     transcript_bytes: None,
                     duration_ms: start.elapsed().as_millis() as u64,
                 },

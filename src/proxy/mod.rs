@@ -15,6 +15,7 @@ use rustls::ClientConfig;
 use serde_json::Value;
 
 use crate::adapters::{WireFormat, detect_format, resolve_adapter};
+use crate::config::{BUDGET_TIER_WINDOW_TARGET_PCT, BUDGET_TIER_WINDOW_THRESHOLD_PCT, BudgetTier};
 use crate::engine::{
     CompactionEngine, CompactionError, CompactionPlan, CompactionRequest, CompactionResult,
     CompactionStrategy, DeterministicOverflowFallback, StrategyOutput,
@@ -151,6 +152,9 @@ pub struct ProxyConfig {
     pub provider: ProviderKind,
     pub threshold_tokens: u64,
     pub target_tokens: u64,
+    pub budget_tier: Option<BudgetTier>,
+    pub threshold_tokens_explicit: bool,
+    pub target_tokens_explicit: bool,
     pub model_context_windows: BTreeMap<String, u64>,
     pub inline_wait_ms: u64,
     pub max_compact_bytes: usize,
@@ -175,6 +179,9 @@ impl ProxyConfig {
             provider: ProviderKind::Generic,
             threshold_tokens: DEFAULT_THRESHOLD_TOKENS,
             target_tokens: DEFAULT_TARGET_TOKENS,
+            budget_tier: None,
+            threshold_tokens_explicit: false,
+            target_tokens_explicit: false,
             model_context_windows: BTreeMap::new(),
             inline_wait_ms: DEFAULT_INLINE_WAIT_MS,
             max_compact_bytes: DEFAULT_MAX_COMPACT_BYTES,
@@ -199,6 +206,9 @@ impl ProxyConfig {
             provider: ProviderKind::Generic,
             threshold_tokens: DEFAULT_THRESHOLD_TOKENS,
             target_tokens: DEFAULT_TARGET_TOKENS,
+            budget_tier: None,
+            threshold_tokens_explicit: false,
+            target_tokens_explicit: false,
             model_context_windows: BTreeMap::new(),
             inline_wait_ms: DEFAULT_INLINE_WAIT_MS,
             max_compact_bytes: DEFAULT_MAX_COMPACT_BYTES,
@@ -214,6 +224,10 @@ impl ProxyConfig {
 
     /// Computes effective `(threshold_tokens, target_tokens)` for a given resolved model context
     /// window, applying the profile's ratios and hard caps when set (always choosing the tighter limit).
+    ///
+    /// When `budget_tier` is active, known model context windows cap unset limits to 60% trigger
+    /// and 40% target. Without `budget_tier`, legacy 72%/45% window caps are preserved. Explicit
+    /// threshold/target overrides are not lowered by window caps.
     pub fn effective_limits_for_request(&self, window: Option<u64>) -> (u64, u64) {
         let (mut threshold, mut target) = match &self.profile {
             Some(profile) => {
@@ -222,11 +236,25 @@ impl ProxyConfig {
             None => (self.threshold_tokens, self.target_tokens),
         };
         if let Some(window) = window {
-            threshold = threshold.min(window.saturating_mul(72) / 100).max(1);
-            target = target.min(window.saturating_mul(45) / 100).max(1);
-            if threshold > 1 && target >= threshold {
-                target = threshold - 1;
+            let (threshold_pct, target_pct) = if self.budget_tier.is_some() {
+                (
+                    BUDGET_TIER_WINDOW_THRESHOLD_PCT,
+                    BUDGET_TIER_WINDOW_TARGET_PCT,
+                )
+            } else {
+                (72, 45)
+            };
+            if !self.threshold_tokens_explicit {
+                threshold = threshold.min(window.saturating_mul(threshold_pct) / 100);
             }
+            if !self.target_tokens_explicit {
+                target = target.min(window.saturating_mul(target_pct) / 100);
+            }
+        }
+        threshold = threshold.max(1);
+        target = target.max(1);
+        if threshold > 1 && target >= threshold {
+            target = threshold - 1;
         }
         (threshold, target)
     }
@@ -909,7 +937,12 @@ fn attempt_overflow_retry(
     }
     if let Some(window) = parsed_window.or_else(|| resolve_model_context_window(state, &ctx.model))
     {
-        target_total = target_total.min(window.saturating_mul(45) / 100);
+        let window_target_pct = if state.config.budget_tier.is_some() {
+            BUDGET_TIER_WINDOW_TARGET_PCT
+        } else {
+            45
+        };
+        target_total = target_total.min(window.saturating_mul(window_target_pct) / 100);
     }
     if let Some(reported_prompt) = parse_overflow_prompt_tokens(error_body)
         && reported_prompt > current_tokens
@@ -1297,6 +1330,77 @@ mod tests {
         assert_eq!(
             resolve_proactive_limits(&state, "claude-test-200k"),
             (200_000, 120_000)
+        );
+    }
+
+    #[test]
+    fn resolve_proactive_limits_applies_budget_tier_60_40_cap_and_explicit_overrides() {
+        let upstream = UpstreamUrl::parse("http://127.0.0.1:8080").unwrap();
+
+        // Medium tier on 65,536 window caps to 60% trigger / 40% target.
+        let mut cfg = ProxyConfig::new("127.0.0.1:0", upstream.clone());
+        cfg.budget_tier = Some(BudgetTier::Medium);
+        cfg.threshold_tokens = BudgetTier::Medium.threshold_tokens();
+        cfg.target_tokens = BudgetTier::Medium.target_tokens();
+        assert_eq!(cfg.effective_limits_for_request(None), (100_000, 60_000));
+        assert_eq!(
+            cfg.effective_limits_for_request(Some(65_536)),
+            (65_536 * 60 / 100, 65_536 * 40 / 100)
+        );
+
+        // Frontier tier on 65,536 window also caps to 60% / 40%.
+        let mut frontier_cfg = ProxyConfig::new("127.0.0.1:0", upstream.clone());
+        frontier_cfg.budget_tier = Some(BudgetTier::Frontier);
+        frontier_cfg.threshold_tokens = BudgetTier::Frontier.threshold_tokens();
+        frontier_cfg.target_tokens = BudgetTier::Frontier.target_tokens();
+        assert_eq!(
+            frontier_cfg.effective_limits_for_request(None),
+            (200_000, 120_000)
+        );
+        assert_eq!(
+            frontier_cfg.effective_limits_for_request(Some(65_536)),
+            (39_321, 26_214)
+        );
+
+        // Small tier on 65,536 window: threshold caps 48,000 -> 39,321; target 24,000 < 26,214 stays 24,000.
+        let mut small_cfg = ProxyConfig::new("127.0.0.1:0", upstream.clone());
+        small_cfg.budget_tier = Some(BudgetTier::Small);
+        small_cfg.threshold_tokens = BudgetTier::Small.threshold_tokens();
+        small_cfg.target_tokens = BudgetTier::Small.target_tokens();
+        assert_eq!(
+            small_cfg.effective_limits_for_request(None),
+            (48_000, 24_000)
+        );
+        assert_eq!(
+            small_cfg.effective_limits_for_request(Some(65_536)),
+            (39_321, 24_000)
+        );
+
+        // Explicit --threshold-tokens and --target-tokens win over window cap.
+        let mut explicit_cfg = ProxyConfig::new("127.0.0.1:0", upstream);
+        explicit_cfg.budget_tier = Some(BudgetTier::Medium);
+        explicit_cfg.threshold_tokens = 50_000;
+        explicit_cfg.target_tokens = 30_000;
+        explicit_cfg.threshold_tokens_explicit = true;
+        explicit_cfg.target_tokens_explicit = true;
+        assert_eq!(
+            explicit_cfg.effective_limits_for_request(Some(65_536)),
+            (50_000, 30_000)
+        );
+        // Only threshold explicit: target still capped to 40%.
+        explicit_cfg.target_tokens = BudgetTier::Medium.target_tokens();
+        explicit_cfg.target_tokens_explicit = false;
+        assert_eq!(
+            explicit_cfg.effective_limits_for_request(Some(65_536)),
+            (50_000, 26_214)
+        );
+        // Explicit target >= threshold is clamped to threshold - 1.
+        explicit_cfg.threshold_tokens = 40_000;
+        explicit_cfg.target_tokens = 45_000;
+        explicit_cfg.target_tokens_explicit = true;
+        assert_eq!(
+            explicit_cfg.effective_limits_for_request(None),
+            (40_000, 39_999)
         );
     }
 }
