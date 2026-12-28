@@ -175,6 +175,8 @@ impl SalienceCompactionStrategy {
             }
         }
 
+        let last_group_idx = groups.len().checked_sub(1);
+
         // Apply absolute thresholds first.
         let mut actions: Vec<GroupAction> = groups
             .iter()
@@ -191,8 +193,8 @@ impl SalienceCompactionStrategy {
                 } else if group.has_mutating_tool {
                     // Mutating-tool protection: degrade drop to drop_result only.
                     GroupAction::DropResultOnly
-                } else if group.is_user_text_only {
-                    // Never stub/drop user text on threshold alone; abridge instead.
+                } else if group.is_user_text_only || Some(g_idx) == last_group_idx {
+                    // Never stub/drop user text or the final group on threshold alone; abridge instead.
                     GroupAction::Abridge
                 } else {
                     GroupAction::Drop
@@ -206,7 +208,6 @@ impl SalienceCompactionStrategy {
         let mut abridge_tokens_cache: Vec<Option<u64>> = vec![None; groups.len()];
         let mut drop_result_tokens_cache: Vec<Option<u64>> = vec![None; groups.len()];
         let mut current_tokens = pinned_tokens;
-        let last_group_idx = groups.len().checked_sub(1);
 
         let abridge_group_tokens = |idx: usize, cache: &mut [Option<u64>]| -> u64 {
             if let Some(tokens) = cache[idx] {

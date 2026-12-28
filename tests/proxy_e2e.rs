@@ -1229,6 +1229,14 @@ fn proxy_overflow_preserves_latest_user_message_when_overhead_exceeds_target() {
 
 #[test]
 fn proxy_inbox_profile_with_large_overhead_preserves_latest_user_turn() {
+    let dir = TempDir::new().expect("tempdir");
+    let post_dir = dir.path().join("hooks.d").join("post-compact");
+    let post_hook = post_dir.join("10-rehydrate.sh");
+    write_executable_script(
+        &post_hook,
+        "#!/usr/bin/env sh\ncat >/dev/null\necho '{\"rehydrate_blocks\":[{\"id\":\"post-state\",\"role\":\"user\",\"text\":\"rehydrated-state-block\"}]}'\n",
+    );
+
     let upstream = MockUpstream::start(|_req, stream| {
         let ok = r#"{"ok":true}"#;
         let resp = format!(
@@ -1242,6 +1250,9 @@ fn proxy_inbox_profile_with_large_overhead_preserves_latest_user_turn() {
 
     let mut cfg = ProxyConfig::new("127.0.0.1:0", upstream.url());
     cfg.profile = Some(CompactionProfile::resolve("inbox").expect("inbox profile"));
+    cfg.hook_discovery = HookDiscoveryConfig::default().with_config_dir(dir.path());
+    cfg.threshold_tokens = 1_000;
+    cfg.target_tokens = 24_000;
     let handle = ProxyServer::start(cfg).expect("start proxy");
 
     // Create >24K tokens of tool schema overhead so effective_target is clamped to 1.
@@ -1271,8 +1282,12 @@ fn proxy_inbox_profile_with_large_overhead_preserves_latest_user_turn() {
         &turn1,
     );
     assert_eq!(status1, 200);
+    assert!(
+        handle.stats().compactions_triggered >= 1,
+        "expected Turn 1 to trigger compaction"
+    );
 
-    // Turn 2 extends Turn 1: must NOT splice a wiped role_contract-only prefix.
+    // Turn 2 extends Turn 1: must NOT splice a wiped role_contract/rehydrate-only prefix.
     let mut turn2 = turn1.clone();
     turn2["messages"]
         .as_array_mut()
@@ -1303,8 +1318,8 @@ fn proxy_inbox_profile_with_large_overhead_preserves_latest_user_turn() {
     assert!(
         msgs2
             .iter()
-            .any(|m| m["content"].as_str() == Some("latest user turn must survive")),
-        "Turn 2 must not replay a wiped prefix, got: {msgs2:?}"
+            .any(|m| m["content"].as_str() == Some("follow-up reply")),
+        "Turn 2 must preserve its latest conversation turn rather than only role_contract/rehydrated blocks, got: {msgs2:?}"
     );
 
     handle.shutdown();

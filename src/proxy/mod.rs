@@ -1332,6 +1332,19 @@ impl CompactionStrategy for OverflowTriggerStrategy {
 fn is_synthetic_only_message(msg: &Value) -> bool {
     crate::scoring::is_role_contract_message(msg)
         || msg.get("pinned").and_then(Value::as_bool) == Some(true)
+        || msg.get("rehydrated").and_then(Value::as_bool) == Some(true)
+        || msg
+            .get("metadata")
+            .and_then(|m| m.get("rehydrated"))
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+fn is_non_conversation_message(msg: &Value) -> bool {
+    is_synthetic_only_message(msg)
+        || msg.get("role").and_then(Value::as_str).is_some_and(|r| {
+            r.eq_ignore_ascii_case("system") || r.eq_ignore_ascii_case("developer")
+        })
 }
 
 fn result_wipes_conversation(original: &[Value], result: &[Value]) -> bool {
@@ -1341,11 +1354,11 @@ fn result_wipes_conversation(original: &[Value], result: &[Value]) -> bool {
     if result.is_empty() {
         return true;
     }
-    let orig_has_conversation = original.iter().any(|m| !is_synthetic_only_message(m));
+    let orig_has_conversation = original.iter().any(|m| !is_non_conversation_message(m));
     if !orig_has_conversation {
         return false;
     }
-    result.iter().all(is_synthetic_only_message)
+    result.iter().all(is_non_conversation_message)
 }
 
 fn run_deterministic_fallback_sync(

@@ -546,3 +546,49 @@ fn salience_strategy_4000_messages_completes_linearly() {
     assert!(!out.messages.is_empty());
     assert!(out.messages.len() < messages.len());
 }
+
+#[test]
+fn salience_strategy_preserve_recent_zero_low_score_preserves_last_group() {
+    struct ZeroScorer;
+    impl SalienceScorer for ZeroScorer {
+        fn score(&self, req: &ScoreRequest) -> Result<HashMap<String, f64>, CompactionError> {
+            Ok(req.candidates.iter().map(|c| (c.id.clone(), 0.0)).collect())
+        }
+    }
+
+    let messages = vec![
+        json!({"role": "system", "content": "system prompt"}),
+        json!({"role": "assistant", "content": "old tool output"}),
+        json!({"role": "assistant", "content": "final message with low score"}),
+    ];
+    let protect_indices = BTreeSet::new();
+    let protect_ids = HashSet::new();
+    let plan = CompactionPlan {
+        provider: ProviderKind::Generic,
+        model: "test-model",
+        trigger: CompactionTrigger::Auto,
+        target_tokens: 1,
+        messages: &messages,
+        protect_indices: &protect_indices,
+        protect_tool_use_ids: &protect_ids,
+        pinned_context: &[],
+    };
+
+    let cfg = SalienceConfig {
+        preserve_recent: 0,
+        enable_narration_folding: false,
+        ..SalienceConfig::default()
+    };
+    let strategy = SalienceCompactionStrategy::new(Box::new(ZeroScorer), cfg);
+    let out = strategy.compact(&plan).expect("salience compact");
+
+    assert!(
+        out.messages.iter().any(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("final message with low score"))
+        }),
+        "expected final group to survive even with preserve_recent=0 and score=0.0, got: {:?}",
+        out.messages
+    );
+}

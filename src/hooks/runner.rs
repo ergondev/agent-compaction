@@ -462,7 +462,11 @@ fn merge_pre_evict_output(
     }
 }
 
-fn spawn_hook_with_retry(hook: &HookDefinition) -> std::io::Result<std::process::Child> {
+fn spawn_hook_with_retry(
+    hook: &HookDefinition,
+    start: Instant,
+    timeout: Duration,
+) -> std::io::Result<std::process::Child> {
     const BACKOFF_MS: [u64; 5] = [5, 10, 20, 40, 80];
     let mut attempt = 0usize;
     loop {
@@ -477,8 +481,10 @@ fn spawn_hook_with_retry(hook: &HookDefinition) -> std::io::Result<std::process:
             Err(err) => {
                 let is_busy = err.kind() == std::io::ErrorKind::ExecutableFileBusy
                     || cfg!(unix) && err.raw_os_error() == Some(26);
-                if is_busy && attempt < BACKOFF_MS.len() {
-                    thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
+                let remaining = timeout.saturating_sub(start.elapsed());
+                if is_busy && attempt < BACKOFF_MS.len() && !remaining.is_zero() {
+                    let delay = Duration::from_millis(BACKOFF_MS[attempt]).min(remaining);
+                    thread::sleep(delay);
                     attempt += 1;
                     continue;
                 }
@@ -495,7 +501,7 @@ fn run_hook_process(
     let start = Instant::now();
     let timeout = Duration::from_millis(hook.timeout_ms.max(1));
 
-    let mut child = match spawn_hook_with_retry(hook) {
+    let mut child = match spawn_hook_with_retry(hook, start, timeout) {
         Ok(child) => child,
         Err(err) => {
             return (
