@@ -175,6 +175,8 @@ impl SalienceCompactionStrategy {
             }
         }
 
+        let last_group_idx = groups.len().checked_sub(1);
+
         // Apply absolute thresholds first.
         let mut actions: Vec<GroupAction> = groups
             .iter()
@@ -191,8 +193,8 @@ impl SalienceCompactionStrategy {
                 } else if group.has_mutating_tool {
                     // Mutating-tool protection: degrade drop to drop_result only.
                     GroupAction::DropResultOnly
-                } else if group.is_user_text_only {
-                    // Never stub/drop user text on threshold alone; abridge instead.
+                } else if group.is_user_text_only || Some(g_idx) == last_group_idx {
+                    // Never stub/drop user text or the final group on threshold alone; abridge instead.
                     GroupAction::Abridge
                 } else {
                     GroupAction::Drop
@@ -201,10 +203,51 @@ impl SalienceCompactionStrategy {
             .collect();
 
         // Budget-aware relative ranking if total tokens still exceed target_tokens.
-        let mut rendered =
-            render_groups(plan.messages, &groups, &actions, self.config.abridge_chars);
-        let mut current_tokens =
-            pinned_tokens.saturating_add(rendered.iter().map(estimate_value_tokens).sum::<u64>());
+        // Maintain per-group token costs incrementally so passes remain O(N) and render once.
+        let mut group_tokens: Vec<u64> = groups.iter().map(|g| g.tokens).collect();
+        let mut abridge_tokens_cache: Vec<Option<u64>> = vec![None; groups.len()];
+        let mut drop_result_tokens_cache: Vec<Option<u64>> = vec![None; groups.len()];
+        let mut current_tokens = pinned_tokens;
+
+        let abridge_group_tokens = |idx: usize, cache: &mut [Option<u64>]| -> u64 {
+            if let Some(tokens) = cache[idx] {
+                return tokens;
+            }
+            let tokens: u64 = groups[idx]
+                .indices
+                .iter()
+                .map(|&msg_idx| {
+                    let abridged =
+                        abridge_message(&plan.messages[msg_idx], self.config.abridge_chars);
+                    estimate_value_tokens(&abridged)
+                })
+                .sum();
+            cache[idx] = Some(tokens);
+            tokens
+        };
+
+        let drop_result_group_tokens = |idx: usize, cache: &mut [Option<u64>]| -> u64 {
+            if let Some(tokens) = cache[idx] {
+                return tokens;
+            }
+            let degraded = degrade_mutating_group_results(plan.messages, &groups[idx].indices);
+            let tokens: u64 = degraded.iter().map(estimate_value_tokens).sum();
+            cache[idx] = Some(tokens);
+            tokens
+        };
+
+        for (g_idx, action) in actions.iter().enumerate() {
+            let cost = match action {
+                GroupAction::Keep => group_tokens[g_idx],
+                GroupAction::Abridge => abridge_group_tokens(g_idx, &mut abridge_tokens_cache),
+                GroupAction::DropResultOnly => {
+                    drop_result_group_tokens(g_idx, &mut drop_result_tokens_cache)
+                }
+                GroupAction::Drop => 0,
+            };
+            group_tokens[g_idx] = cost;
+            current_tokens = current_tokens.saturating_add(cost);
+        }
 
         if current_tokens > plan.target_tokens {
             let mut ranked: Vec<usize> = (0..groups.len())
@@ -230,37 +273,44 @@ impl SalienceCompactionStrategy {
                     break;
                 }
                 if actions[g_idx] == GroupAction::Keep {
+                    let new_cost = abridge_group_tokens(g_idx, &mut abridge_tokens_cache);
+                    current_tokens = current_tokens
+                        .saturating_sub(group_tokens[g_idx])
+                        .saturating_add(new_cost);
+                    group_tokens[g_idx] = new_cost;
                     actions[g_idx] = GroupAction::Abridge;
-                    rendered =
-                        render_groups(plan.messages, &groups, &actions, self.config.abridge_chars);
-                    current_tokens = pinned_tokens
-                        .saturating_add(rendered.iter().map(estimate_value_tokens).sum::<u64>());
                 }
             }
 
             // Pass 2: Degrade mutating groups to DropResultOnly, and drop non-mutating groups.
+            // Always preserve the final group so non-empty input never produces empty output.
             for &g_idx in &ranked {
                 if current_tokens <= plan.target_tokens {
                     break;
                 }
-                if actions[g_idx] == GroupAction::Drop {
+                if Some(g_idx) == last_group_idx || actions[g_idx] == GroupAction::Drop {
                     continue;
                 }
                 if groups[g_idx].has_mutating_tool {
                     if actions[g_idx] != GroupAction::DropResultOnly {
+                        let new_cost =
+                            drop_result_group_tokens(g_idx, &mut drop_result_tokens_cache);
+                        current_tokens = current_tokens
+                            .saturating_sub(group_tokens[g_idx])
+                            .saturating_add(new_cost);
+                        group_tokens[g_idx] = new_cost;
                         actions[g_idx] = GroupAction::DropResultOnly;
-                    } else {
-                        continue;
                     }
                 } else {
+                    current_tokens = current_tokens.saturating_sub(group_tokens[g_idx]);
+                    group_tokens[g_idx] = 0;
                     actions[g_idx] = GroupAction::Drop;
                 }
-                rendered =
-                    render_groups(plan.messages, &groups, &actions, self.config.abridge_chars);
-                current_tokens = pinned_tokens
-                    .saturating_add(rendered.iter().map(estimate_value_tokens).sum::<u64>());
             }
         }
+
+        let mut rendered =
+            render_groups(plan.messages, &groups, &actions, self.config.abridge_chars);
 
         // Optional short assistant narration folding (never folds protected/skill spans).
         if self.config.enable_narration_folding {
@@ -315,8 +365,9 @@ impl SalienceCompactionStrategy {
     }
 }
 
-/// Deterministic overflow fallback guaranteed to fit `target_tokens` whenever protected items fit,
-/// while preserving `pinned_context`, protected skill spans, and atomic `tool_use`/`tool_result` pairs.
+/// Deterministic overflow fallback that compacts toward `target_tokens` while preserving
+/// `pinned_context`, protected skill spans, atomic `tool_use`/`tool_result` pairs, and at least
+/// the latest atomic group so non-empty input never produces empty output.
 pub fn compact_deterministic_overflow(
     plan: &CompactionPlan<'_>,
     preserve_recent: usize,
@@ -333,9 +384,26 @@ pub fn compact_deterministic_overflow(
     );
 
     let mut actions = vec![GroupAction::Keep; groups.len()];
-    let mut rendered = render_groups(plan.messages, &groups, &actions, abridge_chars);
-    let mut total_tokens =
-        pinned_tokens.saturating_add(rendered.iter().map(estimate_value_tokens).sum::<u64>());
+    let mut group_tokens: Vec<u64> = groups.iter().map(|g| g.tokens).collect();
+    let mut abridge_tokens_cache: Vec<Option<u64>> = vec![None; groups.len()];
+    let mut total_tokens = pinned_tokens.saturating_add(group_tokens.iter().copied().sum::<u64>());
+    let last_group_idx = groups.len().checked_sub(1);
+
+    let abridge_group_tokens = |idx: usize, cache: &mut [Option<u64>]| -> u64 {
+        if let Some(tokens) = cache[idx] {
+            return tokens;
+        }
+        let tokens: u64 = groups[idx]
+            .indices
+            .iter()
+            .map(|&msg_idx| {
+                let abridged = abridge_message(&plan.messages[msg_idx], abridge_chars);
+                estimate_value_tokens(&abridged)
+            })
+            .sum();
+        cache[idx] = Some(tokens);
+        tokens
+    };
 
     // Phase 1: Abridge older non-protected groups outside recent tail.
     if total_tokens > plan.target_tokens {
@@ -343,42 +411,50 @@ pub fn compact_deterministic_overflow(
             if total_tokens <= plan.target_tokens {
                 break;
             }
-            if !group.protected && !group.in_recent_tail {
+            if !group.protected && !group.in_recent_tail && actions[idx] == GroupAction::Keep {
+                let new_cost = abridge_group_tokens(idx, &mut abridge_tokens_cache);
+                total_tokens = total_tokens
+                    .saturating_sub(group_tokens[idx])
+                    .saturating_add(new_cost);
+                group_tokens[idx] = new_cost;
                 actions[idx] = GroupAction::Abridge;
-                rendered = render_groups(plan.messages, &groups, &actions, abridge_chars);
-                total_tokens = pinned_tokens
-                    .saturating_add(rendered.iter().map(estimate_value_tokens).sum::<u64>());
             }
         }
     }
 
     // Phase 2: Drop oldest non-protected groups outside recent tail.
+    // Always preserve the final group (even when preserve_recent == 0).
     if total_tokens > plan.target_tokens {
         for (idx, group) in groups.iter().enumerate() {
             if total_tokens <= plan.target_tokens {
                 break;
             }
-            if !group.protected && !group.in_recent_tail {
+            if Some(idx) == last_group_idx {
+                continue;
+            }
+            if !group.protected && !group.in_recent_tail && actions[idx] != GroupAction::Drop {
+                total_tokens = total_tokens.saturating_sub(group_tokens[idx]);
+                group_tokens[idx] = 0;
                 actions[idx] = GroupAction::Drop;
-                rendered = render_groups(plan.messages, &groups, &actions, abridge_chars);
-                total_tokens = pinned_tokens
-                    .saturating_add(rendered.iter().map(estimate_value_tokens).sum::<u64>());
             }
         }
     }
 
     // Phase 3: If still over target_tokens on hard overflow, abridge then drop oldest
-    // non-protected groups even from the recent tail so output fits target_tokens.
+    // non-protected groups even from the recent tail so output fits target_tokens,
+    // always preserving the final group so non-empty input never produces empty output.
     if total_tokens > plan.target_tokens {
         for (idx, group) in groups.iter().enumerate() {
             if total_tokens <= plan.target_tokens {
                 break;
             }
             if !group.protected && actions[idx] == GroupAction::Keep {
+                let new_cost = abridge_group_tokens(idx, &mut abridge_tokens_cache);
+                total_tokens = total_tokens
+                    .saturating_sub(group_tokens[idx])
+                    .saturating_add(new_cost);
+                group_tokens[idx] = new_cost;
                 actions[idx] = GroupAction::Abridge;
-                rendered = render_groups(plan.messages, &groups, &actions, abridge_chars);
-                total_tokens = pinned_tokens
-                    .saturating_add(rendered.iter().map(estimate_value_tokens).sum::<u64>());
             }
         }
     }
@@ -387,14 +463,18 @@ pub fn compact_deterministic_overflow(
             if total_tokens <= plan.target_tokens {
                 break;
             }
+            if Some(idx) == last_group_idx {
+                continue;
+            }
             if !group.protected && actions[idx] != GroupAction::Drop {
+                total_tokens = total_tokens.saturating_sub(group_tokens[idx]);
+                group_tokens[idx] = 0;
                 actions[idx] = GroupAction::Drop;
-                rendered = render_groups(plan.messages, &groups, &actions, abridge_chars);
-                total_tokens = pinned_tokens
-                    .saturating_add(rendered.iter().map(estimate_value_tokens).sum::<u64>());
             }
         }
     }
+
+    let mut rendered = render_groups(plan.messages, &groups, &actions, abridge_chars);
 
     if plan
         .messages

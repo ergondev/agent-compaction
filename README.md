@@ -6,7 +6,7 @@ Standalone Rust context-compaction engine, loopback HTTP compaction proxy, post-
 
 - **Multi-Provider Wire Adapters**: Auto-detects and losslessly round-trips Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, Gemini (`contents` / `request.contents`), and JSONL transcripts while preserving atomic tool call/result pairs.
 - **Salience Engine & Deterministic Overflow Fallback**: Scores older turns, protects active `SKILL.md` spans and mutating tool calls, preserves error lines when truncating tool outputs, folds short narration, and falls back deterministically under hard overflow.
-- **Loopback HTTP/HTTPS Compaction Proxy**: Forwards requests over HTTP or pure-Rust TLS (`rustls` + WebPKI roots + optional `--ca-cert`), maps multiple `--route <prefix>=<upstream>` targets with longest-prefix stripping, writes `--port-file` atomically on bind, rejects WebSocket upgrades with `426 Upgrade Required` for clean HTTP SSE fallback, compacts payloads above a token threshold, splices cached compacted prefixes across consecutive turns, enforces a bounded inline wait ceiling (failing open on timeout), and retries once on upstream context-overflow errors (`400`/`413`/`422` or early SSE `response.failed`).
+- **Loopback HTTP/HTTPS Compaction Proxy**: Forwards requests over HTTP or pure-Rust TLS (`rustls` + WebPKI roots + optional `--ca-cert`), maps multiple `--route <prefix>=<upstream>` targets with longest-prefix stripping, writes `--port-file` atomically on bind, rejects WebSocket upgrades with `426 Upgrade Required` for clean HTTP SSE fallback, compacts payloads above a token threshold, splices cached compacted prefixes across consecutive turns, enforces a bounded inline wait ceiling (falling back to in-process deterministic compaction on oversized payloads when the timeout expires), and retries once on upstream context-overflow errors (`400`/`413`/`422`/`500` or early SSE `response.failed`).
 - **Post-Compact Skill Reload & `STATE_CONTEXT`**: Persists per-session pinned skills and `STATE_CONTEXT` JSON, tracks accessed `SKILL.md` files automatically from tool-use hook stdin (`reload track-stdin`), reads `SKILL.md` files safely with UTF-8 and size bounds, and formats budget-capped `<reloaded_skill>` blocks as plain text, `PostCompactOutput` JSON, or provider-native hook envelopes (`claude`, `gemini`, `agy`).
 - **Native `pre-compact` / `salience` Hook Runner**: Scores recent transcript turns (JSONL, JSON `messages`/`contents`, or inline stdin) with optional HTTP salience scoring and deterministic local fallback, preserves pinned skills and `hooks.d/pre-compact/` drop-in instructions, supports byte-step gating for `agy`, and emits provider-native hook envelopes (`claude`, `codex`, `gemini`, `agy`, `json`).
 - **Layered Hook Contract (`v1`)**: Runs `PreCompact` and `PostCompact` hooks in lexicographical order with bounded timeouts, fail-open semantics, and per-hook `metadata` isolation.
@@ -121,6 +121,7 @@ agent-compaction proxy \
   --ca-cert /path/to/custom-ca.pem \
   --scorer-url https://scorer.example.com/score \
   --scorer-fallback-url http://127.0.0.1:9100/score \
+  --mode proactive \
   --budget-tier frontier \
   --threshold-tokens 200000 \
   --target-tokens 120000 \
@@ -128,6 +129,7 @@ agent-compaction proxy \
   --log-file ./compaction.jsonl
 ```
 
+- **Proxy modes**: `--mode <proactive|overflow-only|passthrough>` (or `AGENT_COMPACTION_PROXY_MODE`, default `proactive`) controls when requests are rewritten. `proactive` splices cached prefixes, compacts above threshold (falling back to in-process deterministic compaction — bypassing external hooks and HTTP scorers — if `inline_wait_ms` expires at or above the model context window, or at or above the default 200K threshold when the window is unknown and no larger prompt has succeeded), and retries on overflow. `overflow-only` forwards normal turns untouched (keeping upstream prompt caches hot and letting client-native auto-compaction trigger naturally) and runs deterministic compaction only when upstream reports overflow without populating the prefix cache. `passthrough` forwards HTTP requests and responses untouched with no compaction or overflow retry (WebSocket upgrades are still rejected with `426 Upgrade Required` and `max_compact_bytes` is still enforced).
 - **Budget tiers**: `--budget-tier <small|medium|frontier>` (or `AGENT_COMPACTION_BUDGET_TIER`) sets default trigger/target budgets on `compact`, `pre-compact`, and `proxy` (`small`: `48000`/`24000`, `medium`: `100000`/`60000`, `frontier`: `200000`/`120000`). Explicit `--threshold-tokens` and `--target-tokens` override the tier defaults. When a budget tier is active and a model context window is known (`--model-context-window=<model>=<tokens>` or learned from upstream overflow), unset limits are capped at `60%` trigger / `40%` target of that window. Use `--model-context-window=<model>=<tokens>` when `<model>` starts with `-`. When neither `--budget-tier` nor explicit overrides are set, legacy defaults remain unchanged.
 - **Multi-route mapping**: Repeatable `--route <prefix>=<upstream_url>` rules match by longest path prefix (exact prefix or followed by `/` or `?`), strip the matched prefix while preserving `/` and query strings, and fall back to `--upstream` if configured (otherwise returning `404 Not Found`). At least one `--route` or `--upstream` is required.
 - **Readiness**: `--port-file <path>` writes the bound numeric port atomically once the listener is accepting connections.
@@ -232,6 +234,7 @@ Hooks are discovered from `$AGENT_COMPACTION_HOOKS` (inline JSON or path to a JS
 | `AGENT_COMPACTION_HOOKS` | Inline JSON or path to a JSON file defining `PreCompact`/`PostCompact` hooks |
 | `AGENT_COMPACTION_CONFIG_DIR` | Overrides `<config_dir>` (defaults to `$XDG_CONFIG_HOME/agent-compaction` or `$HOME/.config/agent-compaction`) |
 | `AGENT_COMPACTION_STATE_DIR` | Directory for per-session pinned skills and `STATE_CONTEXT` persistence |
+| `AGENT_COMPACTION_PROXY_MODE` | Default proxy operating mode (`proactive`, `overflow-only`, or `passthrough`) |
 | `AGENT_COMPACTION_BUDGET_TIER` | Default context budget tier for `compact`, `pre-compact`, and `proxy` (`small`, `medium`, or `frontier`) |
 | `AGENT_COMPACTION_LOG` | Path to append-only structured JSONL telemetry log file |
 | `AGENT_COMPACTION_LOG_SCHEMA` | Schema identifier written to each JSONL event (default `agent-compaction/v1`, e.g. `t3.compaction/v1`) |

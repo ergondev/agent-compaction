@@ -65,6 +65,15 @@ impl HookDiscoveryConfig {
         }
     }
 
+    /// Returns a configuration that discovers no external hooks.
+    pub fn disabled() -> Self {
+        Self {
+            hooks_env: None,
+            config_dir: None,
+            default_timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
+        }
+    }
+
     pub fn with_hooks_env(mut self, hooks_env: impl Into<String>) -> Self {
         self.hooks_env = Some(hooks_env.into());
         self

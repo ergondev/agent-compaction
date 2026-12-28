@@ -17,17 +17,28 @@ use agent_compaction::hooks::{
 };
 
 fn write_executable_script(path: &Path, body: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create hook parent dir");
+    use std::io::Write;
+
+    let parent = path.parent().expect("hook parent dir");
+    fs::create_dir_all(parent).expect("create hook parent dir");
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("hook.sh");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    {
+        let mut file = fs::File::create(&tmp_path).expect("create temp hook script");
+        file.write_all(body.as_bytes()).expect("write hook script");
+        file.sync_all().expect("sync hook script");
     }
-    fs::write(path, body).expect("write hook script");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(path).expect("stat script").permissions();
+        let mut perms = fs::metadata(&tmp_path).expect("stat script").permissions();
         perms.set_mode(0o755);
-        fs::set_permissions(path, perms).expect("chmod +x");
+        fs::set_permissions(&tmp_path, perms).expect("chmod +x");
     }
+    fs::rename(&tmp_path, path).expect("atomically rename hook script");
 }
 
 fn sample_request(trigger: CompactionTrigger) -> CompactionRequest {

@@ -2,10 +2,12 @@ pub mod http;
 pub mod prefix_cache;
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs;
 use std::io::{self, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -39,7 +41,8 @@ pub const DEFAULT_THRESHOLD_TOKENS: u64 = 200_000;
 /// Default post-compaction target token budget.
 pub const DEFAULT_TARGET_TOKENS: u64 = 120_000;
 
-/// Default bounded inline wait ceiling in milliseconds before failing open.
+/// Default bounded inline wait ceiling in milliseconds before failing open or
+/// invoking in-process deterministic fallback on oversized payloads.
 pub const DEFAULT_INLINE_WAIT_MS: u64 = 6_000;
 
 /// Minimum allowed context-window token count for `--model-context-window`.
@@ -48,6 +51,52 @@ pub const MIN_MODEL_CONTEXT_WINDOW_TOKENS: u64 = 1_024;
 /// Environment variable supplying comma-separated `<model>=<tokens>` context windows.
 pub const ENV_AGENT_COMPACTION_MODEL_CONTEXT_WINDOWS: &str =
     "AGENT_COMPACTION_MODEL_CONTEXT_WINDOWS";
+
+/// Environment variable selecting the proxy compaction mode (`proactive`, `overflow-only`, `passthrough`).
+pub const ENV_AGENT_COMPACTION_PROXY_MODE: &str = "AGENT_COMPACTION_PROXY_MODE";
+
+/// Operating mode controlling when the proxy inspects and rewrites requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum ProxyMode {
+    /// Splice cached compacted prefixes, compact proactively above threshold, and retry on overflow.
+    #[default]
+    Proactive,
+    /// Forward normal turns untouched (keeping prompt caches hot) and compact only on upstream overflow.
+    OverflowOnly,
+    /// Forward HTTP requests and responses transparently without compaction or overflow retry.
+    Passthrough,
+}
+
+impl ProxyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Proactive => "proactive",
+            Self::OverflowOnly => "overflow-only",
+            Self::Passthrough => "passthrough",
+        }
+    }
+}
+
+impl fmt::Display for ProxyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProxyMode {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "proactive" => Ok(Self::Proactive),
+            "overflow-only" | "overflow_only" => Ok(Self::OverflowOnly),
+            "passthrough" => Ok(Self::Passthrough),
+            other => Err(format!(
+                "invalid proxy mode '{other}'; expected one of: proactive, overflow-only, passthrough"
+            )),
+        }
+    }
+}
 
 static PORT_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -150,6 +199,7 @@ pub struct ProxyConfig {
     pub ca_cert: Option<PathBuf>,
     pub scorer_config: Option<ScorerConfig>,
     pub provider: ProviderKind,
+    pub mode: ProxyMode,
     pub threshold_tokens: u64,
     pub target_tokens: u64,
     pub budget_tier: Option<BudgetTier>,
@@ -177,6 +227,7 @@ impl ProxyConfig {
             ca_cert: None,
             scorer_config: None,
             provider: ProviderKind::Generic,
+            mode: ProxyMode::Proactive,
             threshold_tokens: DEFAULT_THRESHOLD_TOKENS,
             target_tokens: DEFAULT_TARGET_TOKENS,
             budget_tier: None,
@@ -204,6 +255,7 @@ impl ProxyConfig {
             ca_cert: None,
             scorer_config: None,
             provider: ProviderKind::Generic,
+            mode: ProxyMode::Proactive,
             threshold_tokens: DEFAULT_THRESHOLD_TOKENS,
             target_tokens: DEFAULT_TARGET_TOKENS,
             budget_tier: None,
@@ -293,6 +345,7 @@ pub struct ProxyStats {
     pub compactions_applied: AtomicU64,
     pub prefix_cache_hits: AtomicU64,
     pub inline_wait_timeouts: AtomicU64,
+    pub inline_wait_fallback_compactions: AtomicU64,
     pub overflow_retries: AtomicU64,
     pub sse_overflow_retries: AtomicU64,
     pub websocket_rejections: AtomicU64,
@@ -306,6 +359,7 @@ pub struct ProxyStatsSnapshot {
     pub compactions_applied: u64,
     pub prefix_cache_hits: u64,
     pub inline_wait_timeouts: u64,
+    pub inline_wait_fallback_compactions: u64,
     pub overflow_retries: u64,
     pub sse_overflow_retries: u64,
     pub websocket_rejections: u64,
@@ -319,6 +373,9 @@ impl ProxyStats {
             compactions_applied: self.compactions_applied.load(Ordering::Relaxed),
             prefix_cache_hits: self.prefix_cache_hits.load(Ordering::Relaxed),
             inline_wait_timeouts: self.inline_wait_timeouts.load(Ordering::Relaxed),
+            inline_wait_fallback_compactions: self
+                .inline_wait_fallback_compactions
+                .load(Ordering::Relaxed),
             overflow_retries: self.overflow_retries.load(Ordering::Relaxed),
             sse_overflow_retries: self.sse_overflow_retries.load(Ordering::Relaxed),
             websocket_rejections: self.websocket_rejections.load(Ordering::Relaxed),
@@ -690,60 +747,101 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
     };
 
     let mut forward_body = req.body.clone();
-    let mut wire_ctx = inspect_wire_request(&req, &state);
+    let mode = state.config.mode;
+    let mut wire_ctx = if mode == ProxyMode::Passthrough {
+        None
+    } else {
+        inspect_wire_request(&req, &state)
+    };
     let mut sent_prompt_tokens: u64 = 0;
 
     if let Some(ctx) = wire_ctx.as_mut() {
-        // 1. Prefix-cache splicing before checking threshold.
-        let spliced_opt = {
-            let cache = state.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.try_splice(&ctx.session_id, ctx.format, &ctx.original_messages)
-        };
+        if mode == ProxyMode::Proactive {
+            // 1. Prefix-cache splicing before checking threshold.
+            let spliced_opt = {
+                let cache = state.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.try_splice(&ctx.session_id, ctx.format, &ctx.original_messages)
+            };
 
-        if let Some(spliced) = spliced_opt {
-            state
-                .stats
-                .prefix_cache_hits
-                .fetch_add(1, Ordering::Relaxed);
-            ctx.working_messages = spliced;
-            let adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
-            if let Ok(encoded) =
-                adapter.encode_payload(ctx.envelope.clone(), ctx.working_messages.clone())
-                && let Ok(bytes) = serde_json::to_vec(&encoded)
-            {
-                forward_body = bytes;
+            if let Some(spliced) = spliced_opt {
+                state
+                    .stats
+                    .prefix_cache_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                ctx.working_messages = spliced;
+                let adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
+                if let Ok(encoded) =
+                    adapter.encode_payload(ctx.envelope.clone(), ctx.working_messages.clone())
+                    && let Ok(bytes) = serde_json::to_vec(&encoded)
+                {
+                    forward_body = bytes;
+                }
             }
-        }
 
-        // 2. Threshold-triggered compaction with bounded inline wait ceiling.
-        let adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
-        let estimated_tokens = ctx
-            .overhead_tokens
-            .saturating_add(adapter.estimate_tokens(&ctx.working_messages));
-        sent_prompt_tokens = estimated_tokens;
+            // 2. Threshold-triggered compaction with bounded inline wait ceiling.
+            let adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
+            let estimated_tokens = ctx
+                .overhead_tokens
+                .saturating_add(adapter.estimate_tokens(&ctx.working_messages));
+            sent_prompt_tokens = estimated_tokens;
 
-        let (effective_threshold, effective_target_total) =
-            resolve_proactive_limits(&state, &ctx.model);
-        if estimated_tokens > effective_threshold {
-            state
-                .stats
-                .compactions_triggered
-                .fetch_add(1, Ordering::Relaxed);
-            let effective_target = effective_target_total
-                .saturating_sub(ctx.overhead_tokens)
-                .max(1);
+            let (effective_threshold, effective_target_total) =
+                resolve_proactive_limits(&state, &ctx.model);
+            if estimated_tokens > effective_threshold {
+                state
+                    .stats
+                    .compactions_triggered
+                    .fetch_add(1, Ordering::Relaxed);
+                let effective_target = effective_target_total
+                    .saturating_sub(ctx.overhead_tokens)
+                    .max(1);
 
-            match run_compaction_bounded(
-                &state,
-                ctx,
-                CompactionTrigger::Auto,
-                estimated_tokens,
-                effective_target,
-                false,
-            ) {
-                Some(result) => {
+                let (result_opt, used_sync_fallback) = match run_compaction_bounded(
+                    &state,
+                    ctx,
+                    CompactionTrigger::Auto,
+                    estimated_tokens,
+                    effective_target,
+                    false,
+                ) {
+                    Some(result) => (Some(result), false),
+                    None => {
+                        state
+                            .stats
+                            .inline_wait_timeouts
+                            .fetch_add(1, Ordering::Relaxed);
+                        let resolved_window = resolve_model_context_window(&state, &ctx.model);
+                        let floor =
+                            get_max_succeeded_prompt_tokens(&state, &ctx.model).unwrap_or(0);
+                        let must_compact_before_forward = resolved_window
+                            .is_some_and(|w| estimated_tokens >= w)
+                            || (resolved_window.is_none()
+                                && estimated_tokens >= DEFAULT_THRESHOLD_TOKENS
+                                && estimated_tokens > floor);
+                        if must_compact_before_forward {
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                run_deterministic_fallback_sync(
+                                    &state,
+                                    ctx,
+                                    CompactionTrigger::Auto,
+                                    estimated_tokens,
+                                    effective_target,
+                                )
+                            })) {
+                                Ok(fallback_result) => (Some(fallback_result), true),
+                                Err(_) => (None, false),
+                            }
+                        } else {
+                            (None, false)
+                        }
+                    }
+                };
+
+                if let Some(result) = result_opt {
                     record_telemetry(&state, ctx, CompactionTrigger::Auto, &result);
-                    if result.outcome.modified_context() {
+                    let wiped_conversation =
+                        result_wipes_conversation(&ctx.working_messages, &result.messages);
+                    if result.outcome.modified_context() && !wiped_conversation {
                         let enc_adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
                         if let Ok(encoded) = enc_adapter
                             .encode_payload(ctx.envelope.clone(), result.messages.clone())
@@ -765,17 +863,22 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
                                 .stats
                                 .compactions_applied
                                 .fetch_add(1, Ordering::Relaxed);
+                            if used_sync_fallback {
+                                state
+                                    .stats
+                                    .inline_wait_fallback_compactions
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
-                None => {
-                    // Inline wait ceiling exceeded: fail-open with current forward_body.
-                    state
-                        .stats
-                        .inline_wait_timeouts
-                        .fetch_add(1, Ordering::Relaxed);
-                }
             }
+        } else {
+            // OverflowOnly: leave request bytes untouched; track estimated tokens for floor guard.
+            let adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
+            sent_prompt_tokens = ctx
+                .overhead_tokens
+                .saturating_add(adapter.estimate_tokens(&ctx.working_messages));
         }
     }
 
@@ -1025,19 +1128,41 @@ fn attempt_overflow_retry(
     }
     let overflow_target = target_total.saturating_sub(ctx.overhead_tokens).max(1);
 
-    let Some(result) = run_compaction_bounded(
+    let (result, used_sync_fallback) = match run_compaction_bounded(
         state,
         ctx,
         CompactionTrigger::Overflow,
         current_tokens,
         overflow_target,
         true,
-    ) else {
-        return false;
+    ) {
+        Some(result) => (result, false),
+        None => {
+            state
+                .stats
+                .inline_wait_timeouts
+                .fetch_add(1, Ordering::Relaxed);
+            let Ok(fallback_result) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_deterministic_fallback_sync(
+                        state,
+                        ctx,
+                        CompactionTrigger::Overflow,
+                        current_tokens,
+                        overflow_target,
+                    )
+                }))
+            else {
+                return false;
+            };
+            (fallback_result, true)
+        }
     };
 
     record_telemetry(state, ctx, CompactionTrigger::Overflow, &result);
-    if !result.outcome.modified_context() {
+    if !result.outcome.modified_context()
+        || result_wipes_conversation(&ctx.working_messages, &result.messages)
+    {
         return false;
     }
 
@@ -1050,13 +1175,22 @@ fn attempt_overflow_retry(
         return false;
     };
 
-    update_prefix_cache(
-        state,
-        &ctx.session_id,
-        ctx.format,
-        &ctx.original_messages,
-        result.messages,
-    );
+    if used_sync_fallback {
+        state
+            .stats
+            .inline_wait_fallback_compactions
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    if state.config.mode != ProxyMode::OverflowOnly {
+        update_prefix_cache(
+            state,
+            &ctx.session_id,
+            ctx.format,
+            &ctx.original_messages,
+            result.messages,
+        );
+    }
 
     let Ok(mut retry_stream) = UpstreamStream::connect(upstream, state.tls_config.as_ref(), None)
     else {
@@ -1193,6 +1327,78 @@ impl CompactionStrategy for OverflowTriggerStrategy {
             "upstream context overflow triggered deterministic fallback".to_owned(),
         ))
     }
+}
+
+fn is_synthetic_only_message(msg: &Value) -> bool {
+    crate::scoring::is_role_contract_message(msg)
+        || msg.get("pinned").and_then(Value::as_bool) == Some(true)
+        || msg.get("rehydrated").and_then(Value::as_bool) == Some(true)
+        || msg
+            .get("metadata")
+            .and_then(|m| m.get("rehydrated"))
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+fn is_non_conversation_message(msg: &Value) -> bool {
+    is_synthetic_only_message(msg)
+        || msg.get("role").and_then(Value::as_str).is_some_and(|r| {
+            r.eq_ignore_ascii_case("system") || r.eq_ignore_ascii_case("developer")
+        })
+}
+
+fn result_wipes_conversation(original: &[Value], result: &[Value]) -> bool {
+    if original.is_empty() {
+        return false;
+    }
+    if result.is_empty() {
+        return true;
+    }
+    let orig_has_conversation = original.iter().any(|m| !is_non_conversation_message(m));
+    if !orig_has_conversation {
+        return false;
+    }
+    result.iter().all(is_non_conversation_message)
+}
+
+fn run_deterministic_fallback_sync(
+    state: &ProxyState,
+    ctx: &ParsedWireContext,
+    trigger: CompactionTrigger,
+    tokens_before: u64,
+    target_tokens: u64,
+) -> CompactionResult {
+    let request = CompactionRequest {
+        compaction_id: None,
+        session_id: ctx.session_id.clone(),
+        thread_id: Some(ctx.session_id.clone()),
+        parent_thread_id: None,
+        run_id: None,
+        project: None,
+        provider: ctx.provider,
+        model: ctx.model.clone(),
+        trigger,
+        tokens_before: Some(tokens_before),
+        target_tokens,
+        cwd: std::env::current_dir()
+            .ok()
+            .map(|p| p.display().to_string()),
+        transcript_path: None,
+        issue_ids: Vec::new(),
+        active_skills: ctx.active_skills.clone(),
+        rehydrate_budget_tokens: state.config.rehydrate_budget_tokens,
+        profile: state.config.profile.clone(),
+        messages: ctx.working_messages.clone(),
+    };
+    let runner = HookRunner::from_config(&HookDiscoveryConfig::disabled());
+    let adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
+    let engine = CompactionEngine::new(
+        runner,
+        adapter,
+        Box::new(OverflowTriggerStrategy),
+        Some(Box::new(DeterministicOverflowFallback)),
+    );
+    engine.compact(request)
 }
 
 fn run_compaction_bounded(

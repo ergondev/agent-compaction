@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -12,8 +13,9 @@ use agent_compaction::engine::{
 use agent_compaction::hooks::{CompactionTrigger, HookStatus, PinnedContext, ProviderKind};
 use agent_compaction::scoring::{
     FnScoreCache, HttpSalienceScorer, REASK_MARGIN, SalienceCompactionStrategy, SalienceConfig,
-    SalienceScorer, ScaleCalibrator, ScoreRequest, abridge_message, fnv1a_64, fold_short_narration,
-    is_mutating_tool_name, truncate_tool_result_preserving_failures,
+    SalienceScorer, ScaleCalibrator, ScoreRequest, abridge_message, build_atomic_groups,
+    compact_deterministic_overflow, fnv1a_64, fold_short_narration, is_mutating_tool_name,
+    truncate_tool_result_preserving_failures,
 };
 
 #[test]
@@ -390,4 +392,203 @@ fn gemini_model_short_narration_folds_in_gemini_format() {
     let text = folded[0]["parts"][0]["text"].as_str().unwrap_or("");
     assert!(text.contains("folded 2 short narration message(s)"));
     assert_eq!(folded[1]["role"], "user");
+}
+
+#[test]
+fn deterministic_overflow_4000_messages_completes_linearly() {
+    let mut messages = Vec::with_capacity(4_000);
+    for idx in 0..4_000 {
+        let role = if idx % 2 == 0 { "user" } else { "assistant" };
+        messages.push(json!({
+            "role": role,
+            "content": format!("message-{idx} {}", "token word ".repeat(12))
+        }));
+    }
+    let protect_indices = BTreeSet::new();
+    let protect_ids = HashSet::new();
+    let plan = CompactionPlan {
+        provider: ProviderKind::Generic,
+        model: "test-model",
+        trigger: CompactionTrigger::Overflow,
+        target_tokens: 1_500,
+        messages: &messages,
+        protect_indices: &protect_indices,
+        protect_tool_use_ids: &protect_ids,
+        pinned_context: &[],
+    };
+
+    let started = Instant::now();
+    let out = compact_deterministic_overflow(&plan, 6, 300);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "compact_deterministic_overflow on 4,000 messages took {elapsed:?} (expected < 2s)"
+    );
+    assert!(!out.messages.is_empty());
+    assert!(out.messages.len() < messages.len());
+    assert!(out.tokens_after <= 1_500);
+}
+
+#[test]
+fn build_atomic_groups_5000_orphan_tool_results_completes_linearly() {
+    let mut messages = Vec::with_capacity(5_001);
+    messages.push(json!({"role": "user", "content": "start"}));
+    for idx in 0..5_000 {
+        messages.push(json!({
+            "role": "tool",
+            "tool_call_id": format!("orphan-{idx}"),
+            "content": "result output"
+        }));
+    }
+    let protect_indices = BTreeSet::new();
+    let protect_ids = HashSet::new();
+
+    let started = Instant::now();
+    let groups = build_atomic_groups(&messages, &protect_indices, &protect_ids, 6);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "build_atomic_groups on 5,000 orphan tool results took {elapsed:?} (expected < 2s)"
+    );
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].indices.len(), 5_001);
+}
+
+#[test]
+fn deterministic_overflow_never_empties_non_empty_messages_when_overhead_exceeds_target() {
+    let messages = vec![
+        json!({"role": "user", "content": "older turn one ".repeat(40)}),
+        json!({"role": "assistant", "content": "older reply ".repeat(40)}),
+        json!({"role": "user", "content": "latest user prompt"}),
+    ];
+    let protect_indices = BTreeSet::new();
+    let protect_ids = HashSet::new();
+    let plan = CompactionPlan {
+        provider: ProviderKind::Generic,
+        model: "test-model",
+        trigger: CompactionTrigger::Overflow,
+        // Simulates overhead_tokens > target_total -> effective_target clamped to 1.
+        target_tokens: 1,
+        messages: &messages,
+        protect_indices: &protect_indices,
+        protect_tool_use_ids: &protect_ids,
+        pinned_context: &[],
+    };
+
+    let out = compact_deterministic_overflow(&plan, 1, 300);
+    assert_eq!(out.messages.len(), 1);
+    assert_eq!(out.messages[0]["role"], "user");
+    assert_eq!(out.messages[0]["content"], "latest user prompt");
+}
+
+#[test]
+fn deterministic_overflow_preserve_recent_zero_never_empties_output() {
+    let messages = vec![
+        json!({"role": "user", "content": "older turn one ".repeat(40)}),
+        json!({"role": "assistant", "content": "older reply ".repeat(40)}),
+        json!({"role": "user", "content": "final turn with zero preserve_recent"}),
+    ];
+    let protect_indices = BTreeSet::new();
+    let protect_ids = HashSet::new();
+    let plan = CompactionPlan {
+        provider: ProviderKind::Generic,
+        model: "test-model",
+        trigger: CompactionTrigger::Overflow,
+        target_tokens: 1,
+        messages: &messages,
+        protect_indices: &protect_indices,
+        protect_tool_use_ids: &protect_ids,
+        pinned_context: &[],
+    };
+
+    let out = compact_deterministic_overflow(&plan, 0, 300);
+    assert_eq!(out.messages.len(), 1);
+    assert_eq!(
+        out.messages[0]["content"],
+        "final turn with zero preserve_recent"
+    );
+}
+
+#[test]
+fn salience_strategy_4000_messages_completes_linearly() {
+    let mut messages = Vec::with_capacity(4_000);
+    for idx in 0..4_000 {
+        let role = if idx % 2 == 0 { "user" } else { "assistant" };
+        messages.push(json!({
+            "role": role,
+            "content": format!("message-{idx} {}", "token word ".repeat(12))
+        }));
+    }
+    let protect_indices = BTreeSet::new();
+    let protect_ids = HashSet::new();
+    let plan = CompactionPlan {
+        provider: ProviderKind::Generic,
+        model: "test-model",
+        trigger: CompactionTrigger::Auto,
+        target_tokens: 1_500,
+        messages: &messages,
+        protect_indices: &protect_indices,
+        protect_tool_use_ids: &protect_ids,
+        pinned_context: &[],
+    };
+
+    let strategy = SalienceCompactionStrategy::with_heuristic(SalienceConfig::default());
+    let started = Instant::now();
+    let out = strategy.compact(&plan).expect("salience compact");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "SalienceCompactionStrategy::compact on 4,000 messages took {elapsed:?} (expected < 2s)"
+    );
+    assert!(!out.messages.is_empty());
+    assert!(out.messages.len() < messages.len());
+}
+
+#[test]
+fn salience_strategy_preserve_recent_zero_low_score_preserves_last_group() {
+    struct ZeroScorer;
+    impl SalienceScorer for ZeroScorer {
+        fn score(&self, req: &ScoreRequest) -> Result<HashMap<String, f64>, CompactionError> {
+            Ok(req.candidates.iter().map(|c| (c.id.clone(), 0.0)).collect())
+        }
+    }
+
+    let messages = vec![
+        json!({"role": "system", "content": "system prompt"}),
+        json!({"role": "assistant", "content": "old tool output"}),
+        json!({"role": "assistant", "content": "final message with low score"}),
+    ];
+    let protect_indices = BTreeSet::new();
+    let protect_ids = HashSet::new();
+    let plan = CompactionPlan {
+        provider: ProviderKind::Generic,
+        model: "test-model",
+        trigger: CompactionTrigger::Auto,
+        target_tokens: 1,
+        messages: &messages,
+        protect_indices: &protect_indices,
+        protect_tool_use_ids: &protect_ids,
+        pinned_context: &[],
+    };
+
+    let cfg = SalienceConfig {
+        preserve_recent: 0,
+        enable_narration_folding: false,
+        ..SalienceConfig::default()
+    };
+    let strategy = SalienceCompactionStrategy::new(Box::new(ZeroScorer), cfg);
+    let out = strategy.compact(&plan).expect("salience compact");
+
+    assert!(
+        out.messages.iter().any(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("final message with low score"))
+        }),
+        "expected final group to survive even with preserve_recent=0 and score=0.0, got: {:?}",
+        out.messages
+    );
 }
