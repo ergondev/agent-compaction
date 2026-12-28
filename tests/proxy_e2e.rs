@@ -1287,12 +1287,11 @@ fn proxy_inbox_profile_with_large_overhead_preserves_latest_user_turn() {
         "expected Turn 1 to trigger compaction"
     );
 
-    // Turn 2 extends Turn 1: must NOT splice a wiped role_contract/rehydrate-only prefix.
+    // Turn 2 extends Turn 1 with a new user turn: must NOT splice a wiped role_contract/rehydrate-only prefix.
     let mut turn2 = turn1.clone();
-    turn2["messages"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"role": "assistant", "content": "follow-up reply"}));
+    let msgs2_mut = turn2["messages"].as_array_mut().unwrap();
+    msgs2_mut.push(json!({"role": "assistant", "content": "follow-up reply"}));
+    msgs2_mut.push(json!({"role": "user", "content": "latest user turn 2"}));
     let (status2, _, _) = send_post_json(
         handle.local_addr(),
         "/v1/chat/completions",
@@ -1318,8 +1317,102 @@ fn proxy_inbox_profile_with_large_overhead_preserves_latest_user_turn() {
     assert!(
         msgs2
             .iter()
-            .any(|m| m["content"].as_str() == Some("follow-up reply")),
-        "Turn 2 must preserve its latest conversation turn rather than only role_contract/rehydrated blocks, got: {msgs2:?}"
+            .any(|m| m["content"].as_str() == Some("latest user turn 2")),
+        "Turn 2 must preserve its latest user turn rather than only role_contract/rehydrated blocks, got: {msgs2:?}"
+    );
+
+    handle.shutdown();
+}
+
+struct WipingStrategy;
+
+impl CompactionStrategy for WipingStrategy {
+    fn compact(&self, _plan: &CompactionPlan<'_>) -> Result<StrategyOutput, CompactionError> {
+        Ok(StrategyOutput {
+            messages: vec![
+                json!({"role": "system", "content": "<!-- role-contract:inbox -->\nPinned contract"}),
+                json!({"role": "system", "content": "rehydrated", "rehydrated": true}),
+            ],
+            tokens_after: 1,
+            compacted_summary: None,
+        })
+    }
+}
+
+#[test]
+fn proxy_wipe_guard_rejects_synthetic_and_rehydrated_only_output() {
+    let upstream = MockUpstream::start(|_req, stream| {
+        let ok = r#"{"ok":true}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok.len(),
+            ok
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    });
+
+    let mut cfg = ProxyConfig::new("127.0.0.1:0", upstream.url());
+    cfg.threshold_tokens = 10;
+    cfg.target_tokens = 5;
+    cfg.strategy_factory = Some(Arc::new(|| Box::new(WipingStrategy)));
+    let handle = ProxyServer::start(cfg).expect("start proxy");
+
+    let turn1 = json!({
+        "model": "gpt-test",
+        "messages": [
+            {"role": "user", "content": "first real user message ".repeat(20)},
+            {"role": "assistant", "content": "first real assistant reply ".repeat(20)},
+            {"role": "user", "content": "second real user message"}
+        ]
+    });
+    let orig_msgs1 = turn1["messages"].as_array().unwrap().clone();
+
+    let (status1, _, _) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-wipe-guard",
+        &turn1,
+    );
+    assert_eq!(status1, 200);
+    assert_eq!(handle.stats().compactions_triggered, 1);
+
+    let mut turn2 = turn1.clone();
+    turn2["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "assistant", "content": "follow-up assistant"}));
+    let orig_msgs2 = turn2["messages"].as_array().unwrap().clone();
+
+    let (status2, _, _) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-wipe-guard",
+        &turn2,
+    );
+    assert_eq!(status2, 200);
+
+    let stats = handle.stats();
+    assert_eq!(
+        stats.prefix_cache_hits, 0,
+        "wiped output must never be inserted into prefix_cache"
+    );
+
+    let recorded = upstream.requests();
+    assert_eq!(recorded.len(), 2);
+
+    let fwd1: Value = serde_json::from_slice(&recorded[0].body).unwrap();
+    assert_eq!(
+        fwd1["messages"].as_array().unwrap(),
+        &orig_msgs1,
+        "Turn 1 must reject wiped output and forward original messages unchanged"
+    );
+
+    let fwd2: Value = serde_json::from_slice(&recorded[1].body).unwrap();
+    assert_eq!(
+        fwd2["messages"].as_array().unwrap(),
+        &orig_msgs2,
+        "Turn 2 must reject wiped output and forward original messages unchanged"
     );
 
     handle.shutdown();
