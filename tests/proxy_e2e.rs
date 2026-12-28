@@ -14,7 +14,7 @@ use agent_compaction::engine::{
     CompactionError, CompactionPlan, CompactionStrategy, StrategyOutput,
 };
 use agent_compaction::hooks::{HookDiscoveryConfig, ProviderKind};
-use agent_compaction::proxy::{ProxyConfig, ProxyServer, UpstreamUrl};
+use agent_compaction::proxy::{ProxyConfig, ProxyMode, ProxyServer, UpstreamUrl};
 use agent_compaction::telemetry::{CompactionTelemetryEvent, TelemetrySink};
 
 #[derive(Debug, Clone)]
@@ -861,6 +861,276 @@ fn proxy_floor_guard_prevents_shrinking_window_below_succeeded_prompt() {
     assert_eq!(recorded.len(), 4, "expected ok + err + retry + ok");
     assert_eq!(recorded[3].body.len(), req3_orig_bytes);
     assert_eq!(handle.stats().compactions_triggered, 0);
+
+    handle.shutdown();
+}
+
+#[test]
+fn proxy_inline_wait_timeout_above_context_window_uses_deterministic_fallback() {
+    let upstream = MockUpstream::start(|_req, stream| {
+        let body = r#"{"ok":true}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    });
+
+    let mut cfg = ProxyConfig::new("127.0.0.1:0", upstream.url());
+    cfg.threshold_tokens = 100;
+    cfg.target_tokens = 250;
+    cfg.inline_wait_ms = 40;
+    // Set the configured window well below the ~3K estimated tokens of the payload.
+    cfg.model_context_windows
+        .insert("gpt-test".to_owned(), 1_024);
+    cfg.strategy_factory = Some(Arc::new(|| {
+        Box::new(SlowStrategy {
+            delay: Duration::from_millis(350),
+        })
+    }));
+
+    let handle = ProxyServer::start(cfg).expect("start proxy");
+
+    let payload = make_large_openai_payload(14);
+    let orig_len = payload["messages"].as_array().unwrap().len();
+    let orig_bytes = serde_json::to_vec(&payload).unwrap().len();
+    let started = Instant::now();
+    let (status, _, _) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-window-timeout",
+        &payload,
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(status, 200);
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "sync deterministic fallback should finish fast after inline_wait_ms, took {elapsed:?}"
+    );
+
+    let stats = handle.stats();
+    assert_eq!(stats.inline_wait_timeouts, 1);
+    assert_eq!(stats.inline_wait_fallback_compactions, 1);
+    assert_eq!(stats.compactions_triggered, 1);
+    assert_eq!(stats.compactions_applied, 1);
+
+    let recorded = upstream.requests();
+    assert_eq!(recorded.len(), 1);
+    let fwd: Value = serde_json::from_slice(&recorded[0].body).unwrap();
+    assert!(
+        fwd["messages"].as_array().unwrap().len() < orig_len,
+        "expected deterministic fallback to reduce message count"
+    );
+    assert!(recorded[0].body.len() < orig_bytes);
+
+    handle.shutdown();
+}
+
+#[test]
+fn proxy_overflow_retry_timeout_uses_sync_deterministic_fallback() {
+    let dir = TempDir::new().expect("tempdir");
+    let pre_dir = dir.path().join("hooks.d").join("pre-compact");
+    fs::create_dir_all(&pre_dir).unwrap();
+    // Slow hook causes run_compaction_bounded (which discovers hooks) to exceed inline_wait_ms.
+    let slow_hook = pre_dir.join("10-slow.sh");
+    fs::write(
+        &slow_hook,
+        "#!/usr/bin/env sh\ncat >/dev/null\nsleep 0.4\necho '{\"decision\":\"allow\"}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&slow_hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let attempt_counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&attempt_counter);
+    let upstream = MockUpstream::start(move |_req, stream| {
+        let attempt = counter_clone.fetch_add(1, Ordering::SeqCst);
+        if attempt == 0 {
+            let err = r#"{"error":{"type":"invalid_request_error","message":"This model's maximum context length is 4096 tokens: context_length_exceeded"}}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err.len(),
+                err
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        } else {
+            let ok = r#"{"id":"retry-sync-ok"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ok.len(),
+                ok
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut cfg = ProxyConfig::new("127.0.0.1:0", upstream.url());
+    cfg.threshold_tokens = 1_000_000;
+    cfg.target_tokens = 200;
+    cfg.inline_wait_ms = 50;
+    cfg.hook_discovery = HookDiscoveryConfig::default().with_config_dir(dir.path());
+
+    let handle = ProxyServer::start(cfg).expect("start proxy");
+
+    let payload = make_large_openai_payload(14);
+    let orig_len = payload["messages"].as_array().unwrap().len();
+    let (status, _, body) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-ovf-timeout",
+        &payload,
+    );
+
+    assert_eq!(status, 200);
+    assert_eq!(String::from_utf8_lossy(&body), r#"{"id":"retry-sync-ok"}"#);
+
+    let stats = handle.stats();
+    assert_eq!(stats.overflow_retries, 1);
+    assert_eq!(stats.inline_wait_timeouts, 1);
+    assert_eq!(stats.inline_wait_fallback_compactions, 1);
+
+    let recorded = upstream.requests();
+    assert_eq!(recorded.len(), 2);
+    let retry_payload: Value = serde_json::from_slice(&recorded[1].body).unwrap();
+    assert!(retry_payload["messages"].as_array().unwrap().len() < orig_len);
+
+    handle.shutdown();
+}
+
+#[test]
+fn proxy_overflow_only_mode_skips_proactive_rewriting_and_recovers_on_overflow() {
+    let attempt_counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&attempt_counter);
+    let upstream = MockUpstream::start(move |_req, stream| {
+        let attempt = counter_clone.fetch_add(1, Ordering::SeqCst);
+        if attempt == 1 {
+            let err = r#"{"error":{"type":"invalid_request_error","message":"This model's maximum context length is 4096 tokens: context_length_exceeded"}}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err.len(),
+                err
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        } else {
+            let ok = r#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ok.len(),
+                ok
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut cfg = ProxyConfig::new("127.0.0.1:0", upstream.url());
+    cfg.mode = ProxyMode::OverflowOnly;
+    cfg.threshold_tokens = 100;
+    cfg.target_tokens = 200;
+    let handle = ProxyServer::start(cfg).expect("start proxy");
+
+    // Turn 1: above threshold, must still be forwarded byte-for-byte unchanged.
+    let turn1 = make_large_openai_payload(14);
+    let turn1_bytes = serde_json::to_vec(&turn1).unwrap();
+    let (status1, _, _) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-ovf-only",
+        &turn1,
+    );
+    assert_eq!(status1, 200);
+
+    // Turn 2: upstream returns 400 overflow -> proxy retries deterministically and succeeds.
+    let mut turn2 = turn1.clone();
+    turn2["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "trigger overflow"}));
+    let turn2_orig_len = turn2["messages"].as_array().unwrap().len();
+    let (status2, _, _) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-ovf-only",
+        &turn2,
+    );
+    assert_eq!(status2, 200);
+
+    // Turn 3: must NOT hit prefix_cache from turn 2's overflow recovery.
+    let mut turn3 = turn2.clone();
+    turn3["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "assistant", "content": "after overflow"}));
+    let turn3_bytes = serde_json::to_vec(&turn3).unwrap();
+    let (status3, _, _) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-ovf-only",
+        &turn3,
+    );
+    assert_eq!(status3, 200);
+
+    let stats = handle.stats();
+    assert_eq!(stats.compactions_triggered, 0);
+    assert_eq!(stats.compactions_applied, 0);
+    assert_eq!(stats.prefix_cache_hits, 0);
+    assert_eq!(stats.overflow_retries, 1);
+
+    let recorded = upstream.requests();
+    assert_eq!(recorded.len(), 4, "expected turn1 + turn2 + retry + turn3");
+    assert_eq!(recorded[0].body, turn1_bytes);
+    let retry_payload: Value = serde_json::from_slice(&recorded[2].body).unwrap();
+    assert!(retry_payload["messages"].as_array().unwrap().len() < turn2_orig_len);
+    assert_eq!(recorded[3].body, turn3_bytes);
+
+    handle.shutdown();
+}
+
+#[test]
+fn proxy_passthrough_mode_forwards_untouched_without_retry() {
+    let err_body = r#"{"error":{"type":"invalid_request_error","message":"This model's maximum context length is 4096 tokens: context_length_exceeded"}}"#;
+    let upstream = MockUpstream::start(move |_req, stream| {
+        let resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    });
+
+    let mut cfg = ProxyConfig::new("127.0.0.1:0", upstream.url());
+    cfg.mode = ProxyMode::Passthrough;
+    cfg.threshold_tokens = 100;
+    cfg.target_tokens = 50;
+    let handle = ProxyServer::start(cfg).expect("start proxy");
+
+    let payload = make_large_openai_payload(14);
+    let payload_bytes = serde_json::to_vec(&payload).unwrap();
+    let (status, _, body) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-passthrough",
+        &payload,
+    );
+
+    assert_eq!(status, 400);
+    assert_eq!(String::from_utf8_lossy(&body), err_body);
+
+    let stats = handle.stats();
+    assert_eq!(stats.compactions_triggered, 0);
+    assert_eq!(stats.compactions_applied, 0);
+    assert_eq!(stats.prefix_cache_hits, 0);
+    assert_eq!(stats.overflow_retries, 0);
+
+    let recorded = upstream.requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].body, payload_bytes);
 
     handle.shutdown();
 }

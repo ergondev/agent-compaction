@@ -6,6 +6,7 @@ use tempfile::TempDir;
 
 use agent_compaction::cli::{self, Cli};
 use agent_compaction::hooks::SkillRef;
+use agent_compaction::proxy::{ENV_AGENT_COMPACTION_PROXY_MODE, ProxyMode};
 use agent_compaction::skills::{
     SkillPinStore, build_skill_pinned_context, find_protected_skill_indices,
     format_skill_reload_blocks,
@@ -166,4 +167,65 @@ fn cli_subcommands_execute_cleanly() {
         }
         other => panic!("expected Proxy command, got {other:?}"),
     }
+}
+
+#[test]
+fn proxy_mode_cli_and_env_parsing() {
+    for (raw, expected) in [
+        ("proactive", ProxyMode::Proactive),
+        ("overflow-only", ProxyMode::OverflowOnly),
+        ("passthrough", ProxyMode::Passthrough),
+    ] {
+        let parsed = Cli::try_parse_from([
+            "agent-compaction",
+            "proxy",
+            "--upstream",
+            "http://127.0.0.1:9999",
+            "--mode",
+            raw,
+        ])
+        .unwrap_or_else(|e| panic!("failed to parse --mode {raw}: {e}"));
+        match parsed.command {
+            agent_compaction::cli::Commands::Proxy(args) => {
+                assert_eq!(args.mode, Some(expected));
+                assert_eq!(cli::resolve_proxy_mode(args.mode).unwrap(), expected);
+            }
+            other => panic!("expected Proxy command, got {other:?}"),
+        }
+    }
+
+    assert!(
+        Cli::try_parse_from([
+            "agent-compaction",
+            "proxy",
+            "--upstream",
+            "http://127.0.0.1:9999",
+            "--mode",
+            "bogus-mode",
+        ])
+        .is_err()
+    );
+
+    // Env fallback and invalid env rejection.
+    unsafe {
+        std::env::set_var(ENV_AGENT_COMPACTION_PROXY_MODE, "overflow-only");
+    }
+    assert_eq!(
+        cli::resolve_proxy_mode(None).unwrap(),
+        ProxyMode::OverflowOnly
+    );
+    // Explicit CLI flag overrides env.
+    assert_eq!(
+        cli::resolve_proxy_mode(Some(ProxyMode::Passthrough)).unwrap(),
+        ProxyMode::Passthrough
+    );
+    unsafe {
+        std::env::set_var(ENV_AGENT_COMPACTION_PROXY_MODE, "invalid-env-mode");
+    }
+    let err = cli::resolve_proxy_mode(None).unwrap_err();
+    assert!(err.contains(ENV_AGENT_COMPACTION_PROXY_MODE));
+    unsafe {
+        std::env::remove_var(ENV_AGENT_COMPACTION_PROXY_MODE);
+    }
+    assert_eq!(cli::resolve_proxy_mode(None).unwrap(), ProxyMode::Proactive);
 }

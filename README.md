@@ -121,6 +121,7 @@ agent-compaction proxy \
   --ca-cert /path/to/custom-ca.pem \
   --scorer-url https://scorer.example.com/score \
   --scorer-fallback-url http://127.0.0.1:9100/score \
+  --mode proactive \
   --budget-tier frontier \
   --threshold-tokens 200000 \
   --target-tokens 120000 \
@@ -128,6 +129,7 @@ agent-compaction proxy \
   --log-file ./compaction.jsonl
 ```
 
+- **Proxy modes**: `--mode <proactive|overflow-only|passthrough>` (or `AGENT_COMPACTION_PROXY_MODE`, default `proactive`) controls when requests are rewritten. `proactive` splices cached prefixes, compacts above threshold (falling back to in-process deterministic compaction if `inline_wait_ms` expires at or above the model context window or default 200K threshold), and retries on overflow. `overflow-only` forwards normal turns untouched (keeping upstream prompt caches hot and letting client-native auto-compaction trigger naturally) and runs deterministic compaction only when upstream reports overflow without populating the prefix cache. `passthrough` forwards HTTP requests and responses untouched with no compaction or overflow retry.
 - **Budget tiers**: `--budget-tier <small|medium|frontier>` (or `AGENT_COMPACTION_BUDGET_TIER`) sets default trigger/target budgets on `compact`, `pre-compact`, and `proxy` (`small`: `48000`/`24000`, `medium`: `100000`/`60000`, `frontier`: `200000`/`120000`). Explicit `--threshold-tokens` and `--target-tokens` override the tier defaults. When a budget tier is active and a model context window is known (`--model-context-window=<model>=<tokens>` or learned from upstream overflow), unset limits are capped at `60%` trigger / `40%` target of that window. Use `--model-context-window=<model>=<tokens>` when `<model>` starts with `-`. When neither `--budget-tier` nor explicit overrides are set, legacy defaults remain unchanged.
 - **Multi-route mapping**: Repeatable `--route <prefix>=<upstream_url>` rules match by longest path prefix (exact prefix or followed by `/` or `?`), strip the matched prefix while preserving `/` and query strings, and fall back to `--upstream` if configured (otherwise returning `404 Not Found`). At least one `--route` or `--upstream` is required.
 - **Readiness**: `--port-file <path>` writes the bound numeric port atomically once the listener is accepting connections.
@@ -232,6 +234,7 @@ Hooks are discovered from `$AGENT_COMPACTION_HOOKS` (inline JSON or path to a JS
 | `AGENT_COMPACTION_HOOKS` | Inline JSON or path to a JSON file defining `PreCompact`/`PostCompact` hooks |
 | `AGENT_COMPACTION_CONFIG_DIR` | Overrides `<config_dir>` (defaults to `$XDG_CONFIG_HOME/agent-compaction` or `$HOME/.config/agent-compaction`) |
 | `AGENT_COMPACTION_STATE_DIR` | Directory for per-session pinned skills and `STATE_CONTEXT` persistence |
+| `AGENT_COMPACTION_PROXY_MODE` | Default proxy operating mode (`proactive`, `overflow-only`, or `passthrough`) |
 | `AGENT_COMPACTION_BUDGET_TIER` | Default context budget tier for `compact`, `pre-compact`, and `proxy` (`small`, `medium`, or `frontier`) |
 | `AGENT_COMPACTION_LOG` | Path to append-only structured JSONL telemetry log file |
 | `AGENT_COMPACTION_LOG_SCHEMA` | Schema identifier written to each JSONL event (default `agent-compaction/v1`, e.g. `t3.compaction/v1`) |

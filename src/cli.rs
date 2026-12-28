@@ -25,7 +25,8 @@ use crate::profiles::CompactionProfile;
 use crate::proxy::{
     DEFAULT_INLINE_WAIT_MS, DEFAULT_MAX_COMPACT_BYTES, DEFAULT_TARGET_TOKENS,
     DEFAULT_THRESHOLD_TOKENS, ENV_AGENT_COMPACTION_MODEL_CONTEXT_WINDOWS,
-    MIN_MODEL_CONTEXT_WINDOW_TOKENS, ProxyConfig, ProxyServer, RouteRule, UpstreamUrl,
+    ENV_AGENT_COMPACTION_PROXY_MODE, MIN_MODEL_CONTEXT_WINDOW_TOKENS, ProxyConfig, ProxyMode,
+    ProxyServer, RouteRule, UpstreamUrl,
 };
 use crate::reload::{
     ReloadOutputFormat, StateStore, TrackStdinFormat, build_reload_output_with_live_state,
@@ -264,6 +265,10 @@ pub struct ProxyArgs {
     /// Default provider identifier when not inferred from wire format.
     #[arg(long, default_value = "generic")]
     pub provider: ProviderKind,
+
+    /// Operating mode controlling request rewriting (`proactive`, `overflow-only`, `passthrough`, or `$AGENT_COMPACTION_PROXY_MODE`).
+    #[arg(long, ignore_case = true)]
+    pub mode: Option<ProxyMode>,
 
     /// Estimated token threshold that triggers automatic compaction (overrides `--budget-tier` default when specified).
     #[arg(long)]
@@ -656,10 +661,12 @@ fn run_proxy(args: ProxyArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<Str
     } else {
         None
     };
+    let mode = resolve_proxy_mode(args.mode)?;
     let budget_tier = BudgetTier::resolve_optional(args.budget_tier)?;
     let (threshold_tokens, target_tokens, threshold_explicit, target_explicit) =
         resolve_proxy_budget(budget_tier, args.threshold_tokens, args.target_tokens);
     cfg.provider = args.provider;
+    cfg.mode = mode;
     cfg.threshold_tokens = threshold_tokens;
     cfg.target_tokens = target_tokens;
     cfg.budget_tier = budget_tier;
@@ -994,6 +1001,18 @@ pub fn resolve_compact_target_tokens(
     target_explicit
         .or_else(|| budget_tier.map(BudgetTier::target_tokens))
         .unwrap_or(DEFAULT_TARGET_TOKENS)
+}
+
+pub fn resolve_proxy_mode(cli_mode: Option<ProxyMode>) -> Result<ProxyMode, String> {
+    if let Some(mode) = cli_mode {
+        return Ok(mode);
+    }
+    match std::env::var(ENV_AGENT_COMPACTION_PROXY_MODE) {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .parse::<ProxyMode>()
+            .map_err(|e| format!("invalid {ENV_AGENT_COMPACTION_PROXY_MODE}: {e}")),
+        _ => Ok(ProxyMode::Proactive),
+    }
 }
 
 pub fn resolve_proxy_budget(
