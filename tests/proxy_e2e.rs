@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -14,8 +15,28 @@ use agent_compaction::engine::{
     CompactionError, CompactionPlan, CompactionStrategy, StrategyOutput,
 };
 use agent_compaction::hooks::{HookDiscoveryConfig, ProviderKind};
+use agent_compaction::profiles::CompactionProfile;
 use agent_compaction::proxy::{ProxyConfig, ProxyMode, ProxyServer, UpstreamUrl};
 use agent_compaction::telemetry::{CompactionTelemetryEvent, TelemetrySink};
+
+fn write_executable_script(path: &Path, body: &str) {
+    let parent = path.parent().expect("hook parent dir");
+    fs::create_dir_all(parent).expect("create hook parent dir");
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("hook.sh");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    {
+        let mut file = fs::File::create(&tmp_path).expect("create temp hook script");
+        file.write_all(body.as_bytes()).expect("write hook script");
+        file.sync_all().expect("sync hook script");
+    }
+    let mut perms = fs::metadata(&tmp_path).expect("stat script").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&tmp_path, perms).expect("chmod +x");
+    fs::rename(&tmp_path, path).expect("atomically rename hook script");
+}
 
 #[derive(Debug, Clone)]
 struct RecordedRequest {
@@ -275,20 +296,16 @@ fn proxy_threshold_compaction_with_hooks_and_telemetry() {
     fs::create_dir_all(&post_dir).unwrap();
 
     let pre_hook = pre_dir.join("10-protect.sh");
-    fs::write(
+    write_executable_script(
         &pre_hook,
         "#!/usr/bin/env sh\ncat >/dev/null\necho '{\"decision\":\"allow\",\"protect_indices\":[1],\"metadata\":{\"from_pre\":true}}'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&pre_hook, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let post_hook = post_dir.join("10-rehydrate.sh");
-    fs::write(
+    write_executable_script(
         &post_hook,
         "#!/usr/bin/env sh\ncat >/dev/null\necho '{\"rehydrate_blocks\":[{\"id\":\"post-note\",\"role\":\"user\",\"text\":\"rehydrated-marker\"}]}'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&post_hook, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let log_path = dir.path().join("telemetry.jsonl");
 
@@ -936,12 +953,10 @@ fn proxy_overflow_retry_timeout_uses_sync_deterministic_fallback() {
     fs::create_dir_all(&pre_dir).unwrap();
     // Slow hook causes run_compaction_bounded (which discovers hooks) to exceed inline_wait_ms.
     let slow_hook = pre_dir.join("10-slow.sh");
-    fs::write(
+    write_executable_script(
         &slow_hook,
         "#!/usr/bin/env sh\ncat >/dev/null\nsleep 0.4\necho '{\"decision\":\"allow\"}'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&slow_hook, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let attempt_counter = Arc::new(AtomicUsize::new(0));
     let counter_clone = Arc::clone(&attempt_counter);
@@ -1207,6 +1222,89 @@ fn proxy_overflow_preserves_latest_user_message_when_overhead_exceeds_target() {
         retry_msgs
             .iter()
             .any(|m| m["content"].as_str() == Some("keep latest user turn"))
+    );
+
+    handle.shutdown();
+}
+
+#[test]
+fn proxy_inbox_profile_with_large_overhead_preserves_latest_user_turn() {
+    let upstream = MockUpstream::start(|_req, stream| {
+        let ok = r#"{"ok":true}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok.len(),
+            ok
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    });
+
+    let mut cfg = ProxyConfig::new("127.0.0.1:0", upstream.url());
+    cfg.profile = Some(CompactionProfile::resolve("inbox").expect("inbox profile"));
+    let handle = ProxyServer::start(cfg).expect("start proxy");
+
+    // Create >24K tokens of tool schema overhead so effective_target is clamped to 1.
+    let turn1 = json!({
+        "model": "gpt-test",
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "huge_tool",
+                    "description": "schema token filler ".repeat(5_500),
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }
+        ],
+        "messages": [
+            {"role": "user", "content": "old user turn ".repeat(40)},
+            {"role": "assistant", "content": "old assistant reply ".repeat(40)},
+            {"role": "user", "content": "latest user turn must survive"}
+        ]
+    });
+
+    let (status1, _, _) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-inbox-overhead",
+        &turn1,
+    );
+    assert_eq!(status1, 200);
+
+    // Turn 2 extends Turn 1: must NOT splice a wiped role_contract-only prefix.
+    let mut turn2 = turn1.clone();
+    turn2["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "assistant", "content": "follow-up reply"}));
+    let (status2, _, _) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-inbox-overhead",
+        &turn2,
+    );
+    assert_eq!(status2, 200);
+
+    let recorded = upstream.requests();
+    assert_eq!(recorded.len(), 2);
+
+    let fwd1: Value = serde_json::from_slice(&recorded[0].body).unwrap();
+    let msgs1 = fwd1["messages"].as_array().unwrap();
+    assert!(
+        msgs1
+            .iter()
+            .any(|m| m["content"].as_str() == Some("latest user turn must survive")),
+        "Turn 1 must preserve latest user turn, got: {msgs1:?}"
+    );
+
+    let fwd2: Value = serde_json::from_slice(&recorded[1].body).unwrap();
+    let msgs2 = fwd2["messages"].as_array().unwrap();
+    assert!(
+        msgs2
+            .iter()
+            .any(|m| m["content"].as_str() == Some("latest user turn must survive")),
+        "Turn 2 must not replay a wiped prefix, got: {msgs2:?}"
     );
 
     handle.shutdown();

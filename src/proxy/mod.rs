@@ -839,9 +839,9 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
 
                 if let Some(result) = result_opt {
                     record_telemetry(&state, ctx, CompactionTrigger::Auto, &result);
-                    let emptied_non_empty =
-                        !ctx.working_messages.is_empty() && result.messages.is_empty();
-                    if result.outcome.modified_context() && !emptied_non_empty {
+                    let wiped_conversation =
+                        result_wipes_conversation(&ctx.working_messages, &result.messages);
+                    if result.outcome.modified_context() && !wiped_conversation {
                         let enc_adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
                         if let Ok(encoded) = enc_adapter
                             .encode_payload(ctx.envelope.clone(), result.messages.clone())
@@ -1161,7 +1161,7 @@ fn attempt_overflow_retry(
 
     record_telemetry(state, ctx, CompactionTrigger::Overflow, &result);
     if !result.outcome.modified_context()
-        || (!ctx.working_messages.is_empty() && result.messages.is_empty())
+        || result_wipes_conversation(&ctx.working_messages, &result.messages)
     {
         return false;
     }
@@ -1327,6 +1327,25 @@ impl CompactionStrategy for OverflowTriggerStrategy {
             "upstream context overflow triggered deterministic fallback".to_owned(),
         ))
     }
+}
+
+fn is_synthetic_only_message(msg: &Value) -> bool {
+    crate::scoring::is_role_contract_message(msg)
+        || msg.get("pinned").and_then(Value::as_bool) == Some(true)
+}
+
+fn result_wipes_conversation(original: &[Value], result: &[Value]) -> bool {
+    if original.is_empty() {
+        return false;
+    }
+    if result.is_empty() {
+        return true;
+    }
+    let orig_has_conversation = original.iter().any(|m| !is_synthetic_only_message(m));
+    if !orig_has_conversation {
+        return false;
+    }
+    result.iter().all(is_synthetic_only_message)
 }
 
 fn run_deterministic_fallback_sync(
