@@ -41,7 +41,8 @@ pub const DEFAULT_THRESHOLD_TOKENS: u64 = 200_000;
 /// Default post-compaction target token budget.
 pub const DEFAULT_TARGET_TOKENS: u64 = 120_000;
 
-/// Default bounded inline wait ceiling in milliseconds before failing open.
+/// Default bounded inline wait ceiling in milliseconds before failing open or
+/// invoking in-process deterministic fallback on oversized payloads.
 pub const DEFAULT_INLINE_WAIT_MS: u64 = 6_000;
 
 /// Minimum allowed context-window token count for `--model-context-window`.
@@ -810,19 +811,26 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
                             .inline_wait_timeouts
                             .fetch_add(1, Ordering::Relaxed);
                         let resolved_window = resolve_model_context_window(&state, &ctx.model);
+                        let floor =
+                            get_max_succeeded_prompt_tokens(&state, &ctx.model).unwrap_or(0);
                         let must_compact_before_forward = resolved_window
                             .is_some_and(|w| estimated_tokens >= w)
                             || (resolved_window.is_none()
-                                && estimated_tokens >= DEFAULT_THRESHOLD_TOKENS);
+                                && estimated_tokens >= DEFAULT_THRESHOLD_TOKENS
+                                && estimated_tokens > floor);
                         if must_compact_before_forward {
-                            let fallback_result = run_deterministic_fallback_sync(
-                                &state,
-                                ctx,
-                                CompactionTrigger::Auto,
-                                estimated_tokens,
-                                effective_target,
-                            );
-                            (Some(fallback_result), true)
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                run_deterministic_fallback_sync(
+                                    &state,
+                                    ctx,
+                                    CompactionTrigger::Auto,
+                                    estimated_tokens,
+                                    effective_target,
+                                )
+                            })) {
+                                Ok(fallback_result) => (Some(fallback_result), true),
+                                Err(_) => (None, false),
+                            }
                         } else {
                             (None, false)
                         }
@@ -831,7 +839,9 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
 
                 if let Some(result) = result_opt {
                     record_telemetry(&state, ctx, CompactionTrigger::Auto, &result);
-                    if result.outcome.modified_context() {
+                    let emptied_non_empty =
+                        !ctx.working_messages.is_empty() && result.messages.is_empty();
+                    if result.outcome.modified_context() && !emptied_non_empty {
                         let enc_adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
                         if let Ok(encoded) = enc_adapter
                             .encode_payload(ctx.envelope.clone(), result.messages.clone())
@@ -1132,19 +1142,27 @@ fn attempt_overflow_retry(
                 .stats
                 .inline_wait_timeouts
                 .fetch_add(1, Ordering::Relaxed);
-            let fallback_result = run_deterministic_fallback_sync(
-                state,
-                ctx,
-                CompactionTrigger::Overflow,
-                current_tokens,
-                overflow_target,
-            );
+            let Ok(fallback_result) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_deterministic_fallback_sync(
+                        state,
+                        ctx,
+                        CompactionTrigger::Overflow,
+                        current_tokens,
+                        overflow_target,
+                    )
+                }))
+            else {
+                return false;
+            };
             (fallback_result, true)
         }
     };
 
     record_telemetry(state, ctx, CompactionTrigger::Overflow, &result);
-    if !result.outcome.modified_context() {
+    if !result.outcome.modified_context()
+        || (!ctx.working_messages.is_empty() && result.messages.is_empty())
+    {
         return false;
     }
 

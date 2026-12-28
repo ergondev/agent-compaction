@@ -113,8 +113,12 @@ pub fn build_atomic_groups(
         }
     }
 
-    // Link tool_result messages to their initiating tool_use message
+    // Link tool_result messages to their initiating tool_use message.
+    // Track the most recent message that is a tool_use or a non-tool-result in O(1) per message
+    // so consecutive orphan tool_results never cause quadratic backward scans.
+    let mut last_anchor: usize = 0;
     for (idx, msg) in messages.iter().enumerate() {
+        let is_result = is_tool_result_message_any(msg);
         let result_ids = extract_tool_result_ids_any(msg);
         let mut linked = false;
         for id in &result_ids {
@@ -124,16 +128,12 @@ pub fn build_atomic_groups(
             }
         }
         // Fallback for id-less tool_result (e.g. Gemini functionResponse without `id`):
-        // attach to the immediately preceding tool_use or group.
-        if !linked && is_tool_result_message_any(msg) && idx > 0 {
-            let mut prev = idx - 1;
-            while prev > 0
-                && !is_tool_use_message_any(&messages[prev])
-                && is_tool_result_message_any(&messages[prev])
-            {
-                prev -= 1;
-            }
-            union(&mut parent, prev, idx);
+        // attach to the immediately preceding tool_use or non-result anchor.
+        if !linked && is_result && idx > 0 {
+            union(&mut parent, last_anchor, idx);
+        }
+        if is_tool_use_message_any(msg) || !is_result {
+            last_anchor = idx;
         }
     }
 

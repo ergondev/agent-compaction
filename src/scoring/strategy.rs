@@ -333,9 +333,26 @@ pub fn compact_deterministic_overflow(
     );
 
     let mut actions = vec![GroupAction::Keep; groups.len()];
-    let mut rendered = render_groups(plan.messages, &groups, &actions, abridge_chars);
-    let mut total_tokens =
-        pinned_tokens.saturating_add(rendered.iter().map(estimate_value_tokens).sum::<u64>());
+    let mut group_tokens: Vec<u64> = groups.iter().map(|g| g.tokens).collect();
+    let mut abridge_tokens_cache: Vec<Option<u64>> = vec![None; groups.len()];
+    let mut total_tokens = pinned_tokens.saturating_add(group_tokens.iter().copied().sum::<u64>());
+    let last_group_idx = groups.len().checked_sub(1);
+
+    let abridge_group_tokens = |idx: usize, cache: &mut [Option<u64>]| -> u64 {
+        if let Some(tokens) = cache[idx] {
+            return tokens;
+        }
+        let tokens: u64 = groups[idx]
+            .indices
+            .iter()
+            .map(|&msg_idx| {
+                let abridged = abridge_message(&plan.messages[msg_idx], abridge_chars);
+                estimate_value_tokens(&abridged)
+            })
+            .sum();
+        cache[idx] = Some(tokens);
+        tokens
+    };
 
     // Phase 1: Abridge older non-protected groups outside recent tail.
     if total_tokens > plan.target_tokens {
@@ -343,11 +360,13 @@ pub fn compact_deterministic_overflow(
             if total_tokens <= plan.target_tokens {
                 break;
             }
-            if !group.protected && !group.in_recent_tail {
+            if !group.protected && !group.in_recent_tail && actions[idx] == GroupAction::Keep {
+                let new_cost = abridge_group_tokens(idx, &mut abridge_tokens_cache);
+                total_tokens = total_tokens
+                    .saturating_sub(group_tokens[idx])
+                    .saturating_add(new_cost);
+                group_tokens[idx] = new_cost;
                 actions[idx] = GroupAction::Abridge;
-                rendered = render_groups(plan.messages, &groups, &actions, abridge_chars);
-                total_tokens = pinned_tokens
-                    .saturating_add(rendered.iter().map(estimate_value_tokens).sum::<u64>());
             }
         }
     }
@@ -358,27 +377,29 @@ pub fn compact_deterministic_overflow(
             if total_tokens <= plan.target_tokens {
                 break;
             }
-            if !group.protected && !group.in_recent_tail {
+            if !group.protected && !group.in_recent_tail && actions[idx] != GroupAction::Drop {
+                total_tokens = total_tokens.saturating_sub(group_tokens[idx]);
+                group_tokens[idx] = 0;
                 actions[idx] = GroupAction::Drop;
-                rendered = render_groups(plan.messages, &groups, &actions, abridge_chars);
-                total_tokens = pinned_tokens
-                    .saturating_add(rendered.iter().map(estimate_value_tokens).sum::<u64>());
             }
         }
     }
 
     // Phase 3: If still over target_tokens on hard overflow, abridge then drop oldest
-    // non-protected groups even from the recent tail so output fits target_tokens.
+    // non-protected groups even from the recent tail so output fits target_tokens,
+    // always preserving the final group so non-empty input never produces empty output.
     if total_tokens > plan.target_tokens {
         for (idx, group) in groups.iter().enumerate() {
             if total_tokens <= plan.target_tokens {
                 break;
             }
             if !group.protected && actions[idx] == GroupAction::Keep {
+                let new_cost = abridge_group_tokens(idx, &mut abridge_tokens_cache);
+                total_tokens = total_tokens
+                    .saturating_sub(group_tokens[idx])
+                    .saturating_add(new_cost);
+                group_tokens[idx] = new_cost;
                 actions[idx] = GroupAction::Abridge;
-                rendered = render_groups(plan.messages, &groups, &actions, abridge_chars);
-                total_tokens = pinned_tokens
-                    .saturating_add(rendered.iter().map(estimate_value_tokens).sum::<u64>());
             }
         }
     }
@@ -387,14 +408,18 @@ pub fn compact_deterministic_overflow(
             if total_tokens <= plan.target_tokens {
                 break;
             }
+            if Some(idx) == last_group_idx {
+                continue;
+            }
             if !group.protected && actions[idx] != GroupAction::Drop {
+                total_tokens = total_tokens.saturating_sub(group_tokens[idx]);
+                group_tokens[idx] = 0;
                 actions[idx] = GroupAction::Drop;
-                rendered = render_groups(plan.messages, &groups, &actions, abridge_chars);
-                total_tokens = pinned_tokens
-                    .saturating_add(rendered.iter().map(estimate_value_tokens).sum::<u64>());
             }
         }
     }
+
+    let mut rendered = render_groups(plan.messages, &groups, &actions, abridge_chars);
 
     if plan
         .messages

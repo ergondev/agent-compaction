@@ -1007,11 +1007,18 @@ pub fn resolve_proxy_mode(cli_mode: Option<ProxyMode>) -> Result<ProxyMode, Stri
     if let Some(mode) = cli_mode {
         return Ok(mode);
     }
-    match std::env::var(ENV_AGENT_COMPACTION_PROXY_MODE) {
-        Ok(raw) if !raw.trim().is_empty() => raw
-            .parse::<ProxyMode>()
-            .map_err(|e| format!("invalid {ENV_AGENT_COMPACTION_PROXY_MODE}: {e}")),
-        _ => Ok(ProxyMode::Proactive),
+    match std::env::var_os(ENV_AGENT_COMPACTION_PROXY_MODE) {
+        Some(raw) => {
+            let text = raw.to_str().ok_or_else(|| {
+                format!("invalid {ENV_AGENT_COMPACTION_PROXY_MODE}: value is not valid UTF-8")
+            })?;
+            if text.trim().is_empty() {
+                return Ok(ProxyMode::Proactive);
+            }
+            text.parse::<ProxyMode>()
+                .map_err(|e| format!("invalid {ENV_AGENT_COMPACTION_PROXY_MODE}: {e}"))
+        }
+        None => Ok(ProxyMode::Proactive),
     }
 }
 

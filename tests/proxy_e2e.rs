@@ -1134,3 +1134,80 @@ fn proxy_passthrough_mode_forwards_untouched_without_retry() {
 
     handle.shutdown();
 }
+
+#[test]
+fn proxy_overflow_preserves_latest_user_message_when_overhead_exceeds_target() {
+    let attempt_counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&attempt_counter);
+    let upstream = MockUpstream::start(move |_req, stream| {
+        let attempt = counter_clone.fetch_add(1, Ordering::SeqCst);
+        if attempt == 0 {
+            let err = r#"{"error":{"type":"invalid_request_error","message":"This model's maximum context length is 4096 tokens: context_length_exceeded"}}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err.len(),
+                err
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        } else {
+            let ok = r#"{"id":"retry-non-empty"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ok.len(),
+                ok
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut cfg = ProxyConfig::new("127.0.0.1:0", upstream.url());
+    cfg.threshold_tokens = 1_000_000;
+    cfg.target_tokens = 100;
+    let handle = ProxyServer::start(cfg).expect("start proxy");
+
+    let payload = json!({
+        "model": "gpt-test",
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "big_tool",
+                    "description": "schema ".repeat(500),
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }
+        ],
+        "messages": [
+            {"role": "user", "content": "old turn one ".repeat(30)},
+            {"role": "assistant", "content": "old reply ".repeat(30)},
+            {"role": "user", "content": "keep latest user turn"}
+        ]
+    });
+
+    let (status, _, _) = send_post_json(
+        handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-overhead",
+        &payload,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(handle.stats().overflow_retries, 1);
+
+    let recorded = upstream.requests();
+    assert_eq!(recorded.len(), 2);
+    let retry_payload: Value = serde_json::from_slice(&recorded[1].body).unwrap();
+    let retry_msgs = retry_payload["messages"].as_array().unwrap();
+    assert!(
+        !retry_msgs.is_empty(),
+        "retry payload must never send empty messages array"
+    );
+    assert!(
+        retry_msgs
+            .iter()
+            .any(|m| m["content"].as_str() == Some("keep latest user turn"))
+    );
+
+    handle.shutdown();
+}
