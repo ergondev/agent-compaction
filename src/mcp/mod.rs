@@ -284,10 +284,6 @@ impl McpServer {
         } else {
             builder = builder.with_hook_runner(HookRunner::default());
         }
-        if let Some(dir) = &self.config.state_dir {
-            builder = builder.with_pinned_context_store(PinnedContextStore::new(dir));
-        }
-
         let compactor = builder.build().map_err(|e| e.to_string())?;
 
         let (_effective_threshold, effective_target) = resolve_effective_limits(
@@ -298,15 +294,41 @@ impl McpServer {
         );
 
         let active_skills = parse_skill_inputs(input.active_skills, &self.config.skills_dirs)?;
+        let session_id = input.session_id.unwrap_or_else(|| "mcp-session".to_owned());
+
+        let pinned_context = if let Some(dir) = &self.config.state_dir {
+            let store = PinnedContextStore::new(dir);
+            store
+                .effective_entries_confined(Some(&session_id), None, &self.config.context_dirs)
+                .map(|resolved| {
+                    resolved
+                        .into_iter()
+                        .map(|r| {
+                            let mut entry = r.entry;
+                            if entry.source_path.is_some() {
+                                // Pre-resolve under --context-dir confinement and strip
+                                // source_path so the engine cannot re-read unconfined paths.
+                                entry.source_path = None;
+                                entry.content = Some(r.resolved_text);
+                            }
+                            entry
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let mut req_builder = crate::CompactionRequest::builder()
             .messages(input.messages)
             .provider(provider)
             .model(input.model.unwrap_or_else(|| "default".to_owned()))
-            .session_id(input.session_id.unwrap_or_else(|| "mcp-session".to_owned()))
+            .session_id(session_id)
             .trigger(trigger)
             .token_budget(effective_target)
-            .active_skills(active_skills);
+            .active_skills(active_skills)
+            .pinned_context(pinned_context);
 
         if let Some(p) = profile {
             req_builder = req_builder.profile(p);
@@ -514,7 +536,8 @@ impl McpServer {
 
     fn resolve_context_store(&self, explicit: Option<&str>) -> Result<PinnedContextStore, String> {
         if let Some(dir) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-            let canon = validate_confined_dir(dir, &self.config.context_dirs, "--context-dir")?;
+            let allowed_roots: Vec<PathBuf> = self.config.state_dir.iter().cloned().collect();
+            let canon = validate_confined_dir(dir, &allowed_roots, "--state-dir")?;
             return Ok(PinnedContextStore::new(canon));
         }
         if let Some(dir) = &self.config.state_dir {
@@ -532,9 +555,22 @@ impl McpServer {
         Err("unable to resolve state directory for pinned context; configure --state-dir or AGENT_COMPACTION_STATE_DIR".to_owned())
     }
 
+    fn enforce_mcp_agent_actor(
+        requested: Option<PinnedContextActor>,
+    ) -> Result<PinnedContextActor, String> {
+        match requested {
+            None | Some(PinnedContextActor::Agent) => Ok(PinnedContextActor::Agent),
+            Some(other) => Err(format!(
+                "actor '{}' rejected: MCP tools execute with 'agent' actor privileges and cannot claim 'user' or 'system' actor to bypass locked entries",
+                other.as_str()
+            )),
+        }
+    }
+
     fn tool_pin_context(&self, args: Value) -> Result<Value, String> {
         let input: PinContextInput =
             serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+        let actor = Self::enforce_mcp_agent_actor(input.actor)?;
         let store = self.resolve_context_store(input.state_dir.as_deref())?;
 
         let source_path = match input.source_path.as_deref() {
@@ -556,7 +592,7 @@ impl McpServer {
                 source_path,
                 inject_mode: input.inject_mode.unwrap_or_default(),
                 priority: input.priority.unwrap_or(0),
-                actor: input.actor.unwrap_or(PinnedContextActor::Agent),
+                actor,
                 locked: input.locked.unwrap_or(false),
                 enabled: input.enabled.unwrap_or(true),
                 tags: input.tags,
@@ -573,14 +609,10 @@ impl McpServer {
     fn tool_unpin_context(&self, args: Value) -> Result<Value, String> {
         let input: UnpinContextInput =
             serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+        let actor = Self::enforce_mcp_agent_actor(input.actor)?;
         let store = self.resolve_context_store(input.state_dir.as_deref())?;
         let event = store
-            .remove(
-                input.scope,
-                input.thread_id.as_deref(),
-                &input.key,
-                input.actor.unwrap_or(PinnedContextActor::Agent),
-            )
+            .remove(input.scope, input.thread_id.as_deref(), &input.key, actor)
             .map_err(|e| e.to_string())?;
         Ok(json!({
             "removed": event.is_some(),
@@ -622,9 +654,10 @@ impl McpServer {
             serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
         let store = self.resolve_context_store(input.state_dir.as_deref())?;
         let snapshot = store
-            .snapshot(
+            .snapshot_confined(
                 input.thread_id.as_deref(),
                 input.include_disabled.unwrap_or(false),
+                &self.config.context_dirs,
             )
             .map_err(|e| e.to_string())?;
         let rendered_text = if input.include_rendered.unwrap_or(false) {
@@ -1297,7 +1330,7 @@ pub fn tool_definitions() -> Value {
 
     let pin_context = json!({
         "name": "pin_context",
-        "description": "Create or update a persistent global or thread pinned context entry. File-backed source_path values are confined to configured --context-dir roots.",
+        "description": "Create or update a persistent global or thread pinned context entry. Executes with 'agent' actor privileges (cannot claim 'user'/'system' to bypass locked entries). File-backed source_path values are confined to configured --context-dir roots.",
         "inputSchema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1313,7 +1346,7 @@ pub fn tool_definitions() -> Value {
                 "source_path": { "type": "string" },
                 "inject_mode": { "type": "string", "enum": ["every_turn", "on_compaction"] },
                 "priority": { "type": "integer" },
-                "actor": { "type": "string", "enum": ["agent", "user", "system"] },
+                "actor": { "type": "string", "enum": ["agent"] },
                 "locked": { "type": "boolean" },
                 "enabled": { "type": "boolean" },
                 "tags": {
@@ -1328,7 +1361,7 @@ pub fn tool_definitions() -> Value {
     });
     let unpin_context = json!({
         "name": "unpin_context",
-        "description": "Remove a persistent global or thread pinned context entry by key, enforcing lock rules for agent actors.",
+        "description": "Remove a persistent global or thread pinned context entry by key. Executes with 'agent' actor privileges and enforces lock rules.",
         "inputSchema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1338,7 +1371,7 @@ pub fn tool_definitions() -> Value {
                 "key": { "type": "string", "minLength": 1, "maxLength": 128 },
                 "scope": { "type": "string", "enum": ["global", "thread"] },
                 "thread_id": { "type": "string" },
-                "actor": { "type": "string", "enum": ["agent", "user", "system"] },
+                "actor": { "type": "string", "enum": ["agent"] },
                 "state_dir": { "type": "string" }
             }
         }

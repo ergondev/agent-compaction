@@ -384,9 +384,60 @@ pub fn read_pinned_file_bounded(path: &Path, max_bytes: usize) -> Option<(String
     Some((text, truncated))
 }
 
+fn resolve_confined_source_file(path_str: &str, allowed_roots: &[PathBuf]) -> Option<PathBuf> {
+    if allowed_roots.is_empty() {
+        return None;
+    }
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let canon = fs::canonicalize(trimmed).ok()?;
+    if !canon.is_file() {
+        return None;
+    }
+    if allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+fn canonicalize_allowed_roots(allowed_roots: &[PathBuf]) -> Vec<PathBuf> {
+    allowed_roots
+        .iter()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
 /// Resolves a [`PinnedContextEntry`] into a [`ResolvedPinnedEntry`] by loading `source_path`
 /// (when present) and combining it cleanly with inline `content`.
 pub fn resolve_entry(entry: &PinnedContextEntry) -> ResolvedPinnedEntry {
+    resolve_entry_inner(entry, None)
+}
+
+/// Resolves a [`PinnedContextEntry`] while confining any `source_path` read strictly to
+/// canonicalized directories inside `allowed_roots`. Entries pointing outside `allowed_roots`
+/// (or when `allowed_roots` is empty) are never read from disk and report `source_missing: true`.
+pub fn resolve_entry_confined(
+    entry: &PinnedContextEntry,
+    allowed_roots: &[PathBuf],
+) -> ResolvedPinnedEntry {
+    let canon_roots = canonicalize_allowed_roots(allowed_roots);
+    resolve_entry_inner(entry, Some(&canon_roots))
+}
+
+fn resolve_entry_inner(
+    entry: &PinnedContextEntry,
+    canonical_allowed_roots: Option<&[PathBuf]>,
+) -> ResolvedPinnedEntry {
     let inline = entry
         .content
         .as_deref()
@@ -394,6 +445,7 @@ pub fn resolve_entry(entry: &PinnedContextEntry) -> ResolvedPinnedEntry {
         .filter(|s| !s.is_empty());
 
     let mut source_missing = false;
+    let mut source_refused = false;
     let mut truncated = false;
     let file_text = match entry
         .source_path
@@ -402,15 +454,29 @@ pub fn resolve_entry(entry: &PinnedContextEntry) -> ResolvedPinnedEntry {
         .filter(|s| !s.is_empty())
     {
         Some(path_str) => {
-            match read_pinned_file_bounded(Path::new(path_str), MAX_PINNED_FILE_BYTES) {
-                Some((text, was_truncated)) => {
-                    truncated = was_truncated;
-                    Some(text)
-                }
-                None => {
-                    source_missing = true;
-                    None
-                }
+            let readable_path = match canonical_allowed_roots {
+                Some(roots) => match resolve_confined_source_file(path_str, roots) {
+                    Some(canon) => Some(canon),
+                    None => {
+                        source_missing = true;
+                        source_refused = true;
+                        None
+                    }
+                },
+                None => Some(PathBuf::from(path_str)),
+            };
+            match readable_path {
+                Some(path) => match read_pinned_file_bounded(&path, MAX_PINNED_FILE_BYTES) {
+                    Some((text, was_truncated)) => {
+                        truncated = was_truncated;
+                        Some(text)
+                    }
+                    None => {
+                        source_missing = true;
+                        None
+                    }
+                },
+                None => None,
             }
         }
         None => None,
@@ -427,7 +493,10 @@ pub fn resolve_entry(entry: &PinnedContextEntry) -> ResolvedPinnedEntry {
         (Some(c), None) => c.to_owned(),
         (None, Some(f)) => f.to_owned(),
         (None, None) => {
-            if source_missing {
+            if source_refused {
+                "Pinned context source file refused: path is outside configured --context-dir roots"
+                    .to_owned()
+            } else if source_missing {
                 let p = entry.source_path.as_deref().unwrap_or("<unknown>");
                 format!("Pinned context source file missing: {p}")
             } else {
@@ -599,9 +668,6 @@ impl PinnedContextStore {
                     scope: input.scope.as_str().to_owned(),
                     key,
                 });
-            }
-            if existing.locked && input.actor.can_modify_locked() && !input.force && !input.locked {
-                // Non-agent actors may update locked entries freely; unlocking requires explicit flag or force.
             }
             let updated = PinnedContextEntry {
                 key: key.clone(),
@@ -867,6 +933,27 @@ impl PinnedContextStore {
         thread_id: Option<&str>,
         mode_filter: Option<PinnedContextInjectMode>,
     ) -> Result<Vec<ResolvedPinnedEntry>, PinnedContextError> {
+        self.effective_entries_with_roots(thread_id, mode_filter, None)
+    }
+
+    /// Like [`Self::effective_entries`], but confines any `source_path` disk reads strictly to
+    /// canonicalized directories inside `allowed_roots`.
+    pub fn effective_entries_confined(
+        &self,
+        thread_id: Option<&str>,
+        mode_filter: Option<PinnedContextInjectMode>,
+        allowed_roots: &[PathBuf],
+    ) -> Result<Vec<ResolvedPinnedEntry>, PinnedContextError> {
+        let canon = canonicalize_allowed_roots(allowed_roots);
+        self.effective_entries_with_roots(thread_id, mode_filter, Some(&canon))
+    }
+
+    fn effective_entries_with_roots(
+        &self,
+        thread_id: Option<&str>,
+        mode_filter: Option<PinnedContextInjectMode>,
+        canonical_allowed_roots: Option<&[PathBuf]>,
+    ) -> Result<Vec<ResolvedPinnedEntry>, PinnedContextError> {
         let all_enabled = self.list(thread_id, None, false)?;
         let mut by_key: BTreeMap<String, PinnedContextEntry> = BTreeMap::new();
         // Insert Global first so Thread entries with the same key override cleanly.
@@ -888,7 +975,10 @@ impl PinnedContextStore {
             .filter(|e| mode_filter.is_none_or(|m| e.inject_mode == m))
             .collect();
         sort_entries(&mut entries);
-        Ok(entries.iter().map(resolve_entry).collect())
+        Ok(entries
+            .iter()
+            .map(|e| resolve_entry_inner(e, canonical_allowed_roots))
+            .collect())
     }
 
     /// Builds the structured `pinned-context/v1` snapshot including `ui_component` payload.
@@ -897,12 +987,36 @@ impl PinnedContextStore {
         thread_id: Option<&str>,
         include_disabled: bool,
     ) -> Result<PinnedContextSnapshot, PinnedContextError> {
+        self.snapshot_with_roots(thread_id, include_disabled, None)
+    }
+
+    /// Like [`Self::snapshot`], but confines any `source_path` disk reads strictly to
+    /// canonicalized directories inside `allowed_roots`.
+    pub fn snapshot_confined(
+        &self,
+        thread_id: Option<&str>,
+        include_disabled: bool,
+        allowed_roots: &[PathBuf],
+    ) -> Result<PinnedContextSnapshot, PinnedContextError> {
+        let canon = canonicalize_allowed_roots(allowed_roots);
+        self.snapshot_with_roots(thread_id, include_disabled, Some(&canon))
+    }
+
+    fn snapshot_with_roots(
+        &self,
+        thread_id: Option<&str>,
+        include_disabled: bool,
+        canonical_allowed_roots: Option<&[PathBuf]>,
+    ) -> Result<PinnedContextSnapshot, PinnedContextError> {
         let normalized_thread_id = thread_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let raw_entries = self.list(normalized_thread_id.as_deref(), None, include_disabled)?;
-        let resolved: Vec<ResolvedPinnedEntry> = raw_entries.iter().map(resolve_entry).collect();
+        let resolved: Vec<ResolvedPinnedEntry> = raw_entries
+            .iter()
+            .map(|e| resolve_entry_inner(e, canonical_allowed_roots))
+            .collect();
 
         let total_entries = resolved.len();
         let enabled_entries = resolved.iter().filter(|r| r.entry.enabled).count();
@@ -1092,8 +1206,69 @@ fn message_text_segments(msg: &Value) -> Vec<String> {
     out
 }
 
-/// Returns the `(scope, key)` tag(s) carried by a message, if it represents pinned context.
+fn message_has_tool_blocks(msg: &Value) -> bool {
+    if msg
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty())
+    {
+        return true;
+    }
+    if let Some(msg_type) = msg.get("type").and_then(Value::as_str)
+        && matches!(
+            msg_type,
+            "function_call" | "function_call_output" | "tool_use" | "tool_result"
+        )
+    {
+        return true;
+    }
+    if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+        for block in blocks {
+            if let Some(block_type) = block.get("type").and_then(Value::as_str)
+                && matches!(
+                    block_type,
+                    "tool_use"
+                        | "tool_result"
+                        | "tool_call"
+                        | "function_call"
+                        | "function_response"
+                )
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(parts) = msg.get("parts").and_then(Value::as_array) {
+        for part in parts {
+            if part.get("functionCall").is_some() || part.get("functionResponse").is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_supersedeable_pinned_message(msg: &Value) -> bool {
+    if message_has_tool_blocks(msg) {
+        return false;
+    }
+    let has_pinned_meta = msg
+        .get("metadata")
+        .and_then(Value::as_object)
+        .and_then(|meta| meta.get("pinned_context"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let is_system = msg.get("role").and_then(Value::as_str) == Some("system");
+    has_pinned_meta || is_system
+}
+
+/// Returns the `(scope, key)` tag(s) carried by a message, if it is a supersedeable
+/// pinned-context message (`metadata.pinned_context == true`, or `role == "system"` with no
+/// tool call/result blocks). Prose or tool messages quoting `<pinned_context ...>` are ignored.
 pub fn extract_message_pinned_keys(msg: &Value) -> Vec<(String, String)> {
+    if !is_supersedeable_pinned_message(msg) {
+        return Vec::new();
+    }
     let mut keys = Vec::new();
     if let Some(meta) = msg.get("metadata").and_then(Value::as_object)
         && meta.get("pinned_context").and_then(Value::as_bool) == Some(true)
@@ -1790,6 +1965,103 @@ mod tests {
         let text = out[1]["content"].as_str().unwrap();
         assert!(text.contains("version=\"2\""));
         assert!(text.contains("Always delegate workers."));
+    }
+
+    #[test]
+    fn inject_and_protect_never_supersedes_user_assistant_or_tool_messages() {
+        let entry = ResolvedPinnedEntry {
+            entry: PinnedContextEntry {
+                key: "role/orchestrator".to_owned(),
+                scope: PinnedContextScope::Thread,
+                thread_id: Some("t-safe".to_owned()),
+                kind: PinnedContextKind::Directive,
+                title: None,
+                content: Some("Updated orchestrator directive.".to_owned()),
+                source_path: None,
+                inject_mode: PinnedContextInjectMode::EveryTurn,
+                priority: 10,
+                actor: PinnedContextActor::User,
+                locked: false,
+                enabled: true,
+                tags: Vec::new(),
+                version: 2,
+                created_at: "2026-01-01T00:00:00Z".to_owned(),
+                updated_at: "2026-01-01T00:00:00Z".to_owned(),
+            },
+            resolved_text: "Updated orchestrator directive.".to_owned(),
+            estimated_tokens: 4,
+            source_missing: false,
+            truncated: false,
+        };
+
+        let quoted = "<pinned_context scope=\"thread\" key=\"role/orchestrator\" kind=\"directive\" version=\"1\">\nQuoted example.\n</pinned_context>";
+        let messages = vec![
+            json!({
+                "role": "system",
+                "content": "<pinned_context scope=\"thread\" key=\"role/orchestrator\" kind=\"directive\" version=\"1\">\nReal old system pin.\n</pinned_context>"
+            }),
+            json!({
+                "role": "user",
+                "content": format!("Please explain {quoted}")
+            }),
+            json!({
+                "role": "assistant",
+                "content": format!("Here is a literal quote: {quoted}")
+            }),
+            json!({
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": quoted
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "read_file",
+                        "input": {"path": "README.md"}
+                    }
+                ],
+                "metadata": {
+                    "pinned_context": true,
+                    "scope": "thread",
+                    "key": "role/orchestrator"
+                }
+            }),
+            json!({
+                "role": "system",
+                "content": "<pinned_context scope=\"thread\" key=\"role/orchestrator\" kind=\"directive\" version=\"1\">\nReal newer system pin.\n</pinned_context>"
+            }),
+        ];
+
+        let (out, protected) = inject_and_protect_pinned_context(&messages, &[entry]);
+        // First real system pin dropped (superseded by last system pin); user, assistant, and tool_use preserved untouched.
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0]["role"], "user");
+        assert!(
+            out[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Quoted example.")
+        );
+        assert_eq!(out[1]["role"], "assistant");
+        assert!(
+            out[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Here is a literal quote:")
+        );
+        assert_eq!(out[2]["role"], "assistant");
+        assert_eq!(out[2]["content"][1]["type"], "tool_use");
+        // Final real system pin updated in-place and protected.
+        assert_eq!(out[3]["role"], "system");
+        assert!(
+            out[3]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Updated orchestrator directive.")
+        );
+        assert_eq!(protected, BTreeSet::from([3]));
     }
 
     #[test]

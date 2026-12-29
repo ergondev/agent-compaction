@@ -327,27 +327,46 @@ fn mcp_pinned_context_tools_enforce_confinement_and_lock_rules() {
             .contains("..")
     );
 
-    // Pin locked entry from confined --context-dir as user.
-    let pin_resp = call_mcp_stdio(
-        &server,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "pin_context",
-                "arguments": {
-                    "key": "global.md",
-                    "scope": "global",
-                    "source_path": allowed_file.display().to_string(),
-                    "actor": "user",
-                    "locked": true,
-                    "priority": 100
+    // Seed a locked entry directly via the store (user actor), as MCP enforces agent actor.
+    let store = PinnedContextStore::new(&state_dir);
+    store
+        .upsert(PinnedContextUpsert {
+            key: "global.md".to_owned(),
+            scope: PinnedContextScope::Global,
+            source_path: Some(allowed_file.display().to_string()),
+            priority: 100,
+            actor: PinnedContextActor::User,
+            locked: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // MCP caller claiming actor="user" or actor="system" is rejected on pin_context.
+    for claimed in ["user", "system"] {
+        let spoof_pin = call_mcp_stdio(
+            &server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "pin_context",
+                    "arguments": {
+                        "key": "global.md",
+                        "scope": "global",
+                        "content": "Spoofed",
+                        "actor": claimed
+                    }
                 }
-            }
-        }),
-    );
-    assert_eq!(pin_resp["result"]["isError"], false);
+            }),
+        );
+        assert_eq!(spoof_pin["result"]["isError"], true);
+        let msg = spoof_pin["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            msg.contains("agent"),
+            "expected agent privilege error for actor={claimed}, got: {msg}"
+        );
+    }
 
     // Agent overwrite of locked entry fails.
     let agent_overwrite = call_mcp_stdio(
@@ -410,7 +429,7 @@ fn mcp_pinned_context_tools_enforce_confinement_and_lock_rules() {
     assert_eq!(sc["ui_component"]["component"], PINNED_CONTEXT_UI_COMPONENT);
     assert!(sc["rendered_text"].as_str().unwrap().contains("global.md"));
 
-    // Agent unpin of locked entry fails; user unpin succeeds.
+    // Agent unpin of locked entry fails; claiming actor="user" or "system" is rejected.
     let agent_unpin = call_mcp_stdio(
         &server,
         json!({
@@ -429,24 +448,146 @@ fn mcp_pinned_context_tools_enforce_confinement_and_lock_rules() {
     );
     assert_eq!(agent_unpin["result"]["isError"], true);
 
-    let user_unpin = call_mcp_stdio(
+    for claimed in ["user", "system"] {
+        let spoof_unpin = call_mcp_stdio(
+            &server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "unpin_context",
+                    "arguments": {
+                        "key": "global.md",
+                        "scope": "global",
+                        "actor": claimed
+                    }
+                }
+            }),
+        );
+        assert_eq!(spoof_unpin["result"]["isError"], true);
+        let msg = spoof_unpin["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            msg.contains("agent"),
+            "expected agent privilege error for actor={claimed}, got: {msg}"
+        );
+    }
+
+    // Store-level user unpin still succeeds.
+    assert!(
+        store
+            .remove(
+                PinnedContextScope::Global,
+                None,
+                "global.md",
+                PinnedContextActor::User,
+            )
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn mcp_rejects_state_dir_in_context_dir_and_refuses_unconfined_source_paths() {
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let ctx_dir = dir.path().join("context");
+    let outside_dir = dir.path().join("outside");
+    let ctx_sub = ctx_dir.join("substate");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&ctx_sub).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    let secret_marker = "TOP_SECRET_OUTSIDE_TOKEN_9f8e7d";
+    let outside_file = outside_dir.join("secret.txt");
+    fs::write(&outside_file, secret_marker).unwrap();
+
+    // Seed a pre-existing CLI entry whose source_path points outside --context-dir.
+    let store = PinnedContextStore::new(&state_dir);
+    store
+        .upsert(PinnedContextUpsert {
+            key: "cli.leak".to_owned(),
+            scope: PinnedContextScope::Global,
+            source_path: Some(outside_file.display().to_string()),
+            actor: PinnedContextActor::User,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let server = McpServer::new(McpServerConfig {
+        default_profile: None,
+        budget_tier: None,
+        hooks_dirs: Vec::new(),
+        skills_dirs: Vec::new(),
+        context_dirs: vec![ctx_dir.clone()],
+        state_dir: Some(state_dir.clone()),
+    });
+
+    // (a) Caller-supplied state_dir pointing inside --context-dir (outside --state-dir) is rejected.
+    let bad_state = call_mcp_stdio(
         &server,
         json!({
             "jsonrpc": "2.0",
-            "id": 8,
+            "id": 10,
             "method": "tools/call",
             "params": {
-                "name": "unpin_context",
+                "name": "list_pinned_context",
                 "arguments": {
-                    "key": "global.md",
-                    "scope": "global",
-                    "actor": "user"
+                    "state_dir": ctx_sub.display().to_string()
                 }
             }
         }),
     );
-    assert_eq!(user_unpin["result"]["isError"], false);
-    assert_eq!(user_unpin["result"]["structuredContent"]["removed"], true);
+    assert_eq!(bad_state["result"]["isError"], true);
+    let err_text = bad_state["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        err_text.contains("--state-dir"),
+        "expected --state-dir confinement error, got: {err_text}"
+    );
+
+    // (b) show_pinned_context must NOT leak outside file contents.
+    let show_resp = call_mcp_stdio(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "show_pinned_context",
+                "arguments": { "include_rendered": true }
+            }
+        }),
+    );
+    assert_eq!(show_resp["result"]["isError"], false);
+    let show_raw = serde_json::to_string(&show_resp).unwrap();
+    assert!(!show_raw.contains(secret_marker));
+    let entry_sc = &show_resp["result"]["structuredContent"]["entries"][0];
+    assert_eq!(entry_sc["source_missing"], true);
+
+    // (c) compact_messages must NOT leak outside file contents either.
+    let compact_resp = call_mcp_stdio(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "compact_messages",
+                "arguments": {
+                    "messages": [
+                        {"role": "user", "content": "hello"},
+                        {"role": "assistant", "content": "world"}
+                    ],
+                    "target_tokens": 500
+                }
+            }
+        }),
+    );
+    assert_eq!(compact_resp["result"]["isError"], false);
+    let compact_raw = serde_json::to_string(&compact_resp).unwrap();
+    assert!(!compact_raw.contains(secret_marker));
 }
 
 #[test]

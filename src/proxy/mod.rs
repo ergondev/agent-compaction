@@ -762,26 +762,29 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
     let mut sent_prompt_tokens: u64 = 0;
 
     if let Some(ctx) = wire_ctx.as_mut() {
-        // 0c. Inject active EveryTurn pinned context entries (in-place update/dedup).
-        if !ctx.pinned_every_turn.is_empty() {
-            let resolved: Vec<_> = ctx
-                .pinned_every_turn
-                .iter()
-                .map(crate::pinned_context::resolve_entry)
-                .collect();
-            let (updated_msgs, _protected) =
-                inject_and_protect_pinned_context(&ctx.working_messages, &resolved);
-            ctx.working_messages = updated_msgs;
-            let adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
-            if let Ok(encoded) =
-                adapter.encode_payload(ctx.envelope.clone(), ctx.working_messages.clone())
-                && let Ok(bytes) = serde_json::to_vec(&encoded)
-            {
-                forward_body = bytes;
-            }
-        }
-
         if mode == ProxyMode::Proactive {
+            // 0c. Inject active EveryTurn pinned context entries (in-place update/dedup).
+            // Gated to Proactive so OverflowOnly normal turns remain byte-for-byte untouched
+            // and preserve provider prompt caches; OverflowOnly overflow recovery still injects
+            // `ctx.pinned_all_effective`.
+            if !ctx.pinned_every_turn.is_empty() {
+                let resolved: Vec<_> = ctx
+                    .pinned_every_turn
+                    .iter()
+                    .map(crate::pinned_context::resolve_entry)
+                    .collect();
+                let (updated_msgs, _protected) =
+                    inject_and_protect_pinned_context(&ctx.working_messages, &resolved);
+                ctx.working_messages = updated_msgs;
+                let adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
+                if let Ok(encoded) =
+                    adapter.encode_payload(ctx.envelope.clone(), ctx.working_messages.clone())
+                    && let Ok(bytes) = serde_json::to_vec(&encoded)
+                {
+                    forward_body = bytes;
+                }
+            }
+
             // 1. Prefix-cache splicing before checking threshold.
             let spliced_opt = {
                 let cache = state.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());

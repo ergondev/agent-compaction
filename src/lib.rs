@@ -40,7 +40,8 @@ pub use pinned_context::{
     PinnedContextUiPayload, PinnedContextUpsert, ResolvedPinnedEntry, SlashCommand,
     build_pinned_context_message, extract_message_pinned_keys, find_all_pinned_context_tags,
     inject_and_protect_pinned_context, is_pinned_context_message, parse_slash_command,
-    read_pinned_file_bounded, render_snapshot_text, resolve_entry, validate_pinned_key,
+    read_pinned_file_bounded, render_snapshot_text, resolve_entry, resolve_entry_confined,
+    validate_pinned_key,
 };
 pub use profiles::{CompactionLevel, CompactionProfile, ReasoningPolicy};
 pub use scoring::{

@@ -322,6 +322,10 @@ pub struct CompactArgs {
     #[arg(long = "skill")]
     pub skills: Vec<String>,
 
+    /// Directory for persisted pinned context and session state (or `$AGENT_COMPACTION_STATE_DIR`).
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+
     /// Include compaction statistics alongside the compacted payload in the JSON output.
     #[arg(long)]
     pub stats: bool,
@@ -901,6 +905,16 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
     let trigger = args.trigger;
     let provider = args.provider;
 
+    let pinned_context = StateStore::resolve(args.state_dir, discovery_cfg.config_dir.as_deref())
+        .map(|store| {
+            let pin_store = PinnedContextStore::from_state_store(&store);
+            pin_store
+                .effective_entries(Some(session_id.as_str()), None)
+                .map(|resolved| resolved.into_iter().map(|r| r.entry).collect())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+
     let result = engine.compact(CompactionRequest {
         compaction_id: None,
         session_id: session_id.clone(),
@@ -921,7 +935,7 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
         active_skills,
         rehydrate_budget_tokens: args.rehydrate_budget_tokens,
         profile,
-        pinned_context: Vec::new(),
+        pinned_context,
         messages: decoded.messages,
     });
 
