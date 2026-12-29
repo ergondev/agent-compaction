@@ -23,6 +23,10 @@ use crate::engine::{
     CompactionStrategy, DeterministicOverflowFallback, StrategyOutput,
 };
 use crate::hooks::{CompactionTrigger, HookDiscoveryConfig, HookRunner, ProviderKind, SkillRef};
+use crate::pinned_context::{
+    PinnedContextEntry, PinnedContextInjectMode, PinnedContextStore,
+    inject_and_protect_pinned_context,
+};
 use crate::profiles::CompactionProfile;
 use crate::reload::StateStore;
 use crate::scoring::{SalienceCompactionStrategy, ScorerConfig};
@@ -696,6 +700,8 @@ struct ParsedWireContext {
     original_messages: Vec<Value>,
     working_messages: Vec<Value>,
     active_skills: Vec<SkillRef>,
+    pinned_every_turn: Vec<PinnedContextEntry>,
+    pinned_all_effective: Vec<PinnedContextEntry>,
 }
 
 fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
@@ -756,6 +762,25 @@ fn handle_connection(mut client: TcpStream, state: Arc<ProxyState>) {
     let mut sent_prompt_tokens: u64 = 0;
 
     if let Some(ctx) = wire_ctx.as_mut() {
+        // 0c. Inject active EveryTurn pinned context entries (in-place update/dedup).
+        if !ctx.pinned_every_turn.is_empty() {
+            let resolved: Vec<_> = ctx
+                .pinned_every_turn
+                .iter()
+                .map(crate::pinned_context::resolve_entry)
+                .collect();
+            let (updated_msgs, _protected) =
+                inject_and_protect_pinned_context(&ctx.working_messages, &resolved);
+            ctx.working_messages = updated_msgs;
+            let adapter = resolve_adapter(ctx.format, ctx.provider, &ctx.envelope);
+            if let Ok(encoded) =
+                adapter.encode_payload(ctx.envelope.clone(), ctx.working_messages.clone())
+                && let Ok(bytes) = serde_json::to_vec(&encoded)
+            {
+                forward_body = bytes;
+            }
+        }
+
         if mode == ProxyMode::Proactive {
             // 1. Prefix-cache splicing before checking threshold.
             let spliced_opt = {
@@ -1253,12 +1278,23 @@ fn inspect_wire_request(req: &http::HttpRequest, state: &ProxyState) -> Option<P
     let decoded = adapter.decode_payload(json).ok()?;
 
     let mut active_skills = state.config.active_skills.clone();
-    if let Some(store) = &state.config.state_store
-        && let Ok(persisted) = store.list_skills(&session_id)
-    {
-        for skill in persisted {
-            if !active_skills.iter().any(|s| s.name == skill.name) {
-                active_skills.push(skill);
+    let mut pinned_every_turn = Vec::new();
+    let mut pinned_all_effective = Vec::new();
+    if let Some(store) = &state.config.state_store {
+        if let Ok(persisted) = store.list_skills(&session_id) {
+            for skill in persisted {
+                if !active_skills.iter().any(|s| s.name == skill.name) {
+                    active_skills.push(skill);
+                }
+            }
+        }
+        let pin_store = PinnedContextStore::from_state_store(store);
+        if let Ok(resolved) = pin_store.effective_entries(Some(&session_id), None) {
+            for r in resolved {
+                if r.entry.inject_mode == PinnedContextInjectMode::EveryTurn {
+                    pinned_every_turn.push(r.entry.clone());
+                }
+                pinned_all_effective.push(r.entry);
             }
         }
     }
@@ -1274,6 +1310,8 @@ fn inspect_wire_request(req: &http::HttpRequest, state: &ProxyState) -> Option<P
         original_messages: decoded.messages,
         working_messages,
         active_skills,
+        pinned_every_turn,
+        pinned_all_effective,
     })
 }
 
@@ -1388,6 +1426,7 @@ fn run_deterministic_fallback_sync(
         active_skills: ctx.active_skills.clone(),
         rehydrate_budget_tokens: state.config.rehydrate_budget_tokens,
         profile: state.config.profile.clone(),
+        pinned_context: ctx.pinned_all_effective.clone(),
         messages: ctx.working_messages.clone(),
     };
     let runner = HookRunner::from_config(&HookDiscoveryConfig::disabled());
@@ -1442,6 +1481,7 @@ fn run_compaction_bounded(
         active_skills: ctx.active_skills.clone(),
         rehydrate_budget_tokens: state.config.rehydrate_budget_tokens,
         profile: state.config.profile.clone(),
+        pinned_context: ctx.pinned_all_effective.clone(),
         messages: ctx.working_messages.clone(),
     };
 

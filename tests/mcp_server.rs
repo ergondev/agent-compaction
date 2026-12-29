@@ -135,7 +135,7 @@ fn mcp_handshake_tools_list_and_all_five_tools() {
     let ping = client.request(2, "ping", json!({}));
     assert_eq!(ping["result"], json!({}));
 
-    // 2. tools/list verifies all 5 tools and Draft 2020-12 inputSchema.
+    // 2. tools/list verifies all 9 tools and Draft 2020-12 inputSchema.
     let list = client.request(3, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools array");
     let names: Vec<&str> = tools
@@ -150,6 +150,10 @@ fn mcp_handshake_tools_list_and_all_five_tools() {
             "list_profiles",
             "inspect_hooks",
             "rehydrate_skills",
+            "pin_context",
+            "unpin_context",
+            "list_pinned_context",
+            "show_pinned_context",
         ]
     );
     for tool in tools {

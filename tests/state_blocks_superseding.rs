@@ -41,6 +41,7 @@ fn make_request(
         active_skills,
         rehydrate_budget_tokens: None,
         profile,
+        pinned_context: Vec::new(),
         messages,
     }
 }

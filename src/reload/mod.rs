@@ -11,6 +11,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::hooks::{PostCompactOutput, RehydrateBlock, SkillRef, default_config_dir};
+use crate::pinned_context::{PinnedContextStore, ResolvedPinnedEntry};
 use crate::skills::estimate_tokens_str;
 use crate::state_blocks::LiveStateEntry;
 use crate::telemetry::current_utc_rfc3339;
@@ -434,16 +435,57 @@ pub fn build_reload_output(
     build_reload_output_with_live_state(skills, state_context, None, budget_tokens)
 }
 
-/// Formats reload blocks including optional `STATE_CONTEXT` and persisted `## Live State` snapshots.
+/// Formats reload blocks including optional `STATE_CONTEXT`, persisted `## Live State` snapshots,
+/// and active pinned context entries.
 pub fn build_reload_output_with_live_state(
     skills: &[SkillRef],
     state_context: Option<&Value>,
     live_state: Option<&BTreeMap<String, LiveStateEntry>>,
     budget_tokens: Option<u64>,
 ) -> PostCompactOutput {
+    build_reload_output_with_pinned(skills, state_context, live_state, &[], budget_tokens)
+}
+
+/// Formats reload blocks including optional `STATE_CONTEXT`, persisted `## Live State` snapshots,
+/// and active `<pinned_context ...>` blocks.
+pub fn build_reload_output_with_pinned(
+    skills: &[SkillRef],
+    state_context: Option<&Value>,
+    live_state: Option<&BTreeMap<String, LiveStateEntry>>,
+    pinned_entries: &[ResolvedPinnedEntry],
+    budget_tokens: Option<u64>,
+) -> PostCompactOutput {
     let mut remaining = budget_tokens;
     let mut rehydrate_blocks = Vec::new();
     let mut reload_skills = Vec::new();
+
+    // Include active pinned context blocks first (highest priority survival across compaction).
+    for resolved in pinned_entries {
+        if !resolved.entry.enabled {
+            continue;
+        }
+        let formatted = PinnedContextStore::render_block(resolved);
+        let cost = estimate_tokens_str(&formatted);
+        let fits = match remaining {
+            Some(budget) if cost <= budget => {
+                remaining = Some(budget - cost);
+                true
+            }
+            Some(_) => false,
+            None => true,
+        };
+        if fits {
+            rehydrate_blocks.push(RehydrateBlock {
+                id: format!(
+                    "pinned-context:{}:{}",
+                    resolved.entry.scope.as_str(),
+                    resolved.entry.key
+                ),
+                role: "system".to_owned(),
+                text: formatted,
+            });
+        }
+    }
 
     // Include STATE_CONTEXT first when present and within budget.
     if let Some(ctx) = state_context

@@ -5,6 +5,7 @@ pub mod engine;
 pub mod facade;
 pub mod hooks;
 pub mod mcp;
+pub mod pinned_context;
 pub mod pre_compact;
 pub mod profiles;
 pub mod proxy;
@@ -30,6 +31,17 @@ pub use hooks::{
     PreEvictReport, ProviderKind, RehydrateBlock, SkillRef,
 };
 pub use mcp::{DEFAULT_MCP_PROTOCOL_VERSION, McpServer, McpServerConfig};
+pub use pinned_context::{
+    MAX_PINNED_FILE_BYTES, MAX_PINNED_KEY_LEN, PINNED_CONTEXT_EVENT_SCHEMA_VERSION_V1,
+    PINNED_CONTEXT_SCHEMA_VERSION_V1, PINNED_CONTEXT_UI_ACTIONS, PINNED_CONTEXT_UI_COMPONENT,
+    PINNED_CONTEXT_UI_VERSION, PinnedContextActor, PinnedContextEntry, PinnedContextError,
+    PinnedContextEvent, PinnedContextEventKind, PinnedContextInjectMode, PinnedContextKind,
+    PinnedContextScope, PinnedContextSnapshot, PinnedContextStore, PinnedContextUiItem,
+    PinnedContextUiPayload, PinnedContextUpsert, ResolvedPinnedEntry, SlashCommand,
+    build_pinned_context_message, extract_message_pinned_keys, find_all_pinned_context_tags,
+    inject_and_protect_pinned_context, is_pinned_context_message, parse_slash_command,
+    read_pinned_file_bounded, render_snapshot_text, resolve_entry, validate_pinned_key,
+};
 pub use profiles::{CompactionLevel, CompactionProfile, ReasoningPolicy};
 pub use scoring::{
     ChainedSalienceScorer, DEFAULT_SCORER_TIMEOUT_MS, FnScoreCache, GatewayScorer,

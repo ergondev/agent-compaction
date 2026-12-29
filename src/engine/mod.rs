@@ -16,6 +16,9 @@ use crate::hooks::{
     PostCompactReport, PreCompactInput, PreCompactReport, PreEvictInput, PreEvictReport,
     ProviderKind, RehydrateBlock, SkillRef, extract_evicted_content_preview,
 };
+use crate::pinned_context::{
+    PinnedContextEntry, inject_and_protect_pinned_context, is_pinned_context_message, resolve_entry,
+};
 use crate::profiles::CompactionProfile;
 use crate::scoring::{
     SalienceCompactionStrategy, apply_profile_prescore_transform, compact_deterministic_overflow,
@@ -351,6 +354,8 @@ pub struct CompactionRequest {
     pub rehydrate_budget_tokens: Option<u64>,
     #[serde(default)]
     pub profile: Option<CompactionProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_context: Vec<PinnedContextEntry>,
     #[serde(default)]
     pub messages: Vec<Value>,
 }
@@ -512,15 +517,30 @@ impl CompactionEngine {
                 None,
             )
         } else {
+            let resolved_pins: Vec<_> = request
+                .pinned_context
+                .iter()
+                .filter(|e| e.enabled)
+                .map(resolve_entry)
+                .collect();
+            let (pinned_injected_messages, pinned_protect_indices) = if !resolved_pins.is_empty()
+                || request.messages.iter().any(is_pinned_context_message)
+            {
+                inject_and_protect_pinned_context(&request.messages, &resolved_pins)
+            } else {
+                (request.messages.clone(), BTreeSet::new())
+            };
+
             let mut protect_indices: BTreeSet<usize> =
                 pre_report.protect_indices.iter().copied().collect();
+            protect_indices.extend(pinned_protect_indices);
             let mut hook_protect_indices = protect_indices.clone();
             let mut protect_tool_use_ids: HashSet<String> =
                 pre_report.protect_tool_use_ids.iter().cloned().collect();
 
             // Unified active-skill protection (0.9.3 parity) across all passes.
             let skill_protection =
-                detect_protected_skill_spans(&request.messages, &request.active_skills);
+                detect_protected_skill_spans(&pinned_injected_messages, &request.active_skills);
             protect_indices.extend(skill_protection.protected_indices);
             protect_tool_use_ids.extend(skill_protection.protected_tool_ids);
 
@@ -543,7 +563,7 @@ impl CompactionEngine {
             let mut live_state_entries: Vec<LiveStateEntry> = Vec::new();
             let after_supersede_orig_indices: Vec<usize>;
             let after_supersede: &[Value] = if supersede_enabled {
-                let sup = supersede_keyed_state_blocks(&request.messages, &protect_indices);
+                let sup = supersede_keyed_state_blocks(&pinned_injected_messages, &protect_indices);
                 let remapped_hook: BTreeSet<usize> = sup
                     .original_indices
                     .iter()
@@ -572,8 +592,8 @@ impl CompactionEngine {
                 superseded_messages = sup.messages;
                 &superseded_messages
             } else {
-                after_supersede_orig_indices = (0..request.messages.len()).collect();
-                &request.messages
+                after_supersede_orig_indices = (0..pinned_injected_messages.len()).collect();
+                &pinned_injected_messages
             };
 
             // Apply profile pre-scoring transform (thinking/tool-trace/chatter stripping)
@@ -611,7 +631,9 @@ impl CompactionEngine {
                 protect_indices = remapped_protect;
                 protect_tool_use_ids.extend(refreshed.protected_tool_ids);
                 for (idx, msg) in transformed_messages.iter().enumerate() {
-                    if crate::scoring::is_role_contract_message(msg) {
+                    if crate::scoring::is_role_contract_message(msg)
+                        || is_pinned_context_message(msg)
+                    {
                         protect_indices.insert(idx);
                     }
                 }
@@ -697,7 +719,7 @@ impl CompactionEngine {
                         "low_salience"
                     };
                     let mut candidate_evicted = collect_candidate_evicted_items(
-                        &request.messages,
+                        &pinned_injected_messages,
                         &superseded_records,
                         &working_orig_indices,
                         &output.messages,

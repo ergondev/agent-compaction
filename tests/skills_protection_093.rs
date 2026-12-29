@@ -140,6 +140,7 @@ fn skill_spans_survive_salience_compaction_narration_folding_and_overflow_fallba
         active_skills: Vec::new(),
         rehydrate_budget_tokens: None,
         profile: None,
+        pinned_context: Vec::new(),
         messages: messages.clone(),
     });
 
@@ -184,6 +185,7 @@ fn skill_spans_survive_salience_compaction_narration_folding_and_overflow_fallba
         active_skills: Vec::new(),
         rehydrate_budget_tokens: None,
         profile: None,
+        pinned_context: Vec::new(),
         messages,
     });
     assert_eq!(fb_res.outcome, CompactionOutcome::Fallback);

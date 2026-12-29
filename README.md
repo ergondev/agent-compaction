@@ -166,6 +166,42 @@ agent-compaction reload track-stdin --format json      # JSON summary or {}
 
 To use `agent-compaction reload` directly as a drop-in hook in `<config_dir>/hooks.d/post-compact/`, wrap it in an executable script invoking `agent-compaction reload --hook-stdin --format json`.
 
+### `context`
+
+Manage persistent global and per-thread pinned context entries that survive compaction and repeated turns (deduplicated/superseded in-place via `<pinned_context ...>` markers):
+
+```bash
+# Pin a global file-backed directive (e.g. GLOBAL.md) locked against agent edits
+agent-compaction context pin \
+  --key global.rules \
+  --scope global \
+  --kind directive \
+  --file ./GLOBAL.md \
+  --priority 100 \
+  --actor user \
+  --lock \
+  --state-dir ./state
+
+# Pin a thread-scoped constraint
+agent-compaction context pin \
+  --key ui.format \
+  --scope thread \
+  --thread-id t-1 \
+  --kind constraint \
+  --mode every-turn \
+  --content "Use structured OpenUI tables for status updates." \
+  --state-dir ./state
+
+# List, inspect (json, text, or dynamic ui_component payload), and unpin
+agent-compaction context list --thread-id t-1 --state-dir ./state --format text
+agent-compaction context show --thread-id t-1 --state-dir ./state --format ui
+agent-compaction context unpin --key ui.format --scope thread --thread-id t-1 --state-dir ./state
+
+# Execute chat slash commands
+agent-compaction context slash --thread-id t-1 --state-dir ./state "/context pin delegate --kind directive -- Delegate workers in parallel"
+agent-compaction context slash --thread-id t-1 --state-dir ./state "/context show"
+```
+
 ### `hooks`
 
 Inspect discovered hooks or dry-run them with a sample `v1` payload:
@@ -185,7 +221,9 @@ agent-compaction mcp \
   --default-profile orchestrator \
   --budget-tier medium \
   --hooks-dir ~/.config/agent-compaction \
-  --skills-dir ./skills
+  --skills-dir ./skills \
+  --context-dir ./context \
+  --state-dir ./state
 ```
 
 Exposed MCP tools (see [schemas/mcp-tools.schema.json](schemas/mcp-tools.schema.json)):
@@ -197,6 +235,10 @@ Exposed MCP tools (see [schemas/mcp-tools.schema.json](schemas/mcp-tools.schema.
 | `list_profiles` | List built-in profiles (`inbox`, `orchestrator`, `worker`) and `BudgetTier` defaults (`small`, `medium`, `frontier`). |
 | `inspect_hooks` | Read-only discovery of configured `PreCompact`, `PreEvict`, and `PostCompact` hooks with schema paths and version. |
 | `rehydrate_skills` | Build deterministic post-compact skill rehydration context blocks from requested skill refs or directories. |
+| `pin_context` | Create or update a persistent global or thread pinned context entry (`source_path` confined to `--context-dir`). |
+| `unpin_context` | Remove a pinned context entry by `key` and `scope`, enforcing `locked` rules for `actor: "agent"`. |
+| `list_pinned_context` | List persisted global and/or thread pinned context entries sorted by priority desc, scope asc, key asc. |
+| `show_pinned_context` | Return the `pinned-context/v1` snapshot (see [schemas/pinned-context-v1.schema.json](schemas/pinned-context-v1.schema.json)) including the `ui_component` payload (`pinned_context_panel`). |
 
 Example session over stdio:
 

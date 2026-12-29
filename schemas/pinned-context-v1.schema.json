@@ -1,0 +1,197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergondev.org/schemas/agent-compaction/pinned-context-v1.schema.json",
+  "title": "PinnedContextV1",
+  "description": "Draft 2020-12 JSON Schema for persistent global and per-thread pinned context snapshots, entries, UI payloads, and events.",
+  "$defs": {
+    "PinnedContextScope": {
+      "type": "string",
+      "enum": ["global", "thread"]
+    },
+    "PinnedContextKind": {
+      "type": "string",
+      "enum": ["directive", "memory", "constraint", "custom"]
+    },
+    "PinnedContextInjectMode": {
+      "type": "string",
+      "enum": ["every_turn", "on_compaction"]
+    },
+    "PinnedContextActor": {
+      "type": "string",
+      "enum": ["agent", "user", "system"]
+    },
+    "PinnedContextEventKind": {
+      "type": "string",
+      "enum": ["pinned", "updated", "unpinned", "cleared", "injected"]
+    },
+    "PinnedContextEntry": {
+      "type": "object",
+      "required": [
+        "key",
+        "scope",
+        "kind",
+        "inject_mode",
+        "priority",
+        "actor",
+        "locked",
+        "enabled",
+        "version",
+        "created_at",
+        "updated_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scope": { "$ref": "#/$defs/PinnedContextScope" },
+        "thread_id": { "type": "string" },
+        "kind": { "$ref": "#/$defs/PinnedContextKind" },
+        "title": { "type": "string" },
+        "content": { "type": "string" },
+        "source_path": { "type": "string" },
+        "inject_mode": { "$ref": "#/$defs/PinnedContextInjectMode" },
+        "priority": { "type": "integer" },
+        "actor": { "$ref": "#/$defs/PinnedContextActor" },
+        "locked": { "type": "boolean" },
+        "enabled": { "type": "boolean" },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "version": { "type": "integer", "minimum": 1 },
+        "created_at": { "type": "string" },
+        "updated_at": { "type": "string" }
+      }
+    },
+    "ResolvedPinnedEntry": {
+      "type": "object",
+      "required": [
+        "entry",
+        "resolved_text",
+        "estimated_tokens",
+        "source_missing",
+        "truncated"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "entry": { "$ref": "#/$defs/PinnedContextEntry" },
+        "resolved_text": { "type": "string" },
+        "estimated_tokens": { "type": "integer", "minimum": 0 },
+        "source_missing": { "type": "boolean" },
+        "truncated": { "type": "boolean" }
+      }
+    },
+    "PinnedContextUiItem": {
+      "type": "object",
+      "required": [
+        "key",
+        "scope",
+        "kind",
+        "preview",
+        "inject_mode",
+        "priority",
+        "actor",
+        "locked",
+        "enabled",
+        "estimated_tokens",
+        "version",
+        "updated_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scope": { "$ref": "#/$defs/PinnedContextScope" },
+        "kind": { "$ref": "#/$defs/PinnedContextKind" },
+        "title": { "type": "string" },
+        "preview": { "type": "string" },
+        "inject_mode": { "$ref": "#/$defs/PinnedContextInjectMode" },
+        "priority": { "type": "integer" },
+        "actor": { "$ref": "#/$defs/PinnedContextActor" },
+        "locked": { "type": "boolean" },
+        "enabled": { "type": "boolean" },
+        "estimated_tokens": { "type": "integer", "minimum": 0 },
+        "source_path": { "type": "string" },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "version": { "type": "integer", "minimum": 1 },
+        "updated_at": { "type": "string" }
+      }
+    },
+    "PinnedContextUiPayload": {
+      "type": "object",
+      "required": ["component", "version", "summary", "actions", "items"],
+      "additionalProperties": false,
+      "properties": {
+        "component": { "const": "pinned_context_panel" },
+        "version": { "const": "1" },
+        "summary": { "type": "string" },
+        "actions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["pin", "update", "unpin", "toggle", "inspect"]
+          }
+        },
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PinnedContextUiItem" }
+        }
+      }
+    },
+    "PinnedContextSnapshot": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "generated_at",
+        "total_entries",
+        "enabled_entries",
+        "total_estimated_tokens",
+        "entries",
+        "ui_component"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": "pinned-context/v1" },
+        "thread_id": { "type": "string" },
+        "generated_at": { "type": "string" },
+        "total_entries": { "type": "integer", "minimum": 0 },
+        "enabled_entries": { "type": "integer", "minimum": 0 },
+        "total_estimated_tokens": { "type": "integer", "minimum": 0 },
+        "entries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ResolvedPinnedEntry" }
+        },
+        "ui_component": { "$ref": "#/$defs/PinnedContextUiPayload" }
+      }
+    },
+    "PinnedContextEvent": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "event",
+        "actor",
+        "scope",
+        "timestamp"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": "pinned-context-event/v1" },
+        "event": { "$ref": "#/$defs/PinnedContextEventKind" },
+        "actor": { "$ref": "#/$defs/PinnedContextActor" },
+        "scope": { "$ref": "#/$defs/PinnedContextScope" },
+        "thread_id": { "type": "string" },
+        "key": { "type": "string" },
+        "version": { "type": "integer", "minimum": 1 },
+        "timestamp": { "type": "string" },
+        "snapshot": { "$ref": "#/$defs/PinnedContextSnapshot" }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/PinnedContextSnapshot" },
+    { "$ref": "#/$defs/PinnedContextEntry" },
+    { "$ref": "#/$defs/PinnedContextUiPayload" },
+    { "$ref": "#/$defs/PinnedContextEvent" }
+  ]
+}

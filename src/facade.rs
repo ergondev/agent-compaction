@@ -12,6 +12,7 @@ use crate::hooks::{
     CompactionOutcome, CompactionTrigger, HookDiscoveryConfig, HookRunner, PostCompactCallback,
     PreEvictCallback, ProviderKind, SkillRef,
 };
+use crate::pinned_context::{PinnedContextEntry, PinnedContextStore};
 use crate::profiles::CompactionProfile;
 use crate::scoring::{
     GatewayScorerConfig, HeuristicScorer, SalienceCompactionStrategy, SalienceConfig,
@@ -55,6 +56,7 @@ pub struct CompactorBuilder {
     default_provider: ProviderKind,
     in_process_pre_evict: Vec<Arc<dyn PreEvictCallback>>,
     in_process_post_compact: Vec<Arc<dyn PostCompactCallback>>,
+    pinned_context_store: Option<PinnedContextStore>,
 }
 
 impl CompactorBuilder {
@@ -142,6 +144,13 @@ impl CompactorBuilder {
         self
     }
 
+    /// Configures a [`PinnedContextStore`] whose effective global + thread entries are merged
+    /// into every compaction request executed through this [`Compactor`].
+    pub fn with_pinned_context_store(mut self, store: PinnedContextStore) -> Self {
+        self.pinned_context_store = Some(store);
+        self
+    }
+
     /// Validates configuration and constructs a ready-to-use [`Compactor`].
     pub fn build(self) -> Result<Compactor, CompactionError> {
         if let Some(profile) = &self.profile {
@@ -194,6 +203,7 @@ impl CompactorBuilder {
             engine,
             profile: self.profile,
             profile_dir: self.profile_dir,
+            pinned_context_store: self.pinned_context_store,
         })
     }
 }
@@ -203,6 +213,7 @@ pub struct Compactor {
     engine: CompactionEngine,
     profile: Option<CompactionProfile>,
     profile_dir: Option<PathBuf>,
+    pinned_context_store: Option<PinnedContextStore>,
 }
 
 impl Compactor {
@@ -261,6 +272,23 @@ impl Compactor {
         {
             request.profile = Some(profile.clone());
         }
+        if let Some(store) = &self.pinned_context_store {
+            let tid = request
+                .thread_id
+                .as_deref()
+                .or(Some(request.session_id.as_str()));
+            if let Ok(resolved) = store.effective_entries(tid, None) {
+                for r in resolved {
+                    if !request
+                        .pinned_context
+                        .iter()
+                        .any(|e| e.scope == r.entry.scope && e.key == r.entry.key)
+                    {
+                        request.pinned_context.push(r.entry);
+                    }
+                }
+            }
+        }
         let result = self.engine.compact(request);
         if result.outcome == CompactionOutcome::Error {
             return Err(CompactionError::StrategyFailed(
@@ -303,6 +331,7 @@ pub struct CompactionRequestBuilder {
     active_skills: Vec<SkillRef>,
     rehydrate_budget_tokens: Option<u64>,
     profile: Option<CompactionProfile>,
+    pinned_context: Vec<PinnedContextEntry>,
     messages: Vec<Value>,
     state_key_override: Option<String>,
 }
@@ -327,6 +356,7 @@ impl Default for CompactionRequestBuilder {
             active_skills: Vec::new(),
             rehydrate_budget_tokens: None,
             profile: None,
+            pinned_context: Vec::new(),
             messages: Vec::new(),
             state_key_override: None,
         }
@@ -435,6 +465,11 @@ impl CompactionRequestBuilder {
         self
     }
 
+    pub fn pinned_context(mut self, pinned_context: Vec<PinnedContextEntry>) -> Self {
+        self.pinned_context = pinned_context;
+        self
+    }
+
     /// Stamps `metadata.state_key` onto the latest message when `messages` is non-empty and the
     /// key passes [`normalize_state_key`].
     pub fn state_key_override(mut self, state_key: impl Into<String>) -> Self {
@@ -475,6 +510,7 @@ impl CompactionRequestBuilder {
             active_skills: self.active_skills,
             rehydrate_budget_tokens: self.rehydrate_budget_tokens,
             profile: self.profile,
+            pinned_context: self.pinned_context,
             messages: self.messages,
         }
     }
