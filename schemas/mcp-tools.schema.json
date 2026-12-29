@@ -231,6 +231,64 @@
         "reload_skills": { "type": "array", "items": { "type": "object" } },
         "discovered_count": { "type": "integer", "minimum": 0 }
       }
+    },
+    "pinContextInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "scope"],
+      "properties": {
+        "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scope": { "type": "string", "enum": ["global", "thread"] },
+        "thread_id": { "type": "string" },
+        "kind": { "type": "string", "enum": ["directive", "memory", "constraint", "custom"] },
+        "title": { "type": "string" },
+        "content": { "type": "string" },
+        "source_path": { "type": "string" },
+        "inject_mode": { "type": "string", "enum": ["every_turn", "on_compaction"] },
+        "priority": { "type": "integer" },
+        "actor": { "type": "string", "enum": ["agent", "user", "system"] },
+        "locked": { "type": "boolean" },
+        "enabled": { "type": "boolean" },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        },
+        "force": { "type": "boolean" },
+        "state_dir": { "type": "string" }
+      }
+    },
+    "unpinContextInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "scope"],
+      "properties": {
+        "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scope": { "type": "string", "enum": ["global", "thread"] },
+        "thread_id": { "type": "string" },
+        "actor": { "type": "string", "enum": ["agent", "user", "system"] },
+        "state_dir": { "type": "string" }
+      }
+    },
+    "listPinnedContextInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "thread_id": { "type": "string" },
+        "scope": { "type": "string", "enum": ["global", "thread", "all"] },
+        "include_disabled": { "type": "boolean", "default": false },
+        "state_dir": { "type": "string" }
+      }
+    },
+    "showPinnedContextInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "thread_id": { "type": "string" },
+        "include_disabled": { "type": "boolean", "default": false },
+        "include_rendered": { "type": "boolean", "default": false },
+        "state_dir": { "type": "string" }
+      }
     }
   },
   "oneOf": [
@@ -243,6 +301,10 @@
     { "$ref": "#/$defs/inspectHooksInput" },
     { "$ref": "#/$defs/inspectHooksOutput" },
     { "$ref": "#/$defs/rehydrateSkillsInput" },
-    { "$ref": "#/$defs/rehydrateSkillsOutput" }
+    { "$ref": "#/$defs/rehydrateSkillsOutput" },
+    { "$ref": "#/$defs/pinContextInput" },
+    { "$ref": "#/$defs/unpinContextInput" },
+    { "$ref": "#/$defs/listPinnedContextInput" },
+    { "$ref": "#/$defs/showPinnedContextInput" }
   ]
 }

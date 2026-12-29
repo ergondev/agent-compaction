@@ -1107,6 +1107,122 @@ fn proxy_overflow_only_mode_skips_proactive_rewriting_and_recovers_on_overflow()
 }
 
 #[test]
+fn proxy_overflow_only_preserves_bytes_with_every_turn_pins_and_proactive_injects() {
+    use agent_compaction::pinned_context::{
+        PinnedContextActor, PinnedContextInjectMode, PinnedContextKind, PinnedContextScope,
+        PinnedContextStore, PinnedContextUpsert,
+    };
+    use agent_compaction::reload::StateStore;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pin_marker = "ALWAYS_KEEP_THIS_PIN_MARKER";
+    let pin_store = PinnedContextStore::new(tmp.path());
+    pin_store
+        .upsert(PinnedContextUpsert {
+            key: "rule.cache".to_owned(),
+            scope: PinnedContextScope::Global,
+            kind: PinnedContextKind::Directive,
+            content: Some(pin_marker.to_owned()),
+            inject_mode: PinnedContextInjectMode::EveryTurn,
+            priority: 50,
+            actor: PinnedContextActor::User,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Upstream returns 400 overflow on attempt 1 (OverflowOnly turn 2), 200 otherwise.
+    let attempt_counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&attempt_counter);
+    let upstream = MockUpstream::start(move |_req, stream| {
+        let attempt = counter_clone.fetch_add(1, Ordering::SeqCst);
+        let (status, body) = if attempt == 1 {
+            (
+                "400 Bad Request",
+                r#"{"error":{"type":"invalid_request_error","message":"This model's maximum context length is 4096 tokens: context_length_exceeded"}}"#,
+            )
+        } else {
+            ("200 OK", r#"{"ok":true}"#)
+        };
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    });
+
+    // 1. OverflowOnly: normal turn must stay byte-for-byte untouched; overflow retry injects pin.
+    let mut ovf_cfg = ProxyConfig::new("127.0.0.1:0", upstream.url());
+    ovf_cfg.mode = ProxyMode::OverflowOnly;
+    ovf_cfg.state_store = Some(StateStore::new(tmp.path()));
+    ovf_cfg.threshold_tokens = 100;
+    ovf_cfg.target_tokens = 200;
+    let ovf_handle = ProxyServer::start(ovf_cfg).expect("start overflow-only proxy");
+
+    let payload = make_large_openai_payload(12);
+    let payload_bytes = serde_json::to_vec(&payload).unwrap();
+    let (s1, _, _) = send_post_json(
+        ovf_handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-ovf-pin",
+        &payload,
+    );
+    assert_eq!(s1, 200);
+
+    let (s2, _, _) = send_post_json(
+        ovf_handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-ovf-pin",
+        &payload,
+    );
+    assert_eq!(s2, 200);
+    ovf_handle.shutdown();
+
+    let ovf_recorded = upstream.requests();
+    assert_eq!(ovf_recorded.len(), 3, "normal + overflow + retry");
+    assert_eq!(
+        ovf_recorded[0].body, payload_bytes,
+        "OverflowOnly normal turn must remain byte-for-byte untouched"
+    );
+    assert!(
+        !String::from_utf8_lossy(&ovf_recorded[0].body).contains(pin_marker),
+        "OverflowOnly normal turn must NOT inject EveryTurn pinned context"
+    );
+    assert!(
+        String::from_utf8_lossy(&ovf_recorded[2].body).contains(pin_marker),
+        "OverflowOnly overflow recovery retry MUST inject pinned context"
+    );
+
+    // 2. Proactive: normal turn MUST inject EveryTurn pinned context.
+    let mut pro_cfg = ProxyConfig::new("127.0.0.1:0", upstream.url());
+    pro_cfg.mode = ProxyMode::Proactive;
+    pro_cfg.state_store = Some(StateStore::new(tmp.path()));
+    pro_cfg.threshold_tokens = 100_000;
+    pro_cfg.target_tokens = 60_000;
+    let pro_handle = ProxyServer::start(pro_cfg).expect("start proactive proxy");
+
+    let small_payload = json!({
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hello proactive"}]
+    });
+    let (sp, _, _) = send_post_json(
+        pro_handle.local_addr(),
+        "/v1/chat/completions",
+        "sess-pro-pin",
+        &small_payload,
+    );
+    assert_eq!(sp, 200);
+    pro_handle.shutdown();
+
+    let all_recorded = upstream.requests();
+    assert_eq!(all_recorded.len(), 4);
+    assert!(
+        String::from_utf8_lossy(&all_recorded[3].body).contains(pin_marker),
+        "Proactive mode normal turn MUST inject EveryTurn pinned context"
+    );
+}
+
+#[test]
 fn proxy_passthrough_mode_forwards_untouched_without_retry() {
     let err_body = r#"{"error":{"type":"invalid_request_error","message":"This model's maximum context length is 4096 tokens: context_length_exceeded"}}"#;
     let upstream = MockUpstream::start(move |_req, stream| {

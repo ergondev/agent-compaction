@@ -17,6 +17,11 @@ use crate::hooks::{
     discover_hooks,
 };
 use crate::mcp::{McpServer, McpServerConfig};
+use crate::pinned_context::{
+    PinnedContextActor, PinnedContextInjectMode, PinnedContextKind, PinnedContextScope,
+    PinnedContextStore, PinnedContextUpsert, SlashCommand, parse_slash_command,
+    render_snapshot_text,
+};
 use crate::pre_compact::{
     DEFAULT_SALIENCE_THRESHOLD, DEFAULT_TOP_TURNS, PreCompactOptions, PreCompactOutputFormat,
     run_pre_compact,
@@ -29,7 +34,7 @@ use crate::proxy::{
     ProxyServer, RouteRule, UpstreamUrl,
 };
 use crate::reload::{
-    ReloadOutputFormat, StateStore, TrackStdinFormat, build_reload_output_with_live_state,
+    ReloadOutputFormat, StateStore, TrackStdinFormat, build_reload_output_with_pinned,
     empty_reload_output, empty_track_stdin_output, extract_session_id_from_json,
     extract_skills_from_tool_hook_json, is_compaction_trigger_json, render_reload_output,
     render_track_stdin_output,
@@ -65,8 +70,126 @@ pub enum Commands {
     Reload(ReloadArgs),
     /// Inspect or dry-run configured PreCompact/PostCompact hooks.
     Hooks(HooksArgs),
+    /// Manage persistent global and per-thread pinned context entries.
+    Context(ContextArgs),
     /// Run the stdio JSON-RPC 2.0 MCP server.
     Mcp(McpArgs),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ContextOutputFormat {
+    #[default]
+    Json,
+    Text,
+    Ui,
+}
+
+#[derive(Debug, Args)]
+pub struct ContextArgs {
+    #[command(subcommand)]
+    pub action: ContextAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ContextAction {
+    /// Pin or update a global or thread context entry.
+    Pin(ContextPinArgs),
+    /// Remove a pinned context entry.
+    Unpin(ContextUnpinArgs),
+    /// List pinned context entries.
+    List(ContextListArgs),
+    /// Show full pinned-context/v1 snapshot with UI descriptor.
+    Show(ContextShowArgs),
+    /// Parse and execute a `/context ...` chat slash command.
+    Slash(ContextSlashArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ContextPinArgs {
+    #[arg(long)]
+    pub key: String,
+    #[arg(long, default_value = "thread")]
+    pub scope: PinnedContextScope,
+    #[arg(long)]
+    pub thread_id: Option<String>,
+    #[arg(long, default_value = "directive")]
+    pub kind: PinnedContextKind,
+    #[arg(long = "mode", default_value = "every-turn")]
+    pub inject_mode: PinnedContextInjectMode,
+    #[arg(long)]
+    pub content: Option<String>,
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+    #[arg(long)]
+    pub title: Option<String>,
+    #[arg(long, default_value_t = 0)]
+    pub priority: i32,
+    #[arg(long, default_value = "user")]
+    pub actor: PinnedContextActor,
+    #[arg(long)]
+    pub lock: bool,
+    #[arg(long = "tag")]
+    pub tags: Vec<String>,
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    #[arg(long, default_value = "json")]
+    pub format: ContextOutputFormat,
+}
+
+#[derive(Debug, Args)]
+pub struct ContextUnpinArgs {
+    #[arg(long)]
+    pub key: String,
+    #[arg(long, default_value = "thread")]
+    pub scope: PinnedContextScope,
+    #[arg(long)]
+    pub thread_id: Option<String>,
+    #[arg(long, default_value = "user")]
+    pub actor: PinnedContextActor,
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    #[arg(long, default_value = "json")]
+    pub format: ContextOutputFormat,
+}
+
+#[derive(Debug, Args)]
+pub struct ContextListArgs {
+    #[arg(long)]
+    pub thread_id: Option<String>,
+    #[arg(long)]
+    pub scope: Option<PinnedContextScope>,
+    #[arg(long)]
+    pub include_disabled: bool,
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    #[arg(long, default_value = "json")]
+    pub format: ContextOutputFormat,
+}
+
+#[derive(Debug, Args)]
+pub struct ContextShowArgs {
+    #[arg(long)]
+    pub thread_id: Option<String>,
+    #[arg(long)]
+    pub include_disabled: bool,
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    #[arg(long, default_value = "json")]
+    pub format: ContextOutputFormat,
+}
+
+#[derive(Debug, Args)]
+pub struct ContextSlashArgs {
+    #[arg(long)]
+    pub thread_id: Option<String>,
+    #[arg(long, default_value = "user")]
+    pub actor: PinnedContextActor,
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    #[arg(long, default_value = "json")]
+    pub format: ContextOutputFormat,
+    #[arg(trailing_var_arg = true, required = true)]
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -86,6 +209,14 @@ pub struct McpArgs {
     /// Directory containing `SKILL.md` skills for rehydration (repeatable).
     #[arg(long = "skills-dir")]
     pub skills_dirs: Vec<PathBuf>,
+
+    /// Directory containing allowed file-backed pinned context sources (repeatable).
+    #[arg(long = "context-dir")]
+    pub context_dirs: Vec<PathBuf>,
+
+    /// Directory for persisted session and pinned context state (or `$AGENT_COMPACTION_STATE_DIR`).
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -190,6 +321,10 @@ pub struct CompactArgs {
     /// Active skill pin in `name=path` form (repeatable).
     #[arg(long = "skill")]
     pub skills: Vec<String>,
+
+    /// Directory for persisted pinned context and session state (or `$AGENT_COMPACTION_STATE_DIR`).
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
 
     /// Include compaction statistics alongside the compacted payload in the JSON output.
     #[arg(long)]
@@ -454,6 +589,7 @@ pub fn run(cli: Cli) -> Result<String, String> {
         Commands::Proxy(args) => run_proxy(args, &discovery_cfg),
         Commands::Reload(args) => run_reload(args, &discovery_cfg),
         Commands::Hooks(args) => run_hooks(args, &discovery_cfg),
+        Commands::Context(args) => run_context(args, &discovery_cfg),
         Commands::Mcp(args) => run_mcp(args),
     }
 }
@@ -478,11 +614,230 @@ fn run_mcp(args: McpArgs) -> Result<String, String> {
         budget_tier: args.budget_tier,
         hooks_dirs: args.hooks_dirs,
         skills_dirs: args.skills_dirs,
+        context_dirs: args.context_dirs,
+        state_dir: args.state_dir,
     });
     server
         .serve_stdio()
         .map_err(|e| format!("mcp server error: {e}"))?;
     Ok(String::new())
+}
+
+fn resolve_context_store(
+    explicit: Option<PathBuf>,
+    discovery_cfg: &HookDiscoveryConfig,
+) -> Result<PinnedContextStore, String> {
+    let state_store = StateStore::resolve(explicit, discovery_cfg.config_dir.as_deref())
+        .ok_or_else(|| {
+            "unable to resolve state directory; pass --state-dir or set AGENT_COMPACTION_STATE_DIR"
+                .to_owned()
+        })?;
+    Ok(PinnedContextStore::from_state_store(&state_store))
+}
+
+fn format_context_snapshot(
+    snapshot: &crate::pinned_context::PinnedContextSnapshot,
+    format: ContextOutputFormat,
+) -> Result<String, String> {
+    match format {
+        ContextOutputFormat::Json => {
+            serde_json::to_string_pretty(snapshot).map_err(|e| e.to_string())
+        }
+        ContextOutputFormat::Text => Ok(render_snapshot_text(snapshot)),
+        ContextOutputFormat::Ui => {
+            serde_json::to_string_pretty(&snapshot.ui_component).map_err(|e| e.to_string())
+        }
+    }
+}
+
+fn run_context(args: ContextArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<String, String> {
+    match args.action {
+        ContextAction::Pin(pin) => {
+            let store = resolve_context_store(pin.state_dir, discovery_cfg)?;
+            let (_entry, event) = store
+                .upsert(PinnedContextUpsert {
+                    key: pin.key,
+                    scope: pin.scope,
+                    thread_id: pin.thread_id,
+                    kind: pin.kind,
+                    title: pin.title,
+                    content: pin.content,
+                    source_path: pin.file.map(|p| p.display().to_string()),
+                    inject_mode: pin.inject_mode,
+                    priority: pin.priority,
+                    actor: pin.actor,
+                    locked: pin.lock,
+                    enabled: true,
+                    tags: pin.tags,
+                    force: false,
+                })
+                .map_err(|e| e.to_string())?;
+            match pin.format {
+                ContextOutputFormat::Json => {
+                    serde_json::to_string_pretty(&event).map_err(|e| e.to_string())
+                }
+                ContextOutputFormat::Text | ContextOutputFormat::Ui => {
+                    if let Some(snap) = &event.snapshot {
+                        format_context_snapshot(snap, pin.format)
+                    } else {
+                        serde_json::to_string_pretty(&event).map_err(|e| e.to_string())
+                    }
+                }
+            }
+        }
+        ContextAction::Unpin(unpin) => {
+            let store = resolve_context_store(unpin.state_dir, discovery_cfg)?;
+            let event = store
+                .remove(
+                    unpin.scope,
+                    unpin.thread_id.as_deref(),
+                    &unpin.key,
+                    unpin.actor,
+                )
+                .map_err(|e| e.to_string())?;
+            match unpin.format {
+                ContextOutputFormat::Json | ContextOutputFormat::Ui => {
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "removed": event.is_some(),
+                        "key": unpin.key,
+                        "scope": unpin.scope.as_str(),
+                        "event": event,
+                    }))
+                    .map_err(|e| e.to_string())
+                }
+                ContextOutputFormat::Text => {
+                    if event.is_some() {
+                        Ok(format!("Unpinned {}:{}", unpin.scope.as_str(), unpin.key))
+                    } else {
+                        Ok(format!(
+                            "No pinned entry found for {}:{}",
+                            unpin.scope.as_str(),
+                            unpin.key
+                        ))
+                    }
+                }
+            }
+        }
+        ContextAction::List(list) => {
+            let store = resolve_context_store(list.state_dir, discovery_cfg)?;
+            let entries = store
+                .list(list.thread_id.as_deref(), list.scope, list.include_disabled)
+                .map_err(|e| e.to_string())?;
+            match list.format {
+                ContextOutputFormat::Json => {
+                    serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())
+                }
+                ContextOutputFormat::Text | ContextOutputFormat::Ui => {
+                    let snap = store
+                        .snapshot(list.thread_id.as_deref(), list.include_disabled)
+                        .map_err(|e| e.to_string())?;
+                    format_context_snapshot(&snap, list.format)
+                }
+            }
+        }
+        ContextAction::Show(show) => {
+            let store = resolve_context_store(show.state_dir, discovery_cfg)?;
+            let snap = store
+                .snapshot(show.thread_id.as_deref(), show.include_disabled)
+                .map_err(|e| e.to_string())?;
+            format_context_snapshot(&snap, show.format)
+        }
+        ContextAction::Slash(slash) => {
+            let store = resolve_context_store(slash.state_dir, discovery_cfg)?;
+            let raw_cmd = slash.command.join(" ");
+            match parse_slash_command(&raw_cmd).map_err(|e| e.to_string())? {
+                SlashCommand::Show => {
+                    let snap = store
+                        .snapshot(slash.thread_id.as_deref(), false)
+                        .map_err(|e| e.to_string())?;
+                    format_context_snapshot(&snap, slash.format)
+                }
+                SlashCommand::List { scope } => {
+                    let entries = store
+                        .list(slash.thread_id.as_deref(), scope, false)
+                        .map_err(|e| e.to_string())?;
+                    match slash.format {
+                        ContextOutputFormat::Json => {
+                            serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())
+                        }
+                        ContextOutputFormat::Text | ContextOutputFormat::Ui => {
+                            let snap = store
+                                .snapshot(slash.thread_id.as_deref(), false)
+                                .map_err(|e| e.to_string())?;
+                            format_context_snapshot(&snap, slash.format)
+                        }
+                    }
+                }
+                SlashCommand::Pin {
+                    key,
+                    scope,
+                    kind,
+                    inject_mode,
+                    source_path,
+                    priority,
+                    locked,
+                    content,
+                } => {
+                    let (_entry, event) = store
+                        .upsert(PinnedContextUpsert {
+                            key,
+                            scope,
+                            thread_id: slash.thread_id,
+                            kind,
+                            title: None,
+                            content,
+                            source_path,
+                            inject_mode,
+                            priority,
+                            actor: slash.actor,
+                            locked,
+                            enabled: true,
+                            tags: Vec::new(),
+                            force: false,
+                        })
+                        .map_err(|e| e.to_string())?;
+                    match slash.format {
+                        ContextOutputFormat::Json => {
+                            serde_json::to_string_pretty(&event).map_err(|e| e.to_string())
+                        }
+                        ContextOutputFormat::Text | ContextOutputFormat::Ui => {
+                            if let Some(snap) = &event.snapshot {
+                                format_context_snapshot(snap, slash.format)
+                            } else {
+                                serde_json::to_string_pretty(&event).map_err(|e| e.to_string())
+                            }
+                        }
+                    }
+                }
+                SlashCommand::Unpin { key, scope } => {
+                    let event = store
+                        .remove(scope, slash.thread_id.as_deref(), &key, slash.actor)
+                        .map_err(|e| e.to_string())?;
+                    match slash.format {
+                        ContextOutputFormat::Json | ContextOutputFormat::Ui => {
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "removed": event.is_some(),
+                                "key": key,
+                                "scope": scope.as_str(),
+                                "event": event,
+                            }))
+                            .map_err(|e| e.to_string())
+                        }
+                        ContextOutputFormat::Text => {
+                            if event.is_some() {
+                                Ok(format!("Unpinned {}:{key}", scope.as_str()))
+                            } else {
+                                Ok(format!(
+                                    "No pinned entry found for {}:{key}",
+                                    scope.as_str()
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<String, String> {
@@ -550,6 +905,16 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
     let trigger = args.trigger;
     let provider = args.provider;
 
+    let pinned_context = StateStore::resolve(args.state_dir, discovery_cfg.config_dir.as_deref())
+        .map(|store| {
+            let pin_store = PinnedContextStore::from_state_store(&store);
+            pin_store
+                .effective_entries(Some(session_id.as_str()), None)
+                .map(|resolved| resolved.into_iter().map(|r| r.entry).collect())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+
     let result = engine.compact(CompactionRequest {
         compaction_id: None,
         session_id: session_id.clone(),
@@ -570,6 +935,7 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
         active_skills,
         rehydrate_budget_tokens: args.rehydrate_budget_tokens,
         profile,
+        pinned_context,
         messages: decoded.messages,
     });
 
@@ -808,6 +1174,7 @@ fn run_reload(args: ReloadArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<S
 
     let mut state_context: Option<Value> = None;
     let mut live_state: Option<BTreeMap<String, crate::state_blocks::LiveStateEntry>> = None;
+    let mut pinned_entries: Vec<crate::pinned_context::ResolvedPinnedEntry> = Vec::new();
     if let Some(store) = resolved_store
         && (args.state_dir.is_some()
             || std::env::var(crate::reload::ENV_AGENT_COMPACTION_STATE_DIR).is_ok()
@@ -830,6 +1197,10 @@ fn run_reload(args: ReloadArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<S
                 return Err(err.to_string());
             }
         }
+        let pin_store = PinnedContextStore::from_state_store(&store);
+        if let Ok(resolved) = pin_store.effective_entries(Some(&effective_session_id), None) {
+            pinned_entries = resolved;
+        }
     }
 
     if let Some(input) = &hook_input {
@@ -842,10 +1213,11 @@ fn run_reload(args: ReloadArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<S
         skills_store.pin(skill);
     }
 
-    let output = build_reload_output_with_live_state(
+    let output = build_reload_output_with_pinned(
         skills_store.list(),
         state_context.as_ref(),
         live_state.as_ref(),
+        &pinned_entries,
         effective_budget,
     );
 

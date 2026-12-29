@@ -12,6 +12,10 @@ use crate::hooks::{
     CompactionTrigger, DiscoveredHooks, HOOK_SCHEMA_VERSION_V1, HookDiscoveryConfig, HookRunner,
     ProviderKind, SkillRef, discover_hooks,
 };
+use crate::pinned_context::{
+    PinnedContextActor, PinnedContextInjectMode, PinnedContextKind, PinnedContextScope,
+    PinnedContextStore, PinnedContextUpsert, render_snapshot_text,
+};
 use crate::profiles::{CompactionLevel, CompactionProfile};
 use crate::reload::build_reload_output_with_live_state;
 use crate::state_blocks::{LiveStateEntry, normalize_state_key};
@@ -50,6 +54,8 @@ pub struct McpServerConfig {
     pub budget_tier: Option<BudgetTier>,
     pub hooks_dirs: Vec<PathBuf>,
     pub skills_dirs: Vec<PathBuf>,
+    pub context_dirs: Vec<PathBuf>,
+    pub state_dir: Option<PathBuf>,
 }
 
 /// Stateful stdio JSON-RPC 2.0 MCP server wrapping the `agent-compaction` v2 facade.
@@ -232,6 +238,10 @@ impl McpServer {
             "list_profiles" => Ok(self.tool_list_profiles()),
             "inspect_hooks" => self.tool_inspect_hooks(args),
             "rehydrate_skills" => self.tool_rehydrate_skills(args),
+            "pin_context" => self.tool_pin_context(args),
+            "unpin_context" => self.tool_unpin_context(args),
+            "list_pinned_context" => self.tool_list_pinned_context(args),
+            "show_pinned_context" => self.tool_show_pinned_context(args),
             other => {
                 return jsonrpc_ok(id, tool_error_result(format!("Unknown tool: {other}")));
             }
@@ -274,7 +284,6 @@ impl McpServer {
         } else {
             builder = builder.with_hook_runner(HookRunner::default());
         }
-
         let compactor = builder.build().map_err(|e| e.to_string())?;
 
         let (_effective_threshold, effective_target) = resolve_effective_limits(
@@ -285,15 +294,41 @@ impl McpServer {
         );
 
         let active_skills = parse_skill_inputs(input.active_skills, &self.config.skills_dirs)?;
+        let session_id = input.session_id.unwrap_or_else(|| "mcp-session".to_owned());
+
+        let pinned_context = if let Some(dir) = &self.config.state_dir {
+            let store = PinnedContextStore::new(dir);
+            store
+                .effective_entries_confined(Some(&session_id), None, &self.config.context_dirs)
+                .map(|resolved| {
+                    resolved
+                        .into_iter()
+                        .map(|r| {
+                            let mut entry = r.entry;
+                            if entry.source_path.is_some() {
+                                // Pre-resolve under --context-dir confinement and strip
+                                // source_path so the engine cannot re-read unconfined paths.
+                                entry.source_path = None;
+                                entry.content = Some(r.resolved_text);
+                            }
+                            entry
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let mut req_builder = crate::CompactionRequest::builder()
             .messages(input.messages)
             .provider(provider)
             .model(input.model.unwrap_or_else(|| "default".to_owned()))
-            .session_id(input.session_id.unwrap_or_else(|| "mcp-session".to_owned()))
+            .session_id(session_id)
             .trigger(trigger)
             .token_budget(effective_target)
-            .active_skills(active_skills);
+            .active_skills(active_skills)
+            .pinned_context(pinned_context);
 
         if let Some(p) = profile {
             req_builder = req_builder.profile(p);
@@ -498,6 +533,144 @@ impl McpServer {
             "discovered_count": ordered_skills.len(),
         }))
     }
+
+    fn resolve_context_store(&self, explicit: Option<&str>) -> Result<PinnedContextStore, String> {
+        if let Some(dir) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            let allowed_roots: Vec<PathBuf> = self.config.state_dir.iter().cloned().collect();
+            let canon = validate_confined_dir(dir, &allowed_roots, "--state-dir")?;
+            return Ok(PinnedContextStore::new(canon));
+        }
+        if let Some(dir) = &self.config.state_dir {
+            return Ok(PinnedContextStore::new(dir));
+        }
+        if let Ok(env_dir) = std::env::var(crate::reload::ENV_AGENT_COMPACTION_STATE_DIR) {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                return Ok(PinnedContextStore::new(PathBuf::from(trimmed)));
+            }
+        }
+        if let Some(cfg) = crate::hooks::default_config_dir() {
+            return Ok(PinnedContextStore::new(cfg.join("state")));
+        }
+        Err("unable to resolve state directory for pinned context; configure --state-dir or AGENT_COMPACTION_STATE_DIR".to_owned())
+    }
+
+    fn enforce_mcp_agent_actor(
+        requested: Option<PinnedContextActor>,
+    ) -> Result<PinnedContextActor, String> {
+        match requested {
+            None | Some(PinnedContextActor::Agent) => Ok(PinnedContextActor::Agent),
+            Some(other) => Err(format!(
+                "actor '{}' rejected: MCP tools execute with 'agent' actor privileges and cannot claim 'user' or 'system' actor to bypass locked entries",
+                other.as_str()
+            )),
+        }
+    }
+
+    fn tool_pin_context(&self, args: Value) -> Result<Value, String> {
+        let input: PinContextInput =
+            serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+        let actor = Self::enforce_mcp_agent_actor(input.actor)?;
+        let store = self.resolve_context_store(input.state_dir.as_deref())?;
+
+        let source_path = match input.source_path.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                let canon = validate_confined_context_file(raw, &self.config.context_dirs)?;
+                Some(canon.display().to_string())
+            }
+            _ => None,
+        };
+
+        let (entry, event) = store
+            .upsert(PinnedContextUpsert {
+                key: input.key,
+                scope: input.scope,
+                thread_id: input.thread_id,
+                kind: input.kind.unwrap_or_default(),
+                title: input.title,
+                content: input.content,
+                source_path,
+                inject_mode: input.inject_mode.unwrap_or_default(),
+                priority: input.priority.unwrap_or(0),
+                actor,
+                locked: input.locked.unwrap_or(false),
+                enabled: input.enabled.unwrap_or(true),
+                tags: input.tags,
+                force: input.force.unwrap_or(false),
+            })
+            .map_err(|e| e.to_string())?;
+
+        Ok(json!({
+            "entry": entry,
+            "event": event,
+        }))
+    }
+
+    fn tool_unpin_context(&self, args: Value) -> Result<Value, String> {
+        let input: UnpinContextInput =
+            serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+        let actor = Self::enforce_mcp_agent_actor(input.actor)?;
+        let store = self.resolve_context_store(input.state_dir.as_deref())?;
+        let event = store
+            .remove(input.scope, input.thread_id.as_deref(), &input.key, actor)
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "removed": event.is_some(),
+            "key": input.key,
+            "scope": input.scope.as_str(),
+            "event": event,
+        }))
+    }
+
+    fn tool_list_pinned_context(&self, args: Value) -> Result<Value, String> {
+        let input: ListPinnedContextInput =
+            serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+        let store = self.resolve_context_store(input.state_dir.as_deref())?;
+        let scope_filter = match input.scope.as_deref() {
+            None | Some("all") => None,
+            Some("global") => Some(PinnedContextScope::Global),
+            Some("thread") => Some(PinnedContextScope::Thread),
+            Some(other) => {
+                return Err(format!(
+                    "invalid scope '{other}'; expected global, thread, or all"
+                ));
+            }
+        };
+        let entries = store
+            .list(
+                input.thread_id.as_deref(),
+                scope_filter,
+                input.include_disabled.unwrap_or(false),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "count": entries.len(),
+            "entries": entries,
+        }))
+    }
+
+    fn tool_show_pinned_context(&self, args: Value) -> Result<Value, String> {
+        let input: ShowPinnedContextInput =
+            serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+        let store = self.resolve_context_store(input.state_dir.as_deref())?;
+        let snapshot = store
+            .snapshot_confined(
+                input.thread_id.as_deref(),
+                input.include_disabled.unwrap_or(false),
+                &self.config.context_dirs,
+            )
+            .map_err(|e| e.to_string())?;
+        let rendered_text = if input.include_rendered.unwrap_or(false) {
+            Some(render_snapshot_text(&snapshot))
+        } else {
+            None
+        };
+        let mut out = serde_json::to_value(&snapshot).map_err(|e| e.to_string())?;
+        if let (Some(obj), Some(text)) = (out.as_object_mut(), rendered_text) {
+            obj.insert("rendered_text".to_owned(), Value::String(text));
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -568,6 +741,78 @@ struct RehydrateSkillsInput {
     state_context: Option<Value>,
     #[serde(default)]
     live_state: BTreeMap<String, LiveStateEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PinContextInput {
+    key: String,
+    scope: PinnedContextScope,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    kind: Option<PinnedContextKind>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    source_path: Option<String>,
+    #[serde(default)]
+    inject_mode: Option<PinnedContextInjectMode>,
+    #[serde(default)]
+    priority: Option<i32>,
+    #[serde(default)]
+    actor: Option<PinnedContextActor>,
+    #[serde(default)]
+    locked: Option<bool>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    force: Option<bool>,
+    #[serde(default)]
+    state_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnpinContextInput {
+    key: String,
+    scope: PinnedContextScope,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    actor: Option<PinnedContextActor>,
+    #[serde(default)]
+    state_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListPinnedContextInput {
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    include_disabled: Option<bool>,
+    #[serde(default)]
+    state_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShowPinnedContextInput {
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    include_disabled: Option<bool>,
+    #[serde(default)]
+    include_rendered: Option<bool>,
+    #[serde(default)]
+    state_dir: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -666,6 +911,26 @@ fn validate_confined_skill_file(
     if !roots.iter().any(|root| canon.starts_with(root)) {
         return Err(format!(
             "skill path '{trimmed}' is outside configured --skills-dir roots"
+        ));
+    }
+    Ok(canon)
+}
+
+fn validate_confined_context_file(
+    raw: &str,
+    configured_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    reject_unsafe_path_syntax(trimmed, "source_path")?;
+    let roots = canonicalize_configured_roots(configured_roots, "--context-dir")?;
+    let canon = fs::canonicalize(trimmed)
+        .map_err(|e| format!("source_path '{trimmed}' cannot be resolved: {e}"))?;
+    if !canon.is_file() {
+        return Err(format!("source_path '{trimmed}' is not a regular file"));
+    }
+    if !roots.iter().any(|root| canon.starts_with(root)) {
+        return Err(format!(
+            "source_path '{trimmed}' is outside configured --context-dir roots"
         ));
     }
     Ok(canon)
@@ -1063,12 +1328,95 @@ pub fn tool_definitions() -> Value {
         }
     });
 
+    let pin_context = json!({
+        "name": "pin_context",
+        "description": "Create or update a persistent global or thread pinned context entry. Executes with 'agent' actor privileges (cannot claim 'user'/'system' to bypass locked entries). File-backed source_path values are confined to configured --context-dir roots.",
+        "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["key", "scope"],
+            "additionalProperties": false,
+            "properties": {
+                "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "scope": { "type": "string", "enum": ["global", "thread"] },
+                "thread_id": { "type": "string" },
+                "kind": { "type": "string", "enum": ["directive", "memory", "constraint", "custom"] },
+                "title": { "type": "string" },
+                "content": { "type": "string" },
+                "source_path": { "type": "string" },
+                "inject_mode": { "type": "string", "enum": ["every_turn", "on_compaction"] },
+                "priority": { "type": "integer" },
+                "actor": { "type": "string", "enum": ["agent"] },
+                "locked": { "type": "boolean" },
+                "enabled": { "type": "boolean" },
+                "tags": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "default": []
+                },
+                "force": { "type": "boolean" },
+                "state_dir": { "type": "string" }
+            }
+        }
+    });
+    let unpin_context = json!({
+        "name": "unpin_context",
+        "description": "Remove a persistent global or thread pinned context entry by key. Executes with 'agent' actor privileges and enforces lock rules.",
+        "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["key", "scope"],
+            "additionalProperties": false,
+            "properties": {
+                "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "scope": { "type": "string", "enum": ["global", "thread"] },
+                "thread_id": { "type": "string" },
+                "actor": { "type": "string", "enum": ["agent"] },
+                "state_dir": { "type": "string" }
+            }
+        }
+    });
+    let list_pinned_context = json!({
+        "name": "list_pinned_context",
+        "description": "List persisted global and/or thread pinned context entries sorted by priority desc, scope asc, key asc.",
+        "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "thread_id": { "type": "string" },
+                "scope": { "type": "string", "enum": ["global", "thread", "all"] },
+                "include_disabled": { "type": "boolean", "default": false },
+                "state_dir": { "type": "string" }
+            }
+        }
+    });
+    let show_pinned_context = json!({
+        "name": "show_pinned_context",
+        "description": "Return the full pinned-context/v1 snapshot including resolved entries and dynamic ui_component payload.",
+        "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "thread_id": { "type": "string" },
+                "include_disabled": { "type": "boolean", "default": false },
+                "include_rendered": { "type": "boolean", "default": false },
+                "state_dir": { "type": "string" }
+            }
+        }
+    });
+
     Value::Array(vec![
         compact_messages,
         supersede_live_state,
         list_profiles,
         inspect_hooks,
         rehydrate_skills,
+        pin_context,
+        unpin_context,
+        list_pinned_context,
+        show_pinned_context,
     ])
 }
 

@@ -59,6 +59,7 @@ fn all_schemas_are_valid_draft_2020_12_json() {
         "schemas/hook-contract-v1.schema.json",
         "schemas/eviction-event-v1.schema.json",
         "schemas/mcp-tools.schema.json",
+        "schemas/pinned-context-v1.schema.json",
     ] {
         let schema = load_json(rel);
         assert_eq!(
@@ -190,6 +191,10 @@ fn mcp_tools_schema_matches_tool_definitions() {
         ("list_profiles", "listProfilesInput"),
         ("inspect_hooks", "inspectHooksInput"),
         ("rehydrate_skills", "rehydrateSkillsInput"),
+        ("pin_context", "pinContextInput"),
+        ("unpin_context", "unpinContextInput"),
+        ("list_pinned_context", "listPinnedContextInput"),
+        ("show_pinned_context", "showPinnedContextInput"),
     ];
 
     let tool_names: Vec<&str> = tools
@@ -275,5 +280,86 @@ fn mcp_tools_schema_matches_tool_definitions() {
     assert_eq!(
         rehydrate_tool["inputSchema"]["properties"]["skills"]["items"],
         *def_skill
+    );
+}
+
+#[test]
+fn pinned_context_v1_schema_matches_rust_types() {
+    use agent_compaction::{
+        PINNED_CONTEXT_EVENT_SCHEMA_VERSION_V1, PINNED_CONTEXT_SCHEMA_VERSION_V1,
+        PinnedContextActor, PinnedContextEventKind, PinnedContextInjectMode, PinnedContextKind,
+        PinnedContextScope, PinnedContextStore, PinnedContextUpsert,
+    };
+
+    let schema = load_json("schemas/pinned-context-v1.schema.json");
+    let defs = schema
+        .get("$defs")
+        .expect("pinned-context-v1.schema.json must have $defs");
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = PinnedContextStore::new(dir.path());
+    let (entry, event) = store
+        .upsert(PinnedContextUpsert {
+            key: "global.policy".to_owned(),
+            scope: PinnedContextScope::Global,
+            kind: PinnedContextKind::Directive,
+            title: Some("Global Policy".to_owned()),
+            content: Some("Always keep concise summaries.".to_owned()),
+            inject_mode: PinnedContextInjectMode::EveryTurn,
+            priority: 10,
+            actor: PinnedContextActor::User,
+            locked: true,
+            tags: vec!["core".to_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+    let snapshot = store.snapshot(Some("thread-1"), false).unwrap();
+
+    assert_eq!(snapshot.schema_version, PINNED_CONTEXT_SCHEMA_VERSION_V1);
+    assert_eq!(event.schema_version, PINNED_CONTEXT_EVENT_SCHEMA_VERSION_V1);
+    assert_eq!(event.event, PinnedContextEventKind::Pinned);
+
+    let entry_json = serde_json::to_value(&entry).unwrap();
+    assert_required_keys_present(
+        &defs["PinnedContextEntry"],
+        &entry_json,
+        "PinnedContextEntry",
+    );
+    assert_properties_cover_serialized_keys(
+        &defs["PinnedContextEntry"],
+        &entry_json,
+        "PinnedContextEntry",
+    );
+
+    let snap_json = serde_json::to_value(&snapshot).unwrap();
+    assert_required_keys_present(
+        &defs["PinnedContextSnapshot"],
+        &snap_json,
+        "PinnedContextSnapshot",
+    );
+    assert_properties_cover_serialized_keys(
+        &defs["PinnedContextSnapshot"],
+        &snap_json,
+        "PinnedContextSnapshot",
+    );
+
+    let ui_json = serde_json::to_value(&snapshot.ui_component).unwrap();
+    assert_required_keys_present(
+        &defs["PinnedContextUiPayload"],
+        &ui_json,
+        "PinnedContextUiPayload",
+    );
+    assert_properties_cover_serialized_keys(
+        &defs["PinnedContextUiPayload"],
+        &ui_json,
+        "PinnedContextUiPayload",
+    );
+
+    let ev_json = serde_json::to_value(&event).unwrap();
+    assert_required_keys_present(&defs["PinnedContextEvent"], &ev_json, "PinnedContextEvent");
+    assert_properties_cover_serialized_keys(
+        &defs["PinnedContextEvent"],
+        &ev_json,
+        "PinnedContextEvent",
     );
 }
