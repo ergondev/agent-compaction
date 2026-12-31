@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./favicon.svg" alt="agent-compaction icon" width="96" height="96" />
+</p>
+
 # agent-compaction
 
 Standalone Rust context-compaction engine, loopback HTTP compaction proxy, post-compact skill reloader, and layered `PreCompact` / `PostCompact` hook runner for AI coding agents.
