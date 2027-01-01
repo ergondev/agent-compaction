@@ -103,8 +103,8 @@ impl CompactionProfile {
                 level: CompactionLevel::Razor,
                 threshold_ratio: 0.40,
                 target_ratio: 0.20,
-                threshold_tokens_cap: Some(60_000),
-                target_tokens_cap: Some(24_000),
+                threshold_tokens_cap: Some(120_000),
+                target_tokens_cap: Some(60_000),
                 preserve_recent: 4,
                 reasoning_policy: ReasoningPolicy::StripThinkingAndToolTraces,
                 role_contract: Some(
@@ -120,8 +120,8 @@ impl CompactionProfile {
                 level: CompactionLevel::Balanced,
                 threshold_ratio: 0.65,
                 target_ratio: 0.40,
-                threshold_tokens_cap: Some(100_000),
-                target_tokens_cap: Some(55_000),
+                threshold_tokens_cap: Some(200_000),
+                target_tokens_cap: Some(120_000),
                 preserve_recent: 8,
                 reasoning_policy: ReasoningPolicy::Abridge,
                 role_contract: Some(
@@ -137,8 +137,8 @@ impl CompactionProfile {
                 level: CompactionLevel::Light,
                 threshold_ratio: 0.78,
                 target_ratio: 0.50,
-                threshold_tokens_cap: Some(200_000),
-                target_tokens_cap: Some(120_000),
+                threshold_tokens_cap: Some(400_000),
+                target_tokens_cap: Some(240_000),
                 preserve_recent: 12,
                 reasoning_policy: ReasoningPolicy::Keep,
                 role_contract: None,
@@ -310,8 +310,8 @@ mod tests {
         assert_eq!(inbox.level, CompactionLevel::Razor);
         assert_eq!(inbox.threshold_ratio, 0.40);
         assert_eq!(inbox.target_ratio, 0.20);
-        assert_eq!(inbox.threshold_tokens_cap, Some(60_000));
-        assert_eq!(inbox.target_tokens_cap, Some(24_000));
+        assert_eq!(inbox.threshold_tokens_cap, Some(120_000));
+        assert_eq!(inbox.target_tokens_cap, Some(60_000));
         assert_eq!(inbox.preserve_recent, 4);
         assert_eq!(
             inbox.reasoning_policy,
@@ -332,8 +332,8 @@ mod tests {
         assert_eq!(orch.level, CompactionLevel::Balanced);
         assert_eq!(orch.threshold_ratio, 0.65);
         assert_eq!(orch.target_ratio, 0.40);
-        assert_eq!(orch.threshold_tokens_cap, Some(100_000));
-        assert_eq!(orch.target_tokens_cap, Some(55_000));
+        assert_eq!(orch.threshold_tokens_cap, Some(200_000));
+        assert_eq!(orch.target_tokens_cap, Some(120_000));
         assert_eq!(orch.preserve_recent, 8);
         assert_eq!(orch.reasoning_policy, ReasoningPolicy::Abridge);
         assert!(orch.strip_chatter);
@@ -350,8 +350,8 @@ mod tests {
         assert_eq!(worker.level, CompactionLevel::Light);
         assert_eq!(worker.threshold_ratio, 0.78);
         assert_eq!(worker.target_ratio, 0.50);
-        assert_eq!(worker.threshold_tokens_cap, Some(200_000));
-        assert_eq!(worker.target_tokens_cap, Some(120_000));
+        assert_eq!(worker.threshold_tokens_cap, Some(400_000));
+        assert_eq!(worker.target_tokens_cap, Some(240_000));
         assert_eq!(worker.preserve_recent, 12);
         assert_eq!(worker.reasoning_policy, ReasoningPolicy::Keep);
         assert!(!worker.strip_chatter);
@@ -419,20 +419,20 @@ mod tests {
     #[test]
     fn effective_limits_always_pick_tighter_bound() {
         let inbox = CompactionProfile::builtin("inbox").unwrap();
-        // No model window: caps beat 200K/120K defaults.
+        // No model window: caps beat 400K/240K defaults.
         assert_eq!(
-            inbox.effective_limits(None, 200_000, 120_000),
-            (60_000, 24_000)
+            inbox.effective_limits(None, 400_000, 240_000),
+            (120_000, 60_000)
         );
-        // 200K window: 40% = 80K > cap 60K, 20% = 40K > cap 24K -> caps win.
+        // 400K window: 40% = 160K > cap 120K, 20% = 80K > cap 60K -> caps win.
         assert_eq!(
-            inbox.effective_limits(Some(200_000), 200_000, 120_000),
-            (60_000, 24_000)
+            inbox.effective_limits(Some(400_000), 400_000, 240_000),
+            (120_000, 60_000)
         );
-        // 64K window: 40% = 25_600 < cap 60K, 20% = 12_800 < cap 24K -> ratios win.
+        // 128K window: 40% = 51_200 < cap 120K, 20% = 25_600 < cap 60K -> ratios win.
         assert_eq!(
-            inbox.effective_limits(Some(64_000), 200_000, 120_000),
-            (25_600, 12_800)
+            inbox.effective_limits(Some(128_000), 400_000, 240_000),
+            (51_200, 25_600)
         );
     }
 

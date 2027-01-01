@@ -1024,12 +1024,16 @@ fn resolve_effective_limits(
         .unwrap_or_else(|| {
             profile
                 .and_then(|p| p.threshold_tokens_cap)
-                .unwrap_or(200_000)
+                .unwrap_or(crate::proxy::DEFAULT_THRESHOLD_TOKENS)
         });
 
     let base_target = target_tokens
         .or_else(|| tier.map(BudgetTier::target_tokens))
-        .unwrap_or_else(|| profile.and_then(|p| p.target_tokens_cap).unwrap_or(60_000));
+        .unwrap_or_else(|| {
+            profile
+                .and_then(|p| p.target_tokens_cap)
+                .unwrap_or(crate::proxy::DEFAULT_TARGET_TOKENS)
+        });
 
     match (profile, threshold_tokens, target_tokens) {
         (_, Some(th), Some(tg)) => {
@@ -1484,7 +1488,7 @@ mod tests {
 
     #[test]
     fn resolve_effective_limits_honours_threshold_and_target() {
-        // threshold_tokens alone without profile clamps default target (60_000) below threshold.
+        // threshold_tokens alone without profile clamps default target (240_000) below threshold.
         assert_eq!(
             resolve_effective_limits(None, None, Some(500), None),
             (500, 499)
@@ -1492,7 +1496,7 @@ mod tests {
         // target_tokens alone without profile honours target_tokens.
         assert_eq!(
             resolve_effective_limits(None, None, None, Some(1_200)),
-            (200_000, 1_200)
+            (400_000, 1_200)
         );
         // Both supplied: honours both when target < threshold.
         assert_eq!(

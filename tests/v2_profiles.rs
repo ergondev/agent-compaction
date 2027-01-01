@@ -242,18 +242,18 @@ fn inbox_orchestrator_and_worker_apply_distinct_budgets_and_preserve_recent() {
     let orch = CompactionProfile::builtin("orchestrator").unwrap();
     let worker = CompactionProfile::builtin("worker").unwrap();
 
-    // Effective limits on a 200K model window.
+    // Effective limits on a 400K model window.
     assert_eq!(
-        inbox.effective_limits(Some(200_000), 200_000, 120_000),
-        (60_000, 24_000)
+        inbox.effective_limits(Some(400_000), 400_000, 240_000),
+        (120_000, 60_000)
     );
     assert_eq!(
-        orch.effective_limits(Some(200_000), 200_000, 120_000),
-        (100_000, 55_000)
+        orch.effective_limits(Some(400_000), 400_000, 240_000),
+        (200_000, 120_000)
     );
     assert_eq!(
-        worker.effective_limits(Some(200_000), 200_000, 120_000),
-        (156_000, 100_000)
+        worker.effective_limits(Some(400_000), 400_000, 240_000),
+        (312_000, 200_000)
     );
 
     // Distinct preserve_recent windows.
@@ -354,18 +354,18 @@ fn proxy_with_inbox_profile_compacts_at_razor_threshold_on_200k_model() {
         .insert("claude-200k".to_owned(), 200_000);
     cfg.profile = Some(CompactionProfile::builtin("inbox").unwrap());
 
-    // Even with a 200K model window and 200K global threshold, inbox caps proactive trigger at 60K.
+    // On a 200K model window, inbox ratios (40%/20%) beat the 120K/60K caps -> (80K, 40K).
     assert_eq!(
         cfg.effective_limits_for_request(Some(200_000)),
-        (60_000, 24_000)
+        (80_000, 40_000)
     );
 
     let handle = ProxyServer::start(cfg).unwrap();
     let proxy_addr = handle.local_addr();
 
-    // Build an Anthropic payload that is ~75K estimated tokens (> 60K inbox cap, < 200K default).
+    // Build an Anthropic payload that is ~88K estimated tokens (> 80K inbox trigger on 200K, < 200K default).
     let mut messages = Vec::new();
-    for i in 0..30 {
+    for i in 0..36 {
         messages.push(json!({
             "role": if i % 2 == 0 { "user" } else { "assistant" },
             "content": [{"type": "text", "text": format!("turn-{i} {}", "a".repeat(9_600))}]
@@ -379,8 +379,8 @@ fn proxy_with_inbox_profile_compacts_at_razor_threshold_on_200k_model() {
     let payload_bytes = serde_json::to_vec(&payload).unwrap();
     let est_tokens = estimate_value_tokens(&payload);
     assert!(
-        est_tokens > 60_000 && est_tokens < 150_000,
-        "expected payload between 60K and 150K tokens, got {est_tokens}"
+        est_tokens > 80_000 && est_tokens < 150_000,
+        "expected payload between 80K and 150K tokens, got {est_tokens}"
     );
 
     let mut client = std::net::TcpStream::connect(proxy_addr).unwrap();

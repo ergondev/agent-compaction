@@ -17,7 +17,7 @@ use crate::hooks::{
 use crate::reload::{
     StateStore, TranscriptWatermark, extract_session_id_from_json, truncate_utf8_prefix,
 };
-use crate::scoring::groups::{message_has_error_signal, message_has_mutating_tool};
+use crate::scoring::groups::message_has_mutating_tool;
 use crate::scoring::{
     HeuristicScorer, SalienceScorer, ScoreCandidate, ScoreRequest, ScorerConfig, fnv1a_64,
 };
@@ -30,11 +30,11 @@ pub const ENV_AGENT_COMPACTION_AGY_MIN_BYTES: &str = "AGENT_COMPACTION_AGY_MIN_B
 /// Environment variable configuring the byte growth step between subsequent `agy` pre-compact runs.
 pub const ENV_AGENT_COMPACTION_AGY_STEP_BYTES: &str = "AGENT_COMPACTION_AGY_STEP_BYTES";
 
-/// Default minimum transcript size in bytes for `agy` byte-step gating.
-pub const DEFAULT_AGY_MIN_BYTES: u64 = 400_000;
+/// Default minimum transcript size in bytes for `agy` byte-step gating (~300K-400K tokens).
+pub const DEFAULT_AGY_MIN_BYTES: u64 = 1_600_000;
 
 /// Default byte growth step for `agy` byte-step gating.
-pub const DEFAULT_AGY_STEP_BYTES: u64 = 150_000;
+pub const DEFAULT_AGY_STEP_BYTES: u64 = 600_000;
 
 /// Default maximum number of high-salience turns to keep.
 pub const DEFAULT_TOP_TURNS: usize = 12;
@@ -816,20 +816,29 @@ fn extract_single_turn(index: usize, msg: &Value) -> Option<ExtractedTurn> {
         .unwrap_or(msg);
 
     let role = infer_role(obj, inner);
+    if role == "system" {
+        return None;
+    }
+
     let mut text_parts = Vec::new();
     collect_text_from_turn(inner, &mut text_parts);
     if text_parts.is_empty() && !std::ptr::eq(inner, msg) {
         collect_text_from_turn(msg, &mut text_parts);
     }
 
-    let text = text_parts
+    let raw_text = text_parts
         .into_iter()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
-        .join(" ");
+        .join("\n");
 
-    if text.is_empty() {
+    if raw_text.is_empty() {
+        return None;
+    }
+
+    let text = strip_injected_and_salience_blocks(&raw_text);
+    if text.is_empty() || is_tool_status_noise(&text) {
         return None;
     }
 
@@ -844,7 +853,9 @@ fn extract_single_turn(index: usize, msg: &Value) -> Option<ExtractedTurn> {
     };
 
     let is_mutating = message_has_mutating_tool(msg) || message_has_mutating_tool(inner);
-    let has_error = message_has_error_signal(msg) || message_has_error_signal(inner);
+    let has_error = has_structured_error_flag(msg)
+        || has_structured_error_flag(inner)
+        || text_has_error_signal(&text);
 
     Some(ExtractedTurn {
         index,
@@ -855,6 +866,271 @@ fn extract_single_turn(index: usize, msg: &Value) -> Option<ExtractedTurn> {
         has_error,
         raw: msg.clone(),
     })
+}
+
+fn has_structured_error_flag(msg: &Value) -> bool {
+    if msg.get("is_error").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+        return blocks
+            .iter()
+            .any(|b| b.get("is_error").and_then(Value::as_bool) == Some(true));
+    }
+    false
+}
+
+fn text_has_error_signal(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("error:")
+        || lower.contains("failed")
+        || lower.contains("panic")
+        || lower.contains("exception")
+        || lower.contains("traceback")
+        || lower.contains("exit code")
+}
+
+/// Returns the byte slice starting at `offset` lowercased for ASCII case-insensitive matching.
+/// Preserves exact byte offsets for ASCII tags (safe with arbitrary UTF-8 content because
+/// ASCII bytes `0x00..=0x7F` never appear inside multi-byte UTF-8 sequences).
+fn find_ascii_ci(haystack: &str, needle_lower_ascii: &[u8], from: usize) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    let n = needle_lower_ascii.len();
+    if n == 0 || from + n > bytes.len() {
+        return None;
+    }
+    for i in from..=(bytes.len() - n) {
+        if bytes[i..i + n]
+            .iter()
+            .zip(needle_lower_ascii.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Strips `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` blocks (case-insensitive, multiline,
+/// tracking nesting depth across nested blocks, handling multiple sibling blocks,
+/// orphan closing tags, and unclosed outer or inner `<SYSTEM_MESSAGE>` safely without
+/// panicking on UTF-8 char boundaries).
+fn strip_system_message_blocks(input: &str) -> String {
+    const OPEN_TAG: &[u8] = b"<system_message>";
+    const CLOSE_TAG: &[u8] = b"</system_message>";
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+
+    while let Some(open_pos) = find_ascii_ci(input, OPEN_TAG, cursor) {
+        if input.is_char_boundary(cursor) && input.is_char_boundary(open_pos) {
+            out.push_str(&input[cursor..open_pos]);
+        }
+
+        let mut depth: usize = 1;
+        let mut scan = open_pos + OPEN_TAG.len();
+        let mut closed = false;
+
+        while depth > 0 {
+            let next_open = find_ascii_ci(input, OPEN_TAG, scan);
+            let next_close = find_ascii_ci(input, CLOSE_TAG, scan);
+
+            match (next_open, next_close) {
+                (Some(o), Some(c)) if o < c => {
+                    depth += 1;
+                    scan = o + OPEN_TAG.len();
+                }
+                (_, Some(c)) => {
+                    depth -= 1;
+                    scan = c + CLOSE_TAG.len();
+                    if depth == 0 {
+                        closed = true;
+                    }
+                }
+                (Some(_), None) | (None, None) => {
+                    // Unclosed outer or inner <SYSTEM_MESSAGE>: drop the remainder safely.
+                    cursor = input.len();
+                    break;
+                }
+            }
+        }
+
+        if closed {
+            cursor = scan;
+            let next_is_ws = input[cursor..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace);
+            let prev_is_ws = out.chars().next_back().is_some_and(char::is_whitespace);
+            if !out.is_empty() && !prev_is_ws && !next_is_ws {
+                out.push(' ');
+            }
+        } else {
+            break;
+        }
+    }
+
+    if cursor < input.len() && input.is_char_boundary(cursor) {
+        out.push_str(&input[cursor..]);
+    }
+    out
+}
+
+const SALIENCE_BLOCK_HEADERS: &[&str] = &[
+    "Pre-compaction salience highlights (include these in the checkpoint):",
+    "Active pinned skills to preserve:",
+    "Additional compaction instructions:",
+];
+
+/// Strips standalone prior `agent-compaction` salience highlight blocks (header line plus
+/// following bullet/blank continuation lines).
+fn strip_salience_blocks(input: &str) -> String {
+    let mut kept_lines = Vec::new();
+    let mut in_salience_block = false;
+
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if SALIENCE_BLOCK_HEADERS
+            .iter()
+            .any(|header| trimmed.eq_ignore_ascii_case(header) || trimmed.starts_with(header))
+        {
+            in_salience_block = true;
+            continue;
+        }
+
+        if in_salience_block {
+            if trimmed.is_empty() {
+                // Blank line may separate multiple salience sections; stay ready to strip the next header.
+                in_salience_block = false;
+                continue;
+            }
+            if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+                continue;
+            }
+            in_salience_block = false;
+        }
+
+        kept_lines.push(line);
+    }
+
+    kept_lines.join("\n").trim().to_owned()
+}
+
+fn strip_injected_and_salience_blocks(input: &str) -> String {
+    let without_system = strip_system_message_blocks(input);
+    // Strip inline salience headers that might appear on the same line after flattening
+    // (e.g., joined content blocks with spaces rather than newlines).
+    let without_inline = strip_inline_salience_headers(&without_system);
+    strip_salience_blocks(&without_inline)
+}
+
+fn strip_inline_salience_headers(input: &str) -> String {
+    let mut result = input.to_owned();
+    for header in SALIENCE_BLOCK_HEADERS {
+        let header_lower = header.to_ascii_lowercase();
+        let mut cursor = 0;
+        while let Some(pos) = find_ascii_ci(&result, header_lower.as_bytes(), cursor) {
+            if !result.is_char_boundary(pos) {
+                break;
+            }
+            // If the header is already at the start of a line, let `strip_salience_blocks`
+            // handle it cleanly so bullet lines are removed together.
+            let prev = result[..pos].chars().next_back();
+            if prev.is_none() || prev == Some('\n') {
+                cursor = pos + header.len();
+                continue;
+            }
+            result.insert(pos, '\n');
+            cursor = pos + 1 + header.len();
+        }
+    }
+    result
+}
+
+/// Returns true if the remaining text is purely tool-status / command-exit / boilerplate noise.
+fn is_tool_status_noise(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    let mut has_substantive = false;
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if is_noise_token_sequence(line) {
+            continue;
+        }
+        has_substantive = true;
+        break;
+    }
+    !has_substantive
+}
+
+fn is_noise_token_sequence(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+
+    // Exact/prefix boilerplate lines.
+    if lower == "command output:"
+        || lower == "ok"
+        || lower == "done"
+        || lower == "success"
+        || lower == "completed"
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("command exited with code ")
+        && is_exit_code_suffix(rest)
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("exit code:")
+        && is_exit_code_suffix(rest.trim())
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("status=")
+        && is_status_value(rest)
+    {
+        return true;
+    }
+
+    // One or more bare `[tool_use:...]` / `[functionCall:...]` markers (optionally separated by spaces).
+    let mut rest = line.trim();
+    let mut matched_marker = false;
+    while !rest.is_empty() {
+        let lower_rest = rest.to_ascii_lowercase();
+        if lower_rest.starts_with("[tool_use:") || lower_rest.starts_with("[functioncall:") {
+            let Some(end) = rest.find(']') else {
+                return false;
+            };
+            matched_marker = true;
+            rest = rest[end + 1..].trim_start();
+        } else {
+            return false;
+        }
+    }
+    matched_marker
+}
+
+fn is_exit_code_suffix(s: &str) -> bool {
+    let s = s.trim_end_matches('.');
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+}
+
+fn is_status_value(s: &str) -> bool {
+    let val = s.trim_end_matches(['.', ',', ';']);
+    matches!(
+        val,
+        "completed" | "complete" | "ok" | "done" | "success" | "succeeded" | "running" | "pending"
+    )
+}
+
+fn normalized_fingerprint(text: &str) -> u64 {
+    let normalized = collapse_whitespace(text).to_ascii_lowercase();
+    fnv1a_64(&normalized)
 }
 
 fn infer_role(outer: &serde_json::Map<String, Value>, inner: &Value) -> String {
@@ -974,7 +1250,7 @@ fn score_and_select_turns(turns: &[ExtractedTurn], options: &PreCompactOptions) 
         .enumerate()
         .map(|(pos, turn)| ScoreCandidate {
             id: format!("turn-{}", turn.index),
-            content_key: fnv1a_64(&turn.preview),
+            content_key: normalized_fingerprint(&turn.preview),
             preview: turn.preview.clone(),
             tokens: estimate_tokens_str(&turn.text),
             role: turn.role.clone(),
@@ -1022,17 +1298,28 @@ fn score_and_select_turns(turns: &[ExtractedTurn], options: &PreCompactOptions) 
         })
         .collect();
 
-    // Select top-K by highest score (tie-breaking toward more recent turns).
+    // Select top-K unique turns by highest score (tie-breaking toward more recent turns).
     scored.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
             .then_with(|| b.index.cmp(&a.index))
     });
-    scored.truncate(options.top);
+
+    let mut seen_fingerprints: HashSet<u64> = HashSet::new();
+    let mut unique_scored = Vec::with_capacity(scored.len().min(options.top));
+    for turn in scored {
+        let fp = normalized_fingerprint(&turn.preview);
+        if seen_fingerprints.insert(fp) {
+            unique_scored.push(turn);
+            if unique_scored.len() >= options.top {
+                break;
+            }
+        }
+    }
 
     // Preserve chronological order in output.
-    scored.sort_by_key(|t| t.index);
-    scored
+    unique_scored.sort_by_key(|t| t.index);
+    unique_scored
 }
 
 fn push_unique_non_empty(out: &mut Vec<String>, candidate: &str) {
@@ -1081,4 +1368,255 @@ fn record_telemetry(
         duration_ms: start.elapsed().as_millis() as u64,
     };
     let _ = sink.record_serializable(&event);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn agy_byte_step_defaults_are_raised() {
+        assert_eq!(DEFAULT_AGY_MIN_BYTES, 1_600_000);
+        assert_eq!(DEFAULT_AGY_STEP_BYTES, 600_000);
+
+        let path = Path::new("/tmp/test-agy.jsonl");
+        assert!(!should_fire_agy_gate(
+            None,
+            "s1",
+            path,
+            1_599_999,
+            DEFAULT_AGY_MIN_BYTES,
+            DEFAULT_AGY_STEP_BYTES,
+        ));
+        assert!(should_fire_agy_gate(
+            None,
+            "s1",
+            path,
+            1_600_000,
+            DEFAULT_AGY_MIN_BYTES,
+            DEFAULT_AGY_STEP_BYTES,
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        store
+            .save_watermark(&TranscriptWatermark {
+                session_id: "s1".to_owned(),
+                transcript_path: path.display().to_string(),
+                last_bytes: 1_600_000,
+                updated_at: "2027-01-01T00:00:00Z".to_owned(),
+            })
+            .unwrap();
+        assert!(!should_fire_agy_gate(
+            Some(&store),
+            "s1",
+            path,
+            2_199_999,
+            DEFAULT_AGY_MIN_BYTES,
+            DEFAULT_AGY_STEP_BYTES,
+        ));
+        assert!(should_fire_agy_gate(
+            Some(&store),
+            "s1",
+            path,
+            2_200_000,
+            DEFAULT_AGY_MIN_BYTES,
+            DEFAULT_AGY_STEP_BYTES,
+        ));
+    }
+
+    #[test]
+    fn strip_system_message_blocks_handles_case_multiline_utf8_and_unclosed() {
+        // Single & case-insensitive
+        assert_eq!(
+            strip_system_message_blocks("before <SYSTEM_MESSAGE>secret</SYSTEM_MESSAGE> after")
+                .trim(),
+            "before  after"
+        );
+        assert_eq!(
+            strip_system_message_blocks("before<SYSTEM_MESSAGE>secret</SYSTEM_MESSAGE>after")
+                .trim(),
+            "before after"
+        );
+        assert_eq!(
+            strip_system_message_blocks("a <system_message>line1\nline2</System_Message> b").trim(),
+            "a  b"
+        );
+        // Multiple blocks
+        let multi = "Keep 1 <SYSTEM_MESSAGE>drop 1</SYSTEM_MESSAGE> Keep 2 <system_message>drop 2</system_message> Keep 3";
+        let cleaned = strip_system_message_blocks(multi);
+        assert!(cleaned.contains("Keep 1"));
+        assert!(cleaned.contains("Keep 2"));
+        assert!(cleaned.contains("Keep 3"));
+        assert!(!cleaned.contains("drop 1"));
+        assert!(!cleaned.contains("drop 2"));
+        // UTF-8 multibyte text around and inside tags (must not panic)
+        let utf8 = "สวัสดี <SYSTEM_MESSAGE>ข้อผิดพลาด error: failed 🚀</SYSTEM_MESSAGE> จบแล้ว";
+        let cleaned_utf8 = strip_system_message_blocks(utf8);
+        assert!(cleaned_utf8.contains("สวัสดี"));
+        assert!(cleaned_utf8.contains("จบแล้ว"));
+        assert!(!cleaned_utf8.contains("error:"));
+        assert!(!cleaned_utf8.contains("🚀"));
+        // Unclosed trailing <SYSTEM_MESSAGE>
+        let unclosed = "User goal café <SYSTEM_MESSAGE>trailing unclosed error: panic";
+        assert_eq!(
+            strip_system_message_blocks(unclosed).trim(),
+            "User goal café"
+        );
+    }
+
+    #[test]
+    fn strip_system_message_blocks_handles_nested_and_orphan_tags() {
+        // Nested blocks with outer text before/after and mixed casing.
+        let nested = "Before <SYSTEM_MESSAGE>outer head <system_message>inner secret</System_Message> outer tail</system_message> After";
+        let cleaned = strip_system_message_blocks(nested);
+        assert!(cleaned.contains("Before"));
+        assert!(cleaned.contains("After"));
+        assert!(!cleaned.contains("outer head"));
+        assert!(!cleaned.contains("inner secret"));
+        assert!(!cleaned.contains("outer tail"));
+        assert!(!cleaned.to_ascii_lowercase().contains("system_message"));
+
+        // Nested with unclosed outer tag drops through end of string.
+        let nested_unclosed = "Keep <SYSTEM_MESSAGE>outer <system_message>inner</SYSTEM_MESSAGE> still unclosed outer";
+        assert_eq!(strip_system_message_blocks(nested_unclosed).trim(), "Keep");
+
+        // Orphan closing tag does not panic or drop valid content.
+        let orphan = "Prefix </SYSTEM_MESSAGE> Suffix";
+        assert_eq!(strip_system_message_blocks(orphan), orphan);
+
+        // Adjacent nested and sibling blocks with multibyte UTF-8.
+        let mixed = "เริ่ม<SYSTEM_MESSAGE>ชั้น1\n<System_Message>ชั้น2</SYSTEM_MESSAGE>\nท้าย1</system_message>กลาง<SYSTEM_MESSAGE>พี่น้อง</SYSTEM_MESSAGE>จบ";
+        assert_eq!(strip_system_message_blocks(mixed), "เริ่ม กลาง จบ");
+    }
+
+    #[test]
+    fn strip_salience_blocks_is_idempotent_and_prevents_recursive_reinjection() {
+        let messages = vec![
+            json!({"role": "user", "content": "error: build failed in crate alpha"}),
+            json!({"role": "assistant", "content": "fixed alpha and all tests pass"}),
+        ];
+
+        let opts = PreCompactOptions {
+            format: PreCompactOutputFormat::Agy,
+            threshold: 0.40,
+            ..Default::default()
+        };
+        let discovery = HookDiscoveryConfig::default();
+
+        let stdin_first = serde_json::to_string(&json!({
+            "session_id": "idem-1",
+            "messages": messages,
+        }))
+        .unwrap();
+        let first_out = run_pre_compact(opts.clone(), &discovery, Some(&stdin_first)).unwrap();
+        let first_val: Value = serde_json::from_str(&first_out).unwrap();
+        let injected_text = first_val["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("injected systemMessage string");
+        assert!(injected_text.contains("Pre-compaction salience highlights"));
+
+        // Feed the injected output back as both a `system` message AND a `user` message
+        // wrapping `<SYSTEM_MESSAGE>` AND a standalone `user` message containing the salience block.
+        let reinjected_only = vec![
+            json!({"role": "system", "content": injected_text}),
+            json!({"role": "user", "content": format!("<SYSTEM_MESSAGE>\n{injected_text}\n</SYSTEM_MESSAGE>")}),
+            json!({"role": "user", "content": injected_text}),
+        ];
+        let stdin_second = serde_json::to_string(&json!({
+            "session_id": "idem-2",
+            "messages": reinjected_only,
+        }))
+        .unwrap();
+        let second_out = run_pre_compact(opts, &discovery, Some(&stdin_second)).unwrap();
+        assert_eq!(second_out, "{}");
+    }
+
+    #[test]
+    fn stripped_system_message_does_not_trigger_has_error() {
+        let msg = json!({
+            "role": "user",
+            "content": "Discuss release notes.\n<SYSTEM_MESSAGE>error: failed panic traceback exit code 1</SYSTEM_MESSAGE>"
+        });
+        let turn = extract_single_turn(0, &msg).expect("turn kept");
+        assert!(!turn.has_error);
+        assert_eq!(turn.text, "Discuss release notes.");
+    }
+
+    #[test]
+    fn system_role_and_tool_status_noise_are_filtered_out() {
+        assert!(
+            extract_single_turn(0, &json!({"role": "system", "content": "error: sys"})).is_none()
+        );
+        assert!(
+            extract_single_turn(
+                1,
+                &json!({"role": "assistant", "content": "[tool_use:run_command]"})
+            )
+            .is_none()
+        );
+        assert!(
+            extract_single_turn(
+                2,
+                &json!({"role": "assistant", "content": "[functionCall:read_file]"})
+            )
+            .is_none()
+        );
+        assert!(
+            extract_single_turn(
+                3,
+                &json!({"role": "tool", "content": "Command exited with code 0"})
+            )
+            .is_none()
+        );
+        assert!(extract_single_turn(4, &json!({"role": "tool", "content": "Command output:\nstatus=completed\nExit code: 0"})).is_none());
+        assert!(
+            extract_single_turn(
+                5,
+                &json!({"role": "assistant", "content": "status=completed"})
+            )
+            .is_none()
+        );
+        assert!(extract_single_turn(6, &json!({"role": "user", "content": "<SYSTEM_MESSAGE>only injected</SYSTEM_MESSAGE>"})).is_none());
+
+        // Substantive content alongside a tool marker is preserved.
+        let substantive = json!({
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "name": "edit_file"},
+                {"type": "text", "text": "Updated config default to 400000 tokens."}
+            ]
+        });
+        let kept = extract_single_turn(7, &substantive).expect("substantive turn kept");
+        assert!(kept.text.contains("Updated config default"));
+    }
+
+    #[test]
+    fn deduplicates_repeated_and_whitespace_equivalent_turns() {
+        let messages = vec![
+            json!({"role": "user", "content": "Error: build failed in module alpha"}),
+            json!({"role": "user", "content": "  error:   build\tfailed\nin  module   alpha  "}),
+            json!({"role": "assistant", "content": "Fixed module beta error: panic resolved"}),
+        ];
+        let opts = PreCompactOptions {
+            format: PreCompactOutputFormat::Json,
+            threshold: 0.40,
+            top: 10,
+            ..Default::default()
+        };
+        let stdin = serde_json::to_string(&json!({
+            "session_id": "dedup-1",
+            "messages": messages,
+        }))
+        .unwrap();
+        let out = run_pre_compact(opts, &HookDiscoveryConfig::default(), Some(&stdin)).unwrap();
+        let parsed: PreCompactJsonOutput = serde_json::from_str(&out).unwrap();
+        let alpha_count = parsed
+            .kept
+            .iter()
+            .filter(|t| t.preview.to_ascii_lowercase().contains("module alpha"))
+            .count();
+        assert_eq!(alpha_count, 1, "expected duplicate turn to be emitted once");
+    }
 }

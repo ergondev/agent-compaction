@@ -78,7 +78,7 @@ fn budget_tier_end_to_end_pre_compact_and_cli() {
     cfg.threshold_tokens_explicit = th_exp;
     cfg.target_tokens_explicit = tg_exp;
 
-    assert_eq!(cfg.effective_limits_for_request(None), (100_000, 60_000));
+    assert_eq!(cfg.effective_limits_for_request(None), (200_000, 120_000));
     assert_eq!(
         cfg.effective_limits_for_request(Some(65_536)),
         (39_321, 26_214)
