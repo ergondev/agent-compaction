@@ -245,11 +245,11 @@ pub struct PreCompactArgs {
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
 
-    /// Minimum transcript byte size before `--format agy` fires (or `$AGENT_COMPACTION_AGY_MIN_BYTES`, default `400000`).
+    /// Minimum transcript byte size before `--format agy` fires (or `$AGENT_COMPACTION_AGY_MIN_BYTES`, default `1600000`).
     #[arg(long)]
     pub min_bytes: Option<u64>,
 
-    /// Byte growth step between subsequent `--format agy` runs (or `$AGENT_COMPACTION_AGY_STEP_BYTES`, default `150000`).
+    /// Byte growth step between subsequent `--format agy` runs (or `$AGENT_COMPACTION_AGY_STEP_BYTES`, default `600000`).
     #[arg(long)]
     pub step_bytes: Option<u64>,
 
@@ -1499,15 +1499,15 @@ mod tests {
         );
         assert_eq!(
             resolve_proxy_budget(Some(BudgetTier::Small), None, None),
-            (48_000, 24_000, false, false)
+            (100_000, 55_000, false, false)
         );
         assert_eq!(
             resolve_proxy_budget(Some(BudgetTier::Medium), Some(90_000), None),
-            (90_000, 60_000, true, false)
+            (90_000, 120_000, true, false)
         );
         assert_eq!(
             resolve_proxy_budget(Some(BudgetTier::Frontier), None, Some(80_000)),
-            (200_000, 80_000, false, true)
+            (400_000, 80_000, false, true)
         );
         assert_eq!(
             resolve_proxy_budget(Some(BudgetTier::Small), Some(70_000), Some(35_000)),
@@ -1520,15 +1520,15 @@ mod tests {
         );
         assert_eq!(
             resolve_compact_target_tokens(Some(BudgetTier::Small), None),
-            24_000
+            55_000
         );
         assert_eq!(
             resolve_compact_target_tokens(Some(BudgetTier::Medium), None),
-            60_000
+            120_000
         );
         assert_eq!(
             resolve_compact_target_tokens(Some(BudgetTier::Frontier), None),
-            120_000
+            240_000
         );
         assert_eq!(
             resolve_compact_target_tokens(Some(BudgetTier::Small), Some(32_000)),

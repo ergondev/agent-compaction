@@ -107,8 +107,8 @@ agent-compaction pre-compact --format codex
 # Gemini CLI PreCompress hook (emits systemMessage + hookSpecificOutput)
 agent-compaction pre-compact --format gemini
 
-# Antigravity (agy) hook with byte-step gating (default 400000 min / 150000 step)
-agent-compaction pre-compact --format agy --min-bytes 400000 --step-bytes 150000
+# Antigravity (agy) hook with byte-step gating (default 1600000 min / 600000 step)
+agent-compaction pre-compact --format agy --min-bytes 1600000 --step-bytes 600000
 ```
 
 ### `proxy`
@@ -127,14 +127,14 @@ agent-compaction proxy \
   --scorer-fallback-url http://127.0.0.1:9100/score \
   --mode proactive \
   --budget-tier frontier \
-  --threshold-tokens 200000 \
-  --target-tokens 120000 \
+  --threshold-tokens 400000 \
+  --target-tokens 240000 \
   --inline-wait-ms 6000 \
   --log-file ./compaction.jsonl
 ```
 
-- **Proxy modes**: `--mode <proactive|overflow-only|passthrough>` (or `AGENT_COMPACTION_PROXY_MODE`, default `proactive`) controls when requests are rewritten. `proactive` splices cached prefixes, compacts above threshold (falling back to in-process deterministic compaction — bypassing external hooks and HTTP scorers — if `inline_wait_ms` expires at or above the model context window, or at or above the default 200K threshold when the window is unknown and no larger prompt has succeeded), and retries on overflow. `overflow-only` forwards normal turns untouched (keeping upstream prompt caches hot and letting client-native auto-compaction trigger naturally) and runs deterministic compaction only when upstream reports overflow without populating the prefix cache. `passthrough` forwards HTTP requests and responses untouched with no compaction or overflow retry (WebSocket upgrades are still rejected with `426 Upgrade Required` and `max_compact_bytes` is still enforced).
-- **Budget tiers**: `--budget-tier <small|medium|frontier>` (or `AGENT_COMPACTION_BUDGET_TIER`) sets default trigger/target budgets on `compact`, `pre-compact`, and `proxy` (`small`: `48000`/`24000`, `medium`: `100000`/`60000`, `frontier`: `200000`/`120000`). Explicit `--threshold-tokens` and `--target-tokens` override the tier defaults. When a budget tier is active and a model context window is known (`--model-context-window=<model>=<tokens>` or learned from upstream overflow), unset limits are capped at `60%` trigger / `40%` target of that window. Use `--model-context-window=<model>=<tokens>` when `<model>` starts with `-`. When neither `--budget-tier` nor explicit overrides are set, legacy defaults remain unchanged.
+- **Proxy modes**: `--mode <proactive|overflow-only|passthrough>` (or `AGENT_COMPACTION_PROXY_MODE`, default `proactive`) controls when requests are rewritten. `proactive` splices cached prefixes, compacts above threshold (falling back to in-process deterministic compaction — bypassing external hooks and HTTP scorers — if `inline_wait_ms` expires at or above the model context window, or at or above the default 400K threshold when the window is unknown and no larger prompt has succeeded), and retries on overflow. `overflow-only` forwards normal turns untouched (keeping upstream prompt caches hot and letting client-native auto-compaction trigger naturally) and runs deterministic compaction only when upstream reports overflow without populating the prefix cache. `passthrough` forwards HTTP requests and responses untouched with no compaction or overflow retry (WebSocket upgrades are still rejected with `426 Upgrade Required` and `max_compact_bytes` is still enforced).
+- **Budget tiers**: `--budget-tier <small|medium|frontier>` (or `AGENT_COMPACTION_BUDGET_TIER`) sets default trigger/target budgets on `compact`, `pre-compact`, and `proxy` (`small`: `100000`/`55000`, `medium`: `200000`/`120000`, `frontier`: `400000`/`240000`). Explicit `--threshold-tokens` and `--target-tokens` override the tier defaults. When a budget tier is active and a model context window is known (`--model-context-window=<model>=<tokens>` or learned from upstream overflow), unset limits are capped at `60%` trigger / `40%` target of that window. Use `--model-context-window=<model>=<tokens>` when `<model>` starts with `-`. When neither `--budget-tier` nor explicit overrides are set, legacy defaults remain unchanged.
 - **Multi-route mapping**: Repeatable `--route <prefix>=<upstream_url>` rules match by longest path prefix (exact prefix or followed by `/` or `?`), strip the matched prefix while preserving `/` and query strings, and fall back to `--upstream` if configured (otherwise returning `404 Not Found`). At least one `--route` or `--upstream` is required.
 - **Readiness**: `--port-file <path>` writes the bound numeric port atomically once the listener is accepting connections.
 - **HTTPS upstreams & custom CAs**: Both `http://` and `https://` upstreams (and scorer endpoints) are supported natively via `rustls` and Mozilla WebPKI roots; pass `--ca-cert <path>` (or `AGENT_COMPACTION_CA_CERT`) to add a custom PEM root CA bundle without weakening default verification.
@@ -288,8 +288,8 @@ Hooks are discovered from `$AGENT_COMPACTION_HOOKS` (inline JSON or path to a JS
 | `AGENT_COMPACTION_SCORER_URL` | Optional primary HTTP/HTTPS salience scorer endpoint URL |
 | `AGENT_COMPACTION_SCORER_FALLBACK_URL` | Optional secondary HTTP/HTTPS salience scorer endpoint URL used on primary failure |
 | `AGENT_COMPACTION_SCORER_TIMEOUT_MS` | Timeout in milliseconds for HTTP salience scorer calls (default `4000`) |
-| `AGENT_COMPACTION_AGY_MIN_BYTES` | Minimum transcript byte size before `pre-compact --format agy` fires (default `400000`) |
-| `AGENT_COMPACTION_AGY_STEP_BYTES` | Byte growth step between subsequent `pre-compact --format agy` runs (default `150000`) |
+| `AGENT_COMPACTION_AGY_MIN_BYTES` | Minimum transcript byte size before `pre-compact --format agy` fires (default `1600000`) |
+| `AGENT_COMPACTION_AGY_STEP_BYTES` | Byte growth step between subsequent `pre-compact --format agy` runs (default `600000`) |
 
 ## Development
 

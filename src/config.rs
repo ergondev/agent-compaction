@@ -18,11 +18,11 @@ pub const BUDGET_TIER_WINDOW_TARGET_PCT: u64 = 40;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum BudgetTier {
-    /// Small models / tight context windows (`48_000` trigger, `24_000` target).
+    /// Small models / tight context windows (`100_000` trigger, `55_000` target).
     Small,
-    /// Medium models / balanced context windows (`100_000` trigger, `60_000` target).
+    /// Medium models / balanced context windows (`200_000` trigger, `120_000` target).
     Medium,
-    /// Frontier models / large context windows (`200_000` trigger, `120_000` target).
+    /// Frontier models / large context windows (`400_000` trigger, `240_000` target).
     Frontier,
 }
 
@@ -39,18 +39,18 @@ impl BudgetTier {
     /// Returns the default compaction trigger threshold in tokens for this tier.
     pub const fn threshold_tokens(self) -> u64 {
         match self {
-            Self::Small => 48_000,
-            Self::Medium => 100_000,
-            Self::Frontier => 200_000,
+            Self::Small => 100_000,
+            Self::Medium => 200_000,
+            Self::Frontier => 400_000,
         }
     }
 
     /// Returns the default post-compaction target budget in tokens for this tier.
     pub const fn target_tokens(self) -> u64 {
         match self {
-            Self::Small => 24_000,
-            Self::Medium => 60_000,
-            Self::Frontier => 120_000,
+            Self::Small => 55_000,
+            Self::Medium => 120_000,
+            Self::Frontier => 240_000,
         }
     }
 
@@ -129,9 +129,9 @@ mod tests {
 
     #[test]
     fn defaults_match_contract() {
-        assert_eq!(BudgetTier::Small.defaults(), (48_000, 24_000));
-        assert_eq!(BudgetTier::Medium.defaults(), (100_000, 60_000));
-        assert_eq!(BudgetTier::Frontier.defaults(), (200_000, 120_000));
+        assert_eq!(BudgetTier::Small.defaults(), (100_000, 55_000));
+        assert_eq!(BudgetTier::Medium.defaults(), (200_000, 120_000));
+        assert_eq!(BudgetTier::Frontier.defaults(), (400_000, 240_000));
     }
 
     #[test]

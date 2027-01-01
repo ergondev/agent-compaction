@@ -40,10 +40,10 @@ pub use http::{
 pub use prefix_cache::{PrefixCache, PrefixSnapshot, fingerprint_messages};
 
 /// Default token threshold at which the proxy triggers automatic compaction.
-pub const DEFAULT_THRESHOLD_TOKENS: u64 = 200_000;
+pub const DEFAULT_THRESHOLD_TOKENS: u64 = 400_000;
 
 /// Default post-compaction target token budget.
-pub const DEFAULT_TARGET_TOKENS: u64 = 120_000;
+pub const DEFAULT_TARGET_TOKENS: u64 = 240_000;
 
 /// Default bounded inline wait ceiling in milliseconds before failing open or
 /// invoking in-process deterministic fallback on oversized payloads.
@@ -1669,7 +1669,7 @@ mod tests {
         cfg.budget_tier = Some(BudgetTier::Medium);
         cfg.threshold_tokens = BudgetTier::Medium.threshold_tokens();
         cfg.target_tokens = BudgetTier::Medium.target_tokens();
-        assert_eq!(cfg.effective_limits_for_request(None), (100_000, 60_000));
+        assert_eq!(cfg.effective_limits_for_request(None), (200_000, 120_000));
         assert_eq!(
             cfg.effective_limits_for_request(Some(65_536)),
             (65_536 * 60 / 100, 65_536 * 40 / 100)
@@ -1682,25 +1682,25 @@ mod tests {
         frontier_cfg.target_tokens = BudgetTier::Frontier.target_tokens();
         assert_eq!(
             frontier_cfg.effective_limits_for_request(None),
-            (200_000, 120_000)
+            (400_000, 240_000)
         );
         assert_eq!(
             frontier_cfg.effective_limits_for_request(Some(65_536)),
             (39_321, 26_214)
         );
 
-        // Small tier on 65,536 window: threshold caps 48,000 -> 39,321; target 24,000 < 26,214 stays 24,000.
+        // Small tier on 65,536 window caps 100,000 -> 39,321 and 55,000 -> 26,214.
         let mut small_cfg = ProxyConfig::new("127.0.0.1:0", upstream.clone());
         small_cfg.budget_tier = Some(BudgetTier::Small);
         small_cfg.threshold_tokens = BudgetTier::Small.threshold_tokens();
         small_cfg.target_tokens = BudgetTier::Small.target_tokens();
         assert_eq!(
             small_cfg.effective_limits_for_request(None),
-            (48_000, 24_000)
+            (100_000, 55_000)
         );
         assert_eq!(
             small_cfg.effective_limits_for_request(Some(65_536)),
-            (39_321, 24_000)
+            (39_321, 26_214)
         );
 
         // Explicit --threshold-tokens and --target-tokens win over window cap.
