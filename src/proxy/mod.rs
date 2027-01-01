@@ -1252,6 +1252,10 @@ fn inspect_wire_request(req: &http::HttpRequest, state: &ProxyState) -> Option<P
     if !req.method.eq_ignore_ascii_case("POST") || req.body.is_empty() {
         return None;
     }
+    if !is_compaction_eligible_target(&req.target) {
+        return None;
+    }
+
     let json: Value = serde_json::from_slice(&req.body).ok()?;
     if !json.is_object() {
         return None;
@@ -1318,6 +1322,24 @@ fn inspect_wire_request(req: &http::HttpRequest, state: &ProxyState) -> Option<P
     })
 }
 
+/// Returns `false` for non-generation Gemini / Cloud Code Assist RPC endpoints
+/// (such as `:countTokens`, `:loadCodeAssist`, `:fetchAvailableModels`, `:onboardUser`)
+/// so they pass through transparently without mutating payloads, `PrefixCache`, or stats.
+fn is_compaction_eligible_target(target: &str) -> bool {
+    let path = target.split('?').next().unwrap_or(target);
+    let lower = path.to_ascii_lowercase();
+
+    // Gemini / Cloud Code Assist RPC action suffix (`...:<action>`).
+    if let Some((_, action)) = lower.rsplit_once(':')
+        && !action.contains('/')
+        && !matches!(action, "generatecontent" | "streamgeneratecontent")
+    {
+        return false;
+    }
+
+    true
+}
+
 fn extract_model(json: &Value, target: &str) -> String {
     if let Some(m) = json.get("model").and_then(Value::as_str)
         && !m.trim().is_empty()
@@ -1355,6 +1377,22 @@ fn extract_session_id(req: &http::HttpRequest, json: &Value) -> String {
             {
                 return v.trim().to_owned();
             }
+        }
+    }
+    if let Some(req_obj) = json.get("request").and_then(Value::as_object) {
+        for key in ["session_id", "sessionId"] {
+            if let Some(v) = req_obj.get(key).and_then(Value::as_str)
+                && !v.trim().is_empty()
+            {
+                return v.trim().to_owned();
+            }
+        }
+    }
+    for key in ["session_id", "sessionId"] {
+        if let Some(v) = json.get(key).and_then(Value::as_str)
+            && !v.trim().is_empty()
+        {
+            return v.trim().to_owned();
         }
     }
     "proxy-session".to_owned()
@@ -1767,5 +1805,87 @@ mod tests {
             resolve_model_context_window(&state, "custom-model"),
             Some(32_768)
         );
+    }
+
+    #[test]
+    fn is_compaction_eligible_target_filters_non_generation_gemini_endpoints() {
+        assert!(!is_compaction_eligible_target("/v1internal:loadCodeAssist"));
+        assert!(!is_compaction_eligible_target(
+            "/v1internal:fetchAvailableModels"
+        ));
+        assert!(!is_compaction_eligible_target("/v1internal:onboardUser"));
+        assert!(!is_compaction_eligible_target("/v1internal:countTokens"));
+        assert!(!is_compaction_eligible_target(
+            "/v1beta/models/gemini-4-neon:countTokens"
+        ));
+        assert!(!is_compaction_eligible_target(
+            "/v1beta/models/gemini-4-neon:countTokens?key=abc"
+        ));
+
+        assert!(is_compaction_eligible_target("/v1internal:generateContent"));
+        assert!(is_compaction_eligible_target(
+            "/v1internal:streamGenerateContent?alt=sse"
+        ));
+        assert!(is_compaction_eligible_target(
+            "/v1beta/models/gemini-4-neon:generateContent"
+        ));
+        assert!(is_compaction_eligible_target(
+            "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
+        ));
+        assert!(is_compaction_eligible_target("/v1/messages"));
+        assert!(is_compaction_eligible_target("/v1/chat/completions"));
+        assert!(is_compaction_eligible_target("/v1/responses"));
+    }
+
+    #[test]
+    fn extract_session_id_supports_cloud_code_assist_fields_without_user_prompt_id() {
+        let make_req = |headers: Vec<(String, String)>| http::HttpRequest {
+            method: "POST".to_owned(),
+            target: "/v1internal:streamGenerateContent?alt=sse".to_owned(),
+            version: "HTTP/1.1".to_owned(),
+            headers,
+            body: Vec::new(),
+        };
+
+        let req = make_req(vec![]);
+        let nested_snake = serde_json::json!({
+            "request": { "session_id": "agy-nested-snake" },
+            "user_prompt_id": "turn-1"
+        });
+        assert_eq!(extract_session_id(&req, &nested_snake), "agy-nested-snake");
+
+        let nested_camel = serde_json::json!({
+            "request": { "sessionId": "agy-nested-camel" },
+            "user_prompt_id": "turn-1"
+        });
+        assert_eq!(extract_session_id(&req, &nested_camel), "agy-nested-camel");
+
+        let top_snake = serde_json::json!({
+            "session_id": "agy-top-snake",
+            "user_prompt_id": "turn-1"
+        });
+        assert_eq!(extract_session_id(&req, &top_snake), "agy-top-snake");
+
+        let top_camel = serde_json::json!({
+            "sessionId": "agy-top-camel",
+            "user_prompt_id": "turn-1"
+        });
+        assert_eq!(extract_session_id(&req, &top_camel), "agy-top-camel");
+
+        // `user_prompt_id` changes per turn and must never be used as session_id.
+        let only_prompt_id = serde_json::json!({
+            "user_prompt_id": "turn-changing-id"
+        });
+        assert_eq!(extract_session_id(&req, &only_prompt_id), "proxy-session");
+
+        // Header and metadata take precedence over Cloud Code Assist body fields.
+        let with_meta = serde_json::json!({
+            "metadata": { "session_id": "meta-sess" },
+            "request": { "session_id": "agy-nested-snake" }
+        });
+        assert_eq!(extract_session_id(&req, &with_meta), "meta-sess");
+
+        let req_with_header = make_req(vec![("x-session-id".to_owned(), "hdr-sess".to_owned())]);
+        assert_eq!(extract_session_id(&req_with_header, &with_meta), "hdr-sess");
     }
 }
