@@ -912,7 +912,8 @@ fn find_ascii_ci(haystack: &str, needle_lower_ascii: &[u8], from: usize) -> Opti
 }
 
 /// Strips `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` blocks (case-insensitive, multiline,
-/// handling multiple blocks and unclosed trailing `<SYSTEM_MESSAGE>` safely without
+/// tracking nesting depth across nested blocks, handling multiple sibling blocks,
+/// orphan closing tags, and unclosed outer or inner `<SYSTEM_MESSAGE>` safely without
 /// panicking on UTF-8 char boundaries).
 fn strip_system_message_blocks(input: &str) -> String {
     const OPEN_TAG: &[u8] = b"<system_message>";
@@ -925,9 +926,37 @@ fn strip_system_message_blocks(input: &str) -> String {
         if input.is_char_boundary(cursor) && input.is_char_boundary(open_pos) {
             out.push_str(&input[cursor..open_pos]);
         }
-        let after_open = open_pos + OPEN_TAG.len();
-        if let Some(close_pos) = find_ascii_ci(input, CLOSE_TAG, after_open) {
-            cursor = close_pos + CLOSE_TAG.len();
+
+        let mut depth: usize = 1;
+        let mut scan = open_pos + OPEN_TAG.len();
+        let mut closed = false;
+
+        while depth > 0 {
+            let next_open = find_ascii_ci(input, OPEN_TAG, scan);
+            let next_close = find_ascii_ci(input, CLOSE_TAG, scan);
+
+            match (next_open, next_close) {
+                (Some(o), Some(c)) if o < c => {
+                    depth += 1;
+                    scan = o + OPEN_TAG.len();
+                }
+                (_, Some(c)) => {
+                    depth -= 1;
+                    scan = c + CLOSE_TAG.len();
+                    if depth == 0 {
+                        closed = true;
+                    }
+                }
+                (Some(_), None) | (None, None) => {
+                    // Unclosed outer or inner <SYSTEM_MESSAGE>: drop the remainder safely.
+                    cursor = input.len();
+                    break;
+                }
+            }
+        }
+
+        if closed {
+            cursor = scan;
             let next_is_ws = input[cursor..]
                 .chars()
                 .next()
@@ -937,8 +966,6 @@ fn strip_system_message_blocks(input: &str) -> String {
                 out.push(' ');
             }
         } else {
-            // Unclosed trailing <SYSTEM_MESSAGE>: drop the remainder safely.
-            cursor = input.len();
             break;
         }
     }
@@ -1437,6 +1464,31 @@ mod tests {
             strip_system_message_blocks(unclosed).trim(),
             "User goal café"
         );
+    }
+
+    #[test]
+    fn strip_system_message_blocks_handles_nested_and_orphan_tags() {
+        // Nested blocks with outer text before/after and mixed casing.
+        let nested = "Before <SYSTEM_MESSAGE>outer head <system_message>inner secret</System_Message> outer tail</system_message> After";
+        let cleaned = strip_system_message_blocks(nested);
+        assert!(cleaned.contains("Before"));
+        assert!(cleaned.contains("After"));
+        assert!(!cleaned.contains("outer head"));
+        assert!(!cleaned.contains("inner secret"));
+        assert!(!cleaned.contains("outer tail"));
+        assert!(!cleaned.to_ascii_lowercase().contains("system_message"));
+
+        // Nested with unclosed outer tag drops through end of string.
+        let nested_unclosed = "Keep <SYSTEM_MESSAGE>outer <system_message>inner</SYSTEM_MESSAGE> still unclosed outer";
+        assert_eq!(strip_system_message_blocks(nested_unclosed).trim(), "Keep");
+
+        // Orphan closing tag does not panic or drop valid content.
+        let orphan = "Prefix </SYSTEM_MESSAGE> Suffix";
+        assert_eq!(strip_system_message_blocks(orphan), orphan);
+
+        // Adjacent nested and sibling blocks with multibyte UTF-8.
+        let mixed = "เริ่ม<SYSTEM_MESSAGE>ชั้น1\n<System_Message>ชั้น2</SYSTEM_MESSAGE>\nท้าย1</system_message>กลาง<SYSTEM_MESSAGE>พี่น้อง</SYSTEM_MESSAGE>จบ";
+        assert_eq!(strip_system_message_blocks(mixed), "เริ่ม กลาง จบ");
     }
 
     #[test]
