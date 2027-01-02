@@ -672,8 +672,90 @@ fn spawn_auth_scorer_mock(
     (addr, handle)
 }
 
+type RecordedRequests = Vec<(String, Option<String>)>;
+
+fn spawn_same_origin_primary_and_fallback_mock(
+    primary_path: &'static str,
+    fallback_path: &'static str,
+    fallback_scores_body: &'static str,
+) -> (std::net::SocketAddr, thread::JoinHandle<RecordedRequests>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let handle = thread::spawn(move || {
+        let mut seen = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                            let content_len: usize = headers
+                                .lines()
+                                .find_map(|l| {
+                                    l.strip_prefix("Content-Length:")
+                                        .or_else(|| l.strip_prefix("content-length:"))
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if req_buf.len() >= pos + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            let headers_end = req_buf
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .unwrap_or(req_buf.len());
+            let headers = String::from_utf8_lossy(&req_buf[..headers_end]);
+            let req_path = headers
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_owned();
+            let auth_header = headers.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("authorization") {
+                    Some(v.trim().to_owned())
+                } else {
+                    None
+                }
+            });
+
+            let (status, body) = if req_path == primary_path {
+                ("500 Internal Server Error", r#"{"error":"primary failed"}"#)
+            } else if req_path == fallback_path {
+                ("200 OK", fallback_scores_body)
+            } else {
+                ("404 Not Found", r#"{"error":"not found"}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write response");
+            let _ = stream.flush();
+            seen.push((req_path, auth_header));
+        }
+        seen
+    });
+
+    (addr, handle)
+}
+
 #[test]
-fn scorer_config_with_api_key_file_sends_bearer_header_to_primary_and_fallback() {
+fn scorer_config_with_api_key_file_scopes_bearer_header_to_same_origin() {
     let dir = tempfile::tempdir().expect("tempdir");
     let key_path = dir.path().join("scorer.token");
     std::fs::write(&key_path, "top-secret-bearer-token\n").expect("write key");
@@ -702,36 +784,126 @@ fn scorer_config_with_api_key_file_sends_bearer_header_to_primary_and_fallback()
     assert_eq!(seen_auth.as_deref(), Some("Bearer top-secret-bearer-token"));
     assert_eq!(scores.get("t0"), Some(&0.91));
 
-    // Fallback also receives the Bearer header when primary fails.
+    // Same-origin fallback DOES receive the Bearer header when primary fails.
+    let (same_origin_addr, same_origin_handle) = spawn_same_origin_primary_and_fallback_mock(
+        "/primary",
+        "/fallback",
+        r#"{"scores":{"t0":0.77}}"#,
+    );
+    let cfg_same = ScorerConfig::resolve_with_api_key_file(
+        Some(format!("http://{same_origin_addr}/primary")),
+        Some(format!("http://{same_origin_addr}/fallback")),
+        Some(2_000),
+        None,
+        Some(key_path.clone()),
+    )
+    .expect("resolve scorer config with same-origin fallback");
+
+    let scorer_same = cfg_same
+        .build_scorer(None)
+        .expect("build same-origin fallback scorer");
+    let scores_same = scorer_same
+        .score(&ScoreRequest {
+            goal: "verify same-origin fallback bearer auth".to_owned(),
+            candidates: Vec::new(),
+        })
+        .expect("score via same-origin fallback");
+    let seen_same = same_origin_handle.join().expect("same-origin server");
+    assert_eq!(
+        seen_same,
+        vec![
+            (
+                "/primary".to_owned(),
+                Some("Bearer top-secret-bearer-token".to_owned()),
+            ),
+            (
+                "/fallback".to_owned(),
+                Some("Bearer top-secret-bearer-token".to_owned()),
+            ),
+        ]
+    );
+    assert_eq!(scores_same.get("t0"), Some(&0.77));
+
+    // Cross-origin fallback (different port) MUST NOT receive any Authorization header.
     let (bad_primary_addr, bad_primary_handle) =
         spawn_auth_scorer_mock("different-token", r#"{"scores":{"t0":0.01}}"#);
-    let (fallback_addr, fallback_handle) =
-        spawn_auth_scorer_mock("top-secret-bearer-token", r#"{"scores":{"t0":0.77}}"#);
-    let cfg_fb = ScorerConfig::resolve_with_api_key_file(
+    let listener_cross = TcpListener::bind("127.0.0.1:0").expect("bind cross-origin fallback");
+    let cross_addr = listener_cross.local_addr().expect("cross local addr");
+    let cross_handle = thread::spawn(move || {
+        let (mut stream, _) = listener_cross.accept().expect("accept");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut req_buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                        let content_len: usize = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("Content-Length:")
+                                    .or_else(|| l.strip_prefix("content-length:"))
+                                    .and_then(|v| v.trim().parse().ok())
+                            })
+                            .unwrap_or(0);
+                        if req_buf.len() >= pos + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let headers_end = req_buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(req_buf.len());
+        let headers = String::from_utf8_lossy(&req_buf[..headers_end]);
+        let auth_header = headers.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("authorization") {
+                Some(v.trim().to_owned())
+            } else {
+                None
+            }
+        });
+        let body = r#"{"scores":{"t0":0.66}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).expect("write response");
+        let _ = stream.flush();
+        auth_header
+    });
+
+    let cfg_cross = ScorerConfig::resolve_with_api_key_file(
         Some(format!("http://{bad_primary_addr}/score")),
-        Some(format!("http://{fallback_addr}/score")),
+        Some(format!("http://{cross_addr}/score")),
         Some(2_000),
         None,
         Some(key_path),
     )
-    .expect("resolve scorer config with fallback");
+    .expect("resolve scorer config with cross-origin fallback");
 
-    let scorer_fb = cfg_fb.build_scorer(None).expect("build fallback scorer");
-    let scores_fb = scorer_fb
+    let scorer_cross = cfg_cross
+        .build_scorer(None)
+        .expect("build cross-origin fallback scorer");
+    let scores_cross = scorer_cross
         .score(&ScoreRequest {
-            goal: "verify fallback bearer auth".to_owned(),
+            goal: "verify cross-origin fallback omits bearer auth".to_owned(),
             candidates: Vec::new(),
         })
-        .expect("score via fallback");
+        .expect("score via cross-origin fallback");
     assert_eq!(
         bad_primary_handle.join().expect("bad primary").as_deref(),
         Some("Bearer top-secret-bearer-token")
     );
-    assert_eq!(
-        fallback_handle.join().expect("fallback server").as_deref(),
-        Some("Bearer top-secret-bearer-token")
-    );
-    assert_eq!(scores_fb.get("t0"), Some(&0.77));
+    assert_eq!(cross_handle.join().expect("cross-origin fallback"), None);
+    assert_eq!(scores_cross.get("t0"), Some(&0.66));
 }
 
 fn spawn_systemone_mock(

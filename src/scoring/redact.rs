@@ -138,7 +138,7 @@ static COOKIE_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static CLI_PASSWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?im)(--(?:(?:[a-z0-9-]+-)?(?:password|passwd|pass|passphrase|token|api-key|apikey|secret|auth-token)|auth)(?:=|\s+))(?:\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)|"(?:\\"|[^"\r\n])*(?:"|$)|'(?:\\'|[^'\r\n])*(?:'|$)|\S+)"#,
+        r#"(?im)(--(?:(?:[a-z0-9_-]+[-_])?(?:password|passwd|pass|passphrase|token|api[-_]key|apikey|secret|auth[-_]token)|[a-z0-9_-]+[-_]key|auth)(?:=|\s+))(?:\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)|"(?:\\"|[^"\r\n])*(?:"|$)|'(?:\\'|[^'\r\n])*(?:'|$)|\S+)"#,
     )
     .expect("valid CLI secret flag regex")
 });
@@ -153,8 +153,9 @@ static CURL_USER_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static PROVIDER_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    // Matches well-known API token prefixes including cfat_ and aisg_ tokens.
     Regex::new(
-        r"(^|[^A-Za-z0-9_]|\\[ntr])(?:(?:sk_live_|sk_test_|rk_|xox[a-zA-Z]-|glpat-|npm_|hf_)[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{30,})",
+        r"(^|[^A-Za-z0-9_]|\\[ntr])(?:(?:sk_live_|sk_test_|rk_|xox[a-zA-Z]-|glpat-|npm_|hf_|cfat_|aisg_)[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{30,})",
     )
     .expect("valid provider prefix regex")
 });
@@ -441,9 +442,15 @@ fn is_secret_cli_flag(arg: &str) -> bool {
             | "--passphrase"
             | "--token"
             | "--api-key"
+            | "--api_key"
             | "--apikey"
             | "--secret"
+            | "--secret-key"
+            | "--secret_key"
+            | "--private-key"
+            | "--private_key"
             | "--auth-token"
+            | "--auth_token"
             | "--auth"
             | "--user"
     ) {
@@ -454,21 +461,34 @@ fn is_secret_cli_flag(arg: &str) -> bool {
     };
     const COMPOUND_SUFFIXES: &[&str] = &[
         "-password",
+        "_password",
         "-passwd",
+        "_passwd",
         "-pass",
+        "_pass",
         "-passphrase",
+        "_passphrase",
         "-token",
+        "_token",
         "-api-key",
+        "_api_key",
+        "-api_key",
+        "_api-key",
         "-apikey",
+        "_apikey",
         "-secret",
+        "_secret",
         "-auth-token",
+        "_auth_token",
+        "-key",
+        "_key",
     ];
     COMPOUND_SUFFIXES.iter().any(|suffix| {
         rest.strip_suffix(suffix).is_some_and(|prefix| {
             !prefix.is_empty()
                 && prefix
                     .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
         })
     })
 }
@@ -2323,5 +2343,71 @@ mod tests {
             );
         }
         assert!(out_cli_arr.contains("\"5432\""));
+    }
+
+    #[test]
+    fn redacts_cfat_aisg_prefixes_and_underscore_or_key_cli_flags() {
+        let prefix_cases = [
+            ("CF_TOKEN=cfat_1234567890abcdef", "cfat_1234567890abcdef"),
+            (
+                "using cfat_AbCdEfGhIjKlMnOp in header",
+                "cfat_AbCdEfGhIjKlMnOp",
+            ),
+            ("token aisg_prefix_secret passed here", "aisg_prefix_secret"),
+            (
+                r#"{"note":"aisg_12345678_tokenvalue"}"#,
+                "aisg_12345678_tokenvalue",
+            ),
+        ];
+        for (input, secret) in prefix_cases {
+            let out = redact_secrets(input);
+            assert!(
+                !out.contains(secret),
+                "leaked prefixed token '{secret}' from '{input}', got: {out}"
+            );
+            assert!(
+                out.contains("[REDACTED]"),
+                "expected [REDACTED] for '{input}', got: {out}"
+            );
+        }
+
+        let cli_text = concat!(
+            "tool --secret-key=XSEC_SKEY",
+            " --private-key XSEC_PKEY",
+            " --secret-access-key=\"XSEC_SAKEY\"",
+            " --db_password=XSEC_DB_PW",
+            " --api_key XSEC_API_KEY",
+            " --port 8080",
+        );
+        let out_cli = redact_secrets(cli_text);
+        for leaked in [
+            "XSEC_SKEY",
+            "XSEC_PKEY",
+            "XSEC_SAKEY",
+            "XSEC_DB_PW",
+            "XSEC_API_KEY",
+        ] {
+            assert!(
+                !out_cli.contains(leaked),
+                "leaked CLI flag value '{leaked}': {out_cli}"
+            );
+        }
+        assert!(out_cli.contains("--port 8080"));
+
+        let cli_arr = r#"["tool","--secret-key","XSEC_ARR_SKEY","--private-key","XSEC_ARR_PKEY","--secret-access-key","XSEC_ARR_SAKEY","--db_password","XSEC_ARR_DB_PW","--api_key","XSEC_ARR_API_KEY","--port","8080"]"#;
+        let out_arr = redact_secrets(cli_arr);
+        for leaked in [
+            "XSEC_ARR_SKEY",
+            "XSEC_ARR_PKEY",
+            "XSEC_ARR_SAKEY",
+            "XSEC_ARR_DB_PW",
+            "XSEC_ARR_API_KEY",
+        ] {
+            assert!(
+                !out_arr.contains(leaked),
+                "leaked CLI argv value '{leaked}': {out_arr}"
+            );
+        }
+        assert!(out_arr.contains("\"8080\""));
     }
 }

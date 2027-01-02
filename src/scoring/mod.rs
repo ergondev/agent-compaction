@@ -948,6 +948,9 @@ impl ScorerConfig {
             return Ok(Box::new(HeuristicScorer));
         };
 
+        let primary_parsed = UpstreamUrl::parse(primary_url)
+            .map_err(|e| format!("invalid --scorer-url '{primary_url}': {e}"))?;
+
         let needs_tls = primary_url.starts_with("https://")
             || self
                 .scorer_fallback_url
@@ -978,11 +981,19 @@ impl ScorerConfig {
         chain.push(Box::new(primary));
 
         if let Some(fallback_url) = &self.scorer_fallback_url {
+            let fallback_parsed = UpstreamUrl::parse(fallback_url)
+                .map_err(|e| format!("invalid --scorer-fallback-url '{fallback_url}': {e}"))?;
+            let same_origin = primary_parsed.tls == fallback_parsed.tls
+                && primary_parsed
+                    .host
+                    .eq_ignore_ascii_case(&fallback_parsed.host)
+                && primary_parsed.port == fallback_parsed.port;
+
             let mut fallback = HttpSalienceScorer::new(fallback_url.clone()).with_timeout(timeout);
             if let Some(model) = &self.model {
                 fallback = fallback.with_model(model.clone());
             }
-            if let Some(key) = &self.api_key {
+            if same_origin && let Some(key) = &self.api_key {
                 fallback = fallback.with_api_key(key.clone());
             }
             if let Some(cfg) = &resolved_tls {
