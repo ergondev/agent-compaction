@@ -1240,7 +1240,11 @@ fn message_has_tool_blocks(msg: &Value) -> bool {
     }
     if let Some(parts) = msg.get("parts").and_then(Value::as_array) {
         for part in parts {
-            if part.get("functionCall").is_some() || part.get("functionResponse").is_some() {
+            if part.get("functionCall").is_some()
+                || part.get("function_call").is_some()
+                || part.get("functionResponse").is_some()
+                || part.get("function_response").is_some()
+            {
                 return true;
             }
         }

@@ -142,13 +142,14 @@ pub fn detect_protected_skill_spans(
             continue;
         }
 
-        // Check Gemini id-less functionResponse pairing
+        // Check Gemini id-less functionResponse / function_response pairing
         if !pending_idless_gemini_names.is_empty()
             && let Some(parts) = msg.get("parts").and_then(Value::as_array)
         {
             for part in parts {
                 if let Some(fr_name) = part
                     .get("functionResponse")
+                    .or_else(|| part.get("function_response"))
                     .and_then(|fr| fr.get("name"))
                     .and_then(Value::as_str)
                     && let Some(pos) = pending_idless_gemini_names
@@ -257,10 +258,12 @@ fn collect_skill_tool_calls(msg: &Value, out: &mut Vec<DetectedSkillCall>) {
         }
     }
 
-    // Gemini: parts[].functionCall.{name, args, id}
+    // Gemini: parts[].functionCall.{name, args, id} / parts[].function_call.{name, args, id}
     if let Some(parts) = msg.get("parts").and_then(Value::as_array) {
         for part in parts {
-            if let Some(fc) = part.get("functionCall")
+            if let Some(fc) = part
+                .get("functionCall")
+                .or_else(|| part.get("function_call"))
                 && let Some(name) = fc.get("name").and_then(Value::as_str)
             {
                 let args = fc.get("args").unwrap_or(&Value::Null);

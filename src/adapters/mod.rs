@@ -378,10 +378,12 @@ pub fn extract_tool_use_ids_any(msg: &Value) -> Vec<String> {
         ids.push(id.to_owned());
     }
 
-    // Gemini: parts[].functionCall.id
+    // Gemini: parts[].functionCall.id / parts[].function_call.id
     if let Some(parts) = msg.get("parts").and_then(Value::as_array) {
         for part in parts {
-            if let Some(fc) = part.get("functionCall")
+            if let Some(fc) = part
+                .get("functionCall")
+                .or_else(|| part.get("function_call"))
                 && let Some(id) = fc.get("id").and_then(Value::as_str)
             {
                 ids.push(id.to_owned());
@@ -434,10 +436,12 @@ pub fn extract_tool_result_ids_any(msg: &Value) -> Vec<String> {
         ids.push(id.to_owned());
     }
 
-    // Gemini: parts[].functionResponse.id
+    // Gemini: parts[].functionResponse.id / parts[].function_response.id
     if let Some(parts) = msg.get("parts").and_then(Value::as_array) {
         for part in parts {
-            if let Some(fr) = part.get("functionResponse")
+            if let Some(fr) = part
+                .get("functionResponse")
+                .or_else(|| part.get("function_response"))
                 && let Some(id) = fr.get("id").and_then(Value::as_str)
             {
                 ids.push(id.to_owned());
@@ -483,7 +487,9 @@ pub fn is_tool_result_message_any(msg: &Value) -> bool {
         return true;
     }
     if let Some(parts) = msg.get("parts").and_then(Value::as_array)
-        && parts.iter().any(|p| p.get("functionResponse").is_some())
+        && parts
+            .iter()
+            .any(|p| p.get("functionResponse").is_some() || p.get("function_response").is_some())
     {
         return true;
     }
@@ -499,7 +505,9 @@ pub fn is_tool_use_message_any(msg: &Value) -> bool {
         return true;
     }
     if let Some(parts) = msg.get("parts").and_then(Value::as_array)
-        && parts.iter().any(|p| p.get("functionCall").is_some())
+        && parts
+            .iter()
+            .any(|p| p.get("functionCall").is_some() || p.get("function_call").is_some())
     {
         return true;
     }

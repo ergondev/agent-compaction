@@ -249,6 +249,7 @@ fn collect_tool_names(msg: &Value, out: &mut Vec<String>) {
         for part in parts {
             if let Some(name) = part
                 .get("functionCall")
+                .or_else(|| part.get("function_call"))
                 .and_then(|fc| fc.get("name"))
                 .and_then(Value::as_str)
             {
@@ -404,7 +405,11 @@ pub(crate) fn message_has_media(value: &Value) -> bool {
             ) {
                 return true;
             }
-            if map.contains_key("inlineData") || map.contains_key("inline_data") {
+            if map.contains_key("inlineData")
+                || map.contains_key("inline_data")
+                || map.contains_key("fileData")
+                || map.contains_key("file_data")
+            {
                 return true;
             }
             map.values().any(message_has_media)
