@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
@@ -544,18 +544,30 @@ fn run_hook_process(
         });
     }
 
-    let stdout_handle = child.stdout.take().map(|stdout| {
+    let stdout_handle = child.stdout.take().map(|mut stdout| {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = stdout.take(MAX_HOOK_STDOUT_BYTES).read_to_end(&mut buf);
+            let _ = stdout
+                .by_ref()
+                .take(MAX_HOOK_STDOUT_BYTES)
+                .read_to_end(&mut buf);
+            // Drain any remaining bytes so the child never hits SIGPIPE/EPIPE while keeping
+            // retained memory strictly bounded to MAX_HOOK_STDOUT_BYTES.
+            let _ = io::copy(&mut stdout, &mut io::sink());
             String::from_utf8_lossy(&buf).into_owned()
         })
     });
 
-    let stderr_handle = child.stderr.take().map(|stderr| {
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = stderr.take(MAX_HOOK_STDERR_BYTES).read_to_end(&mut buf);
+            let _ = stderr
+                .by_ref()
+                .take(MAX_HOOK_STDERR_BYTES)
+                .read_to_end(&mut buf);
+            // Drain any remaining bytes so noisy hooks writing >1 MiB to stderr never receive
+            // SIGPIPE/EPIPE before printing valid JSON to stdout.
+            let _ = io::copy(&mut stderr, &mut io::sink());
             String::from_utf8_lossy(&buf).into_owned()
         })
     });

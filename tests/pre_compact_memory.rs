@@ -17,6 +17,49 @@ use serde_json::json;
 /// leaving generous headroom below the 32 MiB RSS target.
 const MAX_PEAK_HEAP_BYTES: usize = 24 * 1024 * 1024;
 
+/// Strict upper bound on process peak resident set size (`VmHWM` on Linux) across `pre-compact`
+/// workloads (32 MiB).
+#[cfg(target_os = "linux")]
+const MAX_PEAK_RSS_BYTES: usize = 32 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+fn read_proc_vm_hwm_bytes() -> Option<usize> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+fn run_isolated_rss_probe(test_name: &str) {
+    let exe = std::env::current_exe().expect("current test binary path");
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            test_name,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .output()
+        .expect("failed to spawn isolated RSS probe subprocess");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for line in stderr.lines() {
+        if line.contains("[memory]") {
+            eprintln!("{line}");
+        }
+    }
+    assert!(
+        output.status.success(),
+        "isolated RSS probe `{test_name}` failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr
+    );
+}
+
 struct CountingAllocator;
 
 static CURRENT_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -669,5 +712,628 @@ fn regression_exact_line_start_seek_boundary_preserves_boundary_record() {
                 .is_some_and(|s| s.contains("TRAILING_AFTER_BOUNDARY"))
         }),
         "trailing record must also be preserved"
+    );
+}
+
+fn write_single_large_plain_jsonl(path: &std::path::Path, head_marker: &str, body_bytes: usize) {
+    let mut file = File::create(path).unwrap();
+    write!(file, "{{\"role\":\"user\",\"content\":\"{head_marker}\\n").unwrap();
+    let chunk = vec![b'a'; 64 * 1024];
+    let mut remaining = body_bytes;
+    while remaining > 0 {
+        let n = remaining.min(chunk.len());
+        file.write_all(&chunk[..n]).unwrap();
+        remaining -= n;
+    }
+    file.write_all(b"\"}\n").unwrap();
+    file.flush().unwrap();
+}
+
+fn write_single_large_escaped_jsonl(
+    path: &std::path::Path,
+    head_marker: &str,
+    target_raw_bytes: usize,
+) {
+    let mut file = File::create(path).unwrap();
+    let prefix = format!("{{\"role\":\"user\",\"content\":\"{head_marker}\\n");
+    file.write_all(prefix.as_bytes()).unwrap();
+    // Each JSON-escaped unit contains `\\`, `\"`, and `\n` escape sequences.
+    let unit = b"line\\\\path \\\"quote\\\" next\\n";
+    let mut chunk = Vec::with_capacity(64 * 1024);
+    while chunk.len() + unit.len() <= 64 * 1024 {
+        chunk.extend_from_slice(unit);
+    }
+    let suffix = b"\"}\n";
+    let mut written = prefix.len();
+    while written + chunk.len() + suffix.len() <= target_raw_bytes {
+        file.write_all(&chunk).unwrap();
+        written += chunk.len();
+    }
+    file.write_all(suffix).unwrap();
+    file.flush().unwrap();
+}
+
+#[test]
+fn memory_b1_single_3_9mib_plain_and_escaped_messages_without_hooks_stay_under_budget() {
+    let guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let discovery = HookDiscoveryConfig::default();
+
+    // Case A: 3.9 MiB plain-text user message in JSONL (under 4 MiB line cap).
+    let plain_path = dir.path().join("single-3_9mib-plain.jsonl");
+    write_single_large_plain_jsonl(
+        &plain_path,
+        "PLAIN_3_9MIB_HEAD error: failed check in worker",
+        3_900 * 1024,
+    );
+    let plain_len = fs::metadata(&plain_path).unwrap().len() as usize;
+    assert!(plain_len > 3_800 * 1024 && plain_len < MAX_TRANSCRIPT_LINE_BYTES);
+
+    let opts_plain = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(plain_path),
+        session_id: Some("b1-plain-no-hook".to_owned()),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (plain_out, plain_peak) =
+        measure_peak_heap_bytes(&guard, "3.9 MiB plain-text message (no hooks)", || {
+            run_pre_compact(opts_plain, &discovery, None).unwrap()
+        });
+    let plain_parsed: PreCompactJsonOutput = serde_json::from_str(&plain_out).unwrap();
+    assert_eq!(plain_parsed.meta.total_turns, 1);
+    assert!(!plain_parsed.kept.is_empty());
+    assert!(plain_parsed.kept[0].preview.contains("PLAIN_3_9MIB_HEAD"));
+    assert!(
+        plain_peak < MAX_PEAK_HEAP_BYTES,
+        "3.9 MiB plain-text (no hooks) peak heap {plain_peak} exceeded {MAX_PEAK_HEAP_BYTES}"
+    );
+    run_isolated_rss_probe("rss_probe_b1_3_9mib_plain_no_hook");
+
+    // Case B: 3.9 MiB escaped-text user message in JSONL (many `\n`, `\"`, `\\` escapes so raw
+    // JSON line is ~3.9 MiB, under the 4 MiB line cap).
+    let escaped_path = dir.path().join("single-3_9mib-escaped.jsonl");
+    write_single_large_escaped_jsonl(
+        &escaped_path,
+        "ESCAPED_3_9MIB_HEAD error: failed escape parse",
+        3_900 * 1024,
+    );
+    let escaped_len = fs::metadata(&escaped_path).unwrap().len() as usize;
+    assert!(
+        escaped_len > 3_700 * 1024 && escaped_len < MAX_TRANSCRIPT_LINE_BYTES,
+        "escaped JSON line length {escaped_len} must be ~3.9 MiB and < 4 MiB"
+    );
+
+    let opts_escaped = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(escaped_path),
+        session_id: Some("b1-escaped-no-hook".to_owned()),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (escaped_out, escaped_peak) =
+        measure_peak_heap_bytes(&guard, "3.9 MiB escaped-text message (no hooks)", || {
+            run_pre_compact(opts_escaped, &discovery, None).unwrap()
+        });
+    let escaped_parsed: PreCompactJsonOutput = serde_json::from_str(&escaped_out).unwrap();
+    assert_eq!(escaped_parsed.meta.total_turns, 1);
+    assert!(!escaped_parsed.kept.is_empty());
+    assert!(
+        escaped_parsed.kept[0]
+            .preview
+            .contains("ESCAPED_3_9MIB_HEAD")
+    );
+    assert!(
+        escaped_peak < MAX_PEAK_HEAP_BYTES,
+        "3.9 MiB escaped-text (no hooks) peak heap {escaped_peak} exceeded {MAX_PEAK_HEAP_BYTES}"
+    );
+    run_isolated_rss_probe("rss_probe_b1_3_9mib_escaped_no_hook");
+}
+
+#[cfg(unix)]
+#[test]
+fn memory_b1_single_3_9mib_plain_and_escaped_messages_with_hook_stay_under_budget() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+
+    let hooks_dir = dir.path().join("hooks.d").join("pre-compact");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let hook_path = hooks_dir.join("10-noop.sh");
+    fs::write(&hook_path, "#!/bin/sh\ncat >/dev/null\necho '{}'\n").unwrap();
+    let mut perms = fs::metadata(&hook_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&hook_path, perms).unwrap();
+    let discovery = HookDiscoveryConfig::default().with_config_dir(dir.path().to_path_buf());
+
+    // Case A: 3.9 MiB plain-text message with hook.
+    let plain_path = dir.path().join("single-3_9mib-plain-hook.jsonl");
+    write_single_large_plain_jsonl(
+        &plain_path,
+        "PLAIN_HOOK_3_9MIB error: failed check",
+        3_900 * 1024,
+    );
+    let plain_len = fs::metadata(&plain_path).unwrap().len() as usize;
+    assert!(plain_len > 3_800 * 1024 && plain_len < MAX_TRANSCRIPT_LINE_BYTES);
+
+    let opts_plain = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(plain_path),
+        session_id: Some("b1-plain-with-hook".to_owned()),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (plain_out, plain_peak) =
+        measure_peak_heap_bytes(&guard, "3.9 MiB plain-text message (1 no-op hook)", || {
+            run_pre_compact(opts_plain, &discovery, None).unwrap()
+        });
+    let plain_parsed: PreCompactJsonOutput = serde_json::from_str(&plain_out).unwrap();
+    assert_eq!(plain_parsed.meta.total_turns, 1);
+    assert!(plain_parsed.kept[0].preview.contains("PLAIN_HOOK_3_9MIB"));
+    assert!(
+        plain_peak < MAX_PEAK_HEAP_BYTES,
+        "3.9 MiB plain-text (with hook) peak heap {plain_peak} exceeded {MAX_PEAK_HEAP_BYTES}"
+    );
+    run_isolated_rss_probe("rss_probe_b1_3_9mib_plain_with_hook");
+
+    // Case B: 3.9 MiB escaped-text message with hook.
+    let escaped_path = dir.path().join("single-3_9mib-escaped-hook.jsonl");
+    write_single_large_escaped_jsonl(
+        &escaped_path,
+        "ESCAPED_HOOK_3_9MIB error: failed check",
+        3_900 * 1024,
+    );
+    let escaped_len = fs::metadata(&escaped_path).unwrap().len() as usize;
+    assert!(escaped_len > 3_700 * 1024 && escaped_len < MAX_TRANSCRIPT_LINE_BYTES);
+
+    let opts_escaped = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(escaped_path),
+        session_id: Some("b1-escaped-with-hook".to_owned()),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (escaped_out, escaped_peak) = measure_peak_heap_bytes(
+        &guard,
+        "3.9 MiB escaped-text message (1 no-op hook)",
+        || run_pre_compact(opts_escaped, &discovery, None).unwrap(),
+    );
+    let escaped_parsed: PreCompactJsonOutput = serde_json::from_str(&escaped_out).unwrap();
+    assert_eq!(escaped_parsed.meta.total_turns, 1);
+    assert!(
+        escaped_parsed.kept[0]
+            .preview
+            .contains("ESCAPED_HOOK_3_9MIB")
+    );
+    assert!(
+        escaped_peak < MAX_PEAK_HEAP_BYTES,
+        "3.9 MiB escaped-text (with hook) peak heap {escaped_peak} exceeded {MAX_PEAK_HEAP_BYTES}"
+    );
+    run_isolated_rss_probe("rss_probe_b1_3_9mib_escaped_with_hook");
+}
+
+fn assert_isolated_rss_under_budget(label: &str) {
+    #[cfg(target_os = "linux")]
+    if let Some(vm_hwm) = read_proc_vm_hwm_bytes() {
+        eprintln!(
+            "[memory] {label}: isolated VmHWM = {:.2} MiB ({vm_hwm} bytes)",
+            vm_hwm as f64 / (1024.0 * 1024.0)
+        );
+        assert!(
+            vm_hwm < MAX_PEAK_RSS_BYTES,
+            "{label}: isolated VmHWM {vm_hwm} bytes exceeded {MAX_PEAK_RSS_BYTES} bytes"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = label;
+}
+
+#[test]
+#[ignore = "spawned in an isolated child process by memory_b1_* to measure exact per-workload VmHWM"]
+fn rss_probe_b1_3_9mib_plain_no_hook() {
+    let guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("probe-plain.jsonl");
+    write_single_large_plain_jsonl(
+        &path,
+        "PLAIN_3_9MIB_HEAD error: failed check in worker",
+        3_900 * 1024,
+    );
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(path),
+        session_id: Some("rss-probe-plain-no-hook".to_owned()),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (out, peak) = measure_peak_heap_bytes(&guard, "isolated 3.9 MiB plain (no hooks)", || {
+        run_pre_compact(opts, &HookDiscoveryConfig::default(), None).unwrap()
+    });
+    let parsed: PreCompactJsonOutput = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed.meta.total_turns, 1);
+    assert!(peak < MAX_PEAK_HEAP_BYTES);
+    assert_isolated_rss_under_budget("3.9 MiB plain-text message (no hooks)");
+}
+
+#[test]
+#[ignore = "spawned in an isolated child process by memory_b1_* to measure exact per-workload VmHWM"]
+fn rss_probe_b1_3_9mib_escaped_no_hook() {
+    let guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("probe-escaped.jsonl");
+    write_single_large_escaped_jsonl(
+        &path,
+        "ESCAPED_3_9MIB_HEAD error: failed escape parse",
+        3_900 * 1024,
+    );
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(path),
+        session_id: Some("rss-probe-escaped-no-hook".to_owned()),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (out, peak) =
+        measure_peak_heap_bytes(&guard, "isolated 3.9 MiB escaped (no hooks)", || {
+            run_pre_compact(opts, &HookDiscoveryConfig::default(), None).unwrap()
+        });
+    let parsed: PreCompactJsonOutput = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed.meta.total_turns, 1);
+    assert!(peak < MAX_PEAK_HEAP_BYTES);
+    assert_isolated_rss_under_budget("3.9 MiB escaped-text message (no hooks)");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "spawned in an isolated child process by memory_b1_* to measure exact per-workload VmHWM"]
+fn rss_probe_b1_3_9mib_plain_with_hook() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let hooks_dir = dir.path().join("hooks.d").join("pre-compact");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let hook_path = hooks_dir.join("10-noop.sh");
+    fs::write(&hook_path, "#!/bin/sh\ncat >/dev/null\necho '{}'\n").unwrap();
+    let mut perms = fs::metadata(&hook_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&hook_path, perms).unwrap();
+    let discovery = HookDiscoveryConfig::default().with_config_dir(dir.path().to_path_buf());
+
+    let path = dir.path().join("probe-plain-hook.jsonl");
+    write_single_large_plain_jsonl(&path, "PLAIN_HOOK_3_9MIB error: failed check", 3_900 * 1024);
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(path),
+        session_id: Some("rss-probe-plain-hook".to_owned()),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (out, peak) =
+        measure_peak_heap_bytes(&guard, "isolated 3.9 MiB plain (1 no-op hook)", || {
+            run_pre_compact(opts, &discovery, None).unwrap()
+        });
+    let parsed: PreCompactJsonOutput = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed.meta.total_turns, 1);
+    assert!(peak < MAX_PEAK_HEAP_BYTES);
+    assert_isolated_rss_under_budget("3.9 MiB plain-text message (1 no-op hook)");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "spawned in an isolated child process by memory_b1_* to measure exact per-workload VmHWM"]
+fn rss_probe_b1_3_9mib_escaped_with_hook() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let hooks_dir = dir.path().join("hooks.d").join("pre-compact");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let hook_path = hooks_dir.join("10-noop.sh");
+    fs::write(&hook_path, "#!/bin/sh\ncat >/dev/null\necho '{}'\n").unwrap();
+    let mut perms = fs::metadata(&hook_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&hook_path, perms).unwrap();
+    let discovery = HookDiscoveryConfig::default().with_config_dir(dir.path().to_path_buf());
+
+    let path = dir.path().join("probe-escaped-hook.jsonl");
+    write_single_large_escaped_jsonl(
+        &path,
+        "ESCAPED_HOOK_3_9MIB error: failed check",
+        3_900 * 1024,
+    );
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(path),
+        session_id: Some("rss-probe-escaped-hook".to_owned()),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (out, peak) =
+        measure_peak_heap_bytes(&guard, "isolated 3.9 MiB escaped (1 no-op hook)", || {
+            run_pre_compact(opts, &discovery, None).unwrap()
+        });
+    let parsed: PreCompactJsonOutput = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed.meta.total_turns, 1);
+    assert!(peak < MAX_PEAK_HEAP_BYTES);
+    assert_isolated_rss_under_budget("3.9 MiB escaped-text message (1 no-op hook)");
+}
+
+#[cfg(unix)]
+#[test]
+fn regression_b2_over_budget_element_skips_only_that_element_across_files_and_hook_stdin() {
+    use agent_compaction::hooks::SkillRef;
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let store = StateStore::new(&state_dir);
+
+    let mut normal_msgs: Vec<serde_json::Value> = Vec::new();
+    for i in 0..10 {
+        normal_msgs.push(json!({
+            "role": "user",
+            "content": format!("NORMAL_TURN_{i:02} error: failed check {i}")
+        }));
+    }
+    let normal_msgs_json = serde_json::to_string(&normal_msgs).unwrap();
+    // Strip leading '[' and trailing ']' so we can stream-embed into arrays cleanly.
+    let normal_elems_csv = &normal_msgs_json[1..normal_msgs_json.len() - 1];
+
+    let write_big_msg_json = |out: &mut File| {
+        out.write_all(b"{\"role\":\"user\",\"content\":\"").unwrap();
+        let chunk = vec![b'B'; 64 * 1024];
+        let mut remaining = 4_300 * 1024;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            out.write_all(&chunk[..n]).unwrap();
+            remaining -= n;
+        }
+        out.write_all(b"\"}").unwrap();
+    };
+
+    // Case 1a: JSON array file `[stale_state, big_4_3mib, 10 normal messages]` ->
+    // keeps the 10 normal turns (and stale state before big_4_3mib is invalidated by record_skipped).
+    {
+        store
+            .upsert_live_state(
+                "b2-array-file",
+                &[LiveStateEntry {
+                    state_key: "board".to_owned(),
+                    source: StateKeySource::ExplicitMetadata,
+                    role: "assistant".to_owned(),
+                    content: "EXISTING_ARRAY_STATE".to_owned(),
+                    updated_at: "2027-01-01T00:00:00Z".to_owned(),
+                }],
+            )
+            .unwrap();
+
+        let arr_path = dir.path().join("b2-array.json");
+        let mut f = File::create(&arr_path).unwrap();
+        f.write_all(
+            br#"[{"role":"assistant","metadata":{"state_key":"board"},"content":"STALE_BEFORE_OVER_BUDGET_ELEM"},"#,
+        )
+        .unwrap();
+        write_big_msg_json(&mut f);
+        f.write_all(b",").unwrap();
+        f.write_all(normal_elems_csv.as_bytes()).unwrap();
+        f.write_all(b"]").unwrap();
+        f.flush().unwrap();
+
+        let opts_arr = PreCompactOptions {
+            format: PreCompactOutputFormat::Json,
+            transcript: Some(arr_path),
+            session_id: Some("b2-array-file".to_owned()),
+            state_dir: Some(state_dir.clone()),
+            threshold: 0.30,
+            ..Default::default()
+        };
+        let arr_out = run_pre_compact(opts_arr, &HookDiscoveryConfig::default(), None).unwrap();
+        let arr_parsed: PreCompactJsonOutput = serde_json::from_str(&arr_out).unwrap();
+        assert_eq!(
+            arr_parsed.meta.total_turns, 11,
+            "array file must keep stale_state + 10 normal turns while skipping the 4.3 MiB element"
+        );
+        assert!(
+            arr_parsed
+                .kept
+                .iter()
+                .any(|t| t.preview.contains("NORMAL_TURN_09"))
+        );
+        let arr_session = store.load_session("b2-array-file").unwrap();
+        assert_eq!(
+            arr_session.live_state["board"].content, "EXISTING_ARRAY_STATE",
+            "skipping an over-budget array element must record_skipped() and block stale prior live state"
+        );
+    }
+
+    // Case 1b: JSON object file `{"messages": [big_4_3mib, 10 normal messages]}` -> keeps 10 turns.
+    {
+        let obj_path = dir.path().join("b2-messages-obj.json");
+        let mut f = File::create(&obj_path).unwrap();
+        f.write_all(br#"{"messages":["#).unwrap();
+        write_big_msg_json(&mut f);
+        f.write_all(b",").unwrap();
+        f.write_all(normal_elems_csv.as_bytes()).unwrap();
+        f.write_all(b"]}").unwrap();
+        f.flush().unwrap();
+
+        let opts_obj = PreCompactOptions {
+            format: PreCompactOutputFormat::Json,
+            transcript: Some(obj_path),
+            session_id: Some("b2-obj-file".to_owned()),
+            threshold: 0.30,
+            ..Default::default()
+        };
+        let obj_out = run_pre_compact(opts_obj, &HookDiscoveryConfig::default(), None).unwrap();
+        let obj_parsed: PreCompactJsonOutput = serde_json::from_str(&obj_out).unwrap();
+        assert_eq!(
+            obj_parsed.meta.total_turns, 10,
+            "messages object file must keep all 10 normal turns after skipping 4.3 MiB element"
+        );
+    }
+
+    // Case 2: Hook stdin with `messages` containing 4.3 MiB element + 10 normal messages,
+    // followed by `session_id: "s1"` -> keeps 10 turns, `sid=s1`, pinned skills, and runs hooks.d!
+    store
+        .pin_skill(
+            "s1",
+            SkillRef {
+                name: "release-checklist".to_owned(),
+                path: "/skills/release-checklist/SKILL.md".to_owned(),
+            },
+        )
+        .unwrap();
+
+    let hooks_dir = dir.path().join("hooks.d").join("pre-compact");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let hook_path = hooks_dir.join("10-b2.sh");
+    fs::write(
+        &hook_path,
+        "#!/bin/sh\ncat >/dev/null\necho '{\"extra_instructions\":[\"hook-ran-for-s1\"]}'\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&hook_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&hook_path, perms).unwrap();
+    let discovery = HookDiscoveryConfig::default().with_config_dir(dir.path().to_path_buf());
+
+    {
+        // Construct JSON manually so `messages` appears BEFORE `session_id`.
+        let mut stdin_case2 = String::with_capacity(4_300 * 1024 + normal_elems_csv.len() + 128);
+        stdin_case2.push_str("{\"messages\":[{\"role\":\"user\",\"content\":\"");
+        for _ in 0..4_300 {
+            stdin_case2.push_str(&"B".repeat(1024));
+        }
+        stdin_case2.push_str("\"},");
+        stdin_case2.push_str(normal_elems_csv);
+        stdin_case2.push_str("],\"session_id\":\"s1\"}");
+
+        let opts_case2 = PreCompactOptions {
+            format: PreCompactOutputFormat::Json,
+            state_dir: Some(state_dir.clone()),
+            threshold: 0.30,
+            ..Default::default()
+        };
+        let case2_out = run_pre_compact(opts_case2, &discovery, Some(&stdin_case2)).unwrap();
+        drop(stdin_case2);
+        let case2_parsed: PreCompactJsonOutput = serde_json::from_str(&case2_out).unwrap();
+        assert_eq!(case2_parsed.meta.session_id, "s1");
+        assert_eq!(case2_parsed.meta.total_turns, 10);
+        assert!(
+            case2_parsed
+                .pinned_skills
+                .iter()
+                .any(|s| s.name == "release-checklist"),
+            "pinned skills for s1 must load even after an over-budget inline message"
+        );
+        assert!(
+            case2_parsed
+                .extra_instructions
+                .iter()
+                .any(|s| s == "hook-ran-for-s1"),
+            "hooks.d/pre-compact must still run for s1"
+        );
+    }
+
+    // Case 3: Hook stdin `{"messages":[big],"session_id":"s1","transcript_path":"..."}`
+    // (with `messages` BEFORE `transcript_path`) -> opens `transcript_path` and keeps its turns + `sid=s1`.
+    {
+        let external_transcript = dir.path().join("external-from-b2.jsonl");
+        fs::write(
+            &external_transcript,
+            "{\"role\":\"user\",\"content\":\"FROM_TRANSCRIPT_PATH_1 error: failed check\"}\n{\"role\":\"assistant\",\"content\":\"FROM_TRANSCRIPT_PATH_2 fixed check\"}\n",
+        )
+        .unwrap();
+
+        let tp_json = serde_json::to_string(&external_transcript.display().to_string()).unwrap();
+        let mut stdin_case3 = String::with_capacity(4_300 * 1024 + tp_json.len() + 128);
+        stdin_case3.push_str("{\"messages\":[{\"role\":\"user\",\"content\":\"");
+        for _ in 0..4_300 {
+            stdin_case3.push_str(&"B".repeat(1024));
+        }
+        stdin_case3.push_str("\"}],\"session_id\":\"s1\",\"transcript_path\":");
+        stdin_case3.push_str(&tp_json);
+        stdin_case3.push('}');
+
+        let opts_case3 = PreCompactOptions {
+            format: PreCompactOutputFormat::Json,
+            state_dir: Some(state_dir),
+            threshold: 0.30,
+            ..Default::default()
+        };
+        let case3_out = run_pre_compact(opts_case3, &discovery, Some(&stdin_case3)).unwrap();
+        drop(stdin_case3);
+        let case3_parsed: PreCompactJsonOutput = serde_json::from_str(&case3_out).unwrap();
+        assert_eq!(case3_parsed.meta.session_id, "s1");
+        assert_eq!(case3_parsed.meta.total_turns, 2);
+        assert!(
+            case3_parsed
+                .kept
+                .iter()
+                .any(|t| t.preview.contains("FROM_TRANSCRIPT_PATH_1")),
+            "transcript_path after over-budget inline messages must still be opened and scored"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn regression_b3_hook_writing_over_1mib_stderr_preserves_stdout_and_bounds_memory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+
+    let transcript_path = dir.path().join("b3-transcript.jsonl");
+    fs::write(
+        &transcript_path,
+        "{\"role\":\"user\",\"content\":\"error: failed build on target alpha\"}\n",
+    )
+    .unwrap();
+
+    let hooks_dir = dir.path().join("hooks.d").join("pre-compact");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let hook_path = hooks_dir.join("10-noisy-stderr.sh");
+    // Write ~1.2 MiB (> 1.05 MiB, exceeding the 1 MiB stderr retention cap) to stderr, then emit
+    // valid JSON with `extra_instructions` on stdout and exit 0. Without draining stderr to
+    // io::sink(), closing the read end triggers SIGPIPE/EPIPE and fails the hook.
+    fs::write(
+        &hook_path,
+        "#!/bin/sh\nset -e\ncat >/dev/null\ndd if=/dev/zero bs=65536 count=20 2>/dev/null | tr '\\0' 'E' >&2\nprintf '{\"extra_instructions\":[\"preserved-after-1_2mib-stderr\"]}\\n'\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&hook_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&hook_path, perms).unwrap();
+
+    let discovery = HookDiscoveryConfig::default().with_config_dir(dir.path().to_path_buf());
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(transcript_path),
+        session_id: Some("b3-noisy-stderr".to_owned()),
+        threshold: 0.30,
+        ..Default::default()
+    };
+
+    let (output, peak_bytes) = measure_peak_heap_bytes(
+        &guard,
+        "B3 hook writing 1.2 MiB stderr + JSON stdout",
+        || run_pre_compact(opts, &discovery, None).unwrap(),
+    );
+    let parsed: PreCompactJsonOutput = serde_json::from_str(&output).unwrap();
+    assert!(
+        parsed
+            .extra_instructions
+            .iter()
+            .any(|s| s == "preserved-after-1_2mib-stderr"),
+        "hook writing >1.05 MiB stderr must not die with SIGPIPE and must preserve extra_instructions; got {:?}",
+        parsed.extra_instructions
+    );
+    assert!(
+        peak_bytes < MAX_PEAK_HEAP_BYTES,
+        "noisy stderr hook peak heap {peak_bytes} exceeded {MAX_PEAK_HEAP_BYTES}"
     );
 }

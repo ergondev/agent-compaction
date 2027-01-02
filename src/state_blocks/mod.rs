@@ -573,14 +573,14 @@ fn extract_widget_id_or_kind(obj: &serde_json::Map<String, Value>) -> Option<Str
     None
 }
 
-fn collect_text_segments(msg: &Value) -> Vec<String> {
+fn collect_text_segments(msg: &Value) -> Vec<&str> {
     let mut out = Vec::new();
     match msg.get("content") {
-        Some(Value::String(s)) => out.push(s.clone()),
+        Some(Value::String(s)) => out.push(s.as_str()),
         Some(Value::Array(blocks)) => {
             for block in blocks {
                 if let Some(t) = block.get("text").and_then(Value::as_str) {
-                    out.push(t.to_owned());
+                    out.push(t);
                 }
             }
         }
@@ -589,7 +589,7 @@ fn collect_text_segments(msg: &Value) -> Vec<String> {
     if let Some(parts) = msg.get("parts").and_then(Value::as_array) {
         for part in parts {
             if let Some(t) = part.get("text").and_then(Value::as_str) {
-                out.push(t.to_owned());
+                out.push(t);
             }
         }
     }
@@ -603,12 +603,45 @@ fn message_role(msg: &Value) -> String {
         .to_owned()
 }
 
+fn join_segments_bounded(texts: &[&str], sep: char, max_bytes: usize) -> String {
+    // Capture up to `max_bytes + 4` bytes so `truncate_utf8_with_ellipsis` knows if truncation
+    // happened without allocating a multi-megabyte joined copy of a large turn.
+    let cap = max_bytes.saturating_add(4);
+    let mut combined = String::with_capacity(cap.min(4096));
+    for (i, seg) in texts.iter().enumerate() {
+        if combined.len() >= cap {
+            break;
+        }
+        if i > 0 {
+            combined.push(sep);
+        }
+        let rem = cap.saturating_sub(combined.len());
+        if seg.len() <= rem {
+            combined.push_str(seg);
+        } else {
+            let mut end = rem;
+            while end > 0 && !seg.is_char_boundary(end) {
+                end -= 1;
+            }
+            combined.push_str(&seg[..end]);
+            if combined.len() <= max_bytes
+                && end < seg.len()
+                && let Some(ch) = seg[end..].chars().next()
+            {
+                combined.push(ch);
+            }
+            break;
+        }
+    }
+    combined
+}
+
 fn extract_live_content(msg: &Value, max_bytes: usize) -> String {
     let texts = collect_text_segments(msg);
     let combined = if texts.is_empty() {
         msg.to_string()
     } else {
-        texts.join("\n")
+        join_segments_bounded(&texts, '\n', max_bytes)
     };
     truncate_utf8_with_ellipsis(&combined, max_bytes)
 }
@@ -618,7 +651,7 @@ fn summarize_message(msg: &Value, max_bytes: usize) -> String {
     let raw = if texts.is_empty() {
         msg.to_string()
     } else {
-        texts.join(" ")
+        join_segments_bounded(&texts, ' ', max_bytes.saturating_mul(4))
     };
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_utf8_with_ellipsis(&collapsed, max_bytes)

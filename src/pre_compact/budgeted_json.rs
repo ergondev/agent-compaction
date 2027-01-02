@@ -30,6 +30,11 @@ const MAX_JSON_DEPTH: usize = 128;
 /// `transcript_path`, `cwd`).
 const MAX_HOOK_METADATA_STRING_BYTES: usize = 64 * 1024;
 
+/// Minimum length (bytes) before a non-text base64/data-URI media payload is replaced with a short
+/// placeholder during budgeted deserialization so embedded screenshots/attachments never blow the
+/// per-element or ring AST budget.
+const MIN_INLINE_MEDIA_BLOB_BYTES: usize = 16 * 1024;
+
 /// Error marker used inside `serde::de::Error::custom` when a memory budget is exceeded.
 const BUDGET_EXCEEDED_ERR: &str = "json ast memory budget exceeded";
 
@@ -126,14 +131,77 @@ pub(super) fn estimate_value_heap_bytes(root: &Value) -> usize {
     total
 }
 
-/// Budgeted `DeserializeSeed` for map keys so an adversarial multi-megabyte key is rejected before
-/// allocating its `String`.
-struct BudgetedStringSeed<'a> {
+/// Returns `true` when `s` is a large base64 data URI (e.g. `data:image/png;base64,...`) or a
+/// large raw base64 blob stored under a binary media field (`data`, `image_base64`, `b64_json`).
+fn should_replace_media_blob(s: &str, in_binary_data_field: bool) -> bool {
+    if s.len() < MIN_INLINE_MEDIA_BLOB_BYTES {
+        return false;
+    }
+    if is_base64_data_uri(s) {
+        return true;
+    }
+    in_binary_data_field && looks_like_base64_blob(s)
+}
+
+fn is_base64_data_uri(s: &str) -> bool {
+    let prefix = s.get(..128).unwrap_or(s);
+    if !prefix.starts_with("data:") {
+        return false;
+    }
+    let Some(comma) = prefix.find(',') else {
+        return false;
+    };
+    let header = &prefix[5..comma];
+    header.contains(";base64")
+        && (header.starts_with("image/")
+            || header.starts_with("audio/")
+            || header.starts_with("video/")
+            || header.starts_with("application/octet-stream")
+            || header.starts_with("application/pdf"))
+}
+
+fn is_binary_media_key(key: &str) -> bool {
+    matches!(
+        key,
+        "data" | "b64_json" | "image_base64" | "inline_data_b64"
+    )
+}
+
+fn looks_like_base64_blob(s: &str) -> bool {
+    s.as_bytes().iter().all(|&b| {
+        b.is_ascii_alphanumeric()
+            || b == b'+'
+            || b == b'/'
+            || b == b'='
+            || b == b'-'
+            || b == b'_'
+            || b == b'\n'
+            || b == b'\r'
+    })
+}
+
+fn media_blob_placeholder(orig_len: usize) -> String {
+    format!("[omitted-media-blob:{orig_len}B]")
+}
+
+/// Outcome of parsing a single JSON element with non-fatal budget enforcement.
+///
+/// When `OverBudget` is returned, the deserializer has already drained the remainder of the
+/// element cleanly via `IgnoredAny` so the parent `SeqAccess` / `MapAccess` stays synchronized at
+/// the next sibling token.
+pub(super) enum ElementOutcome {
+    Parsed(Value),
+    OverBudget,
+}
+
+/// Budgeted `DeserializeSeed` for map keys that returns `Ok(None)` instead of propagating a fatal
+/// serde error when the key exceeds the AST memory budget.
+struct SoftBudgetedKeySeed<'a> {
     budget: &'a mut AstBudget,
 }
 
-impl<'de> DeserializeSeed<'de> for BudgetedStringSeed<'_> {
-    type Value = String;
+impl<'de> DeserializeSeed<'de> for SoftBudgetedKeySeed<'_> {
+    type Value = Option<String>;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
@@ -143,58 +211,75 @@ impl<'de> DeserializeSeed<'de> for BudgetedStringSeed<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for BudgetedStringSeed<'_> {
-    type Value = String;
+impl<'de> Visitor<'de> for SoftBudgetedKeySeed<'_> {
+    type Value = Option<String>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON string within AST memory budget")
+        formatter.write_str("a JSON object key")
     }
 
     fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
     where
         E: de::Error,
     {
-        self.budget.charge_string(v.len()).map_err(E::custom)?;
-        Ok(v.to_owned())
+        if self.budget.charge_string(v.len()).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(v.to_owned()))
     }
 
     fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
     where
         E: de::Error,
     {
-        self.budget
+        if self
+            .budget
             .charge_string(v.capacity().max(v.len()))
-            .map_err(E::custom)?;
-        Ok(v)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some(v))
     }
 }
 
 /// Budgeted `DeserializeSeed` for `serde_json::Value` that charges heap costs incrementally during
-/// deserialization and aborts immediately when `budget` is exceeded.
+/// deserialization.
+///
+/// When the budget (or max nesting depth) is exceeded, it drops any partially constructed AST
+/// immediately and drains the remaining tokens of the current value via `IgnoredAny` (without
+/// allocating), returning `Ok(ElementOutcome::OverBudget)` so callers can skip a single oversized
+/// element without aborting the surrounding JSON array or object.
 pub(super) struct BudgetedValueSeed<'a> {
     budget: &'a mut AstBudget,
     depth: usize,
+    in_binary_data_field: bool,
 }
 
 impl<'a> BudgetedValueSeed<'a> {
     pub(super) fn new(budget: &'a mut AstBudget) -> Self {
-        Self { budget, depth: 0 }
+        Self {
+            budget,
+            depth: 0,
+            in_binary_data_field: false,
+        }
     }
 
-    fn nested(&mut self) -> Result<BudgetedValueSeed<'_>, &'static str> {
+    fn nested(&mut self, in_binary_data_field: bool) -> Option<BudgetedValueSeed<'_>> {
         let next_depth = self.depth.saturating_add(1);
         if next_depth > MAX_JSON_DEPTH {
-            return Err("json nesting depth exceeded");
+            return None;
         }
-        Ok(BudgetedValueSeed {
+        Some(BudgetedValueSeed {
             budget: self.budget,
             depth: next_depth,
+            in_binary_data_field,
         })
     }
 }
 
 impl<'de> DeserializeSeed<'de> for BudgetedValueSeed<'_> {
-    type Value = Value;
+    type Value = ElementOutcome;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
@@ -205,52 +290,77 @@ impl<'de> DeserializeSeed<'de> for BudgetedValueSeed<'_> {
 }
 
 impl<'de> Visitor<'de> for BudgetedValueSeed<'_> {
-    type Value = Value;
+    type Value = ElementOutcome;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("any valid JSON value within AST memory budget")
     }
 
     fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
-        Ok(Value::Bool(v))
+        Ok(ElementOutcome::Parsed(Value::Bool(v)))
     }
 
     fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-        Ok(Value::Number(Number::from(v)))
+        Ok(ElementOutcome::Parsed(Value::Number(Number::from(v))))
     }
 
     fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-        Ok(Value::Number(Number::from(v)))
+        Ok(ElementOutcome::Parsed(Value::Number(Number::from(v))))
     }
 
     fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
-        Ok(Number::from_f64(v).map_or(Value::Null, Value::Number))
+        Ok(ElementOutcome::Parsed(
+            Number::from_f64(v).map_or(Value::Null, Value::Number),
+        ))
     }
 
     fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
     where
         E: de::Error,
     {
-        self.budget.charge_string(v.len()).map_err(E::custom)?;
-        Ok(Value::String(v.to_owned()))
+        if should_replace_media_blob(v, self.in_binary_data_field) {
+            let placeholder = media_blob_placeholder(v.len());
+            if self.budget.charge_string(placeholder.len()).is_err() {
+                return Ok(ElementOutcome::OverBudget);
+            }
+            return Ok(ElementOutcome::Parsed(Value::String(placeholder)));
+        }
+        if self.budget.charge_string(v.len()).is_err() {
+            return Ok(ElementOutcome::OverBudget);
+        }
+        Ok(ElementOutcome::Parsed(Value::String(v.to_owned())))
     }
 
     fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
     where
         E: de::Error,
     {
-        self.budget
+        if should_replace_media_blob(&v, self.in_binary_data_field) {
+            let orig_len = v.len();
+            drop(v);
+            let placeholder = media_blob_placeholder(orig_len);
+            if self.budget.charge_string(placeholder.len()).is_err() {
+                return Ok(ElementOutcome::OverBudget);
+            }
+            return Ok(ElementOutcome::Parsed(Value::String(placeholder)));
+        }
+        if self
+            .budget
             .charge_string(v.capacity().max(v.len()))
-            .map_err(E::custom)?;
-        Ok(Value::String(v))
+            .is_err()
+        {
+            drop(v);
+            return Ok(ElementOutcome::OverBudget);
+        }
+        Ok(ElementOutcome::Parsed(Value::String(v)))
     }
 
     fn visit_none<E>(self) -> Result<Self::Value, E> {
-        Ok(Value::Null)
+        Ok(ElementOutcome::Parsed(Value::Null))
     }
 
     fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(Value::Null)
+        Ok(ElementOutcome::Parsed(Value::Null))
     }
 
     fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
@@ -265,45 +375,79 @@ impl<'de> Visitor<'de> for BudgetedValueSeed<'_> {
         A: SeqAccess<'de>,
     {
         let mut vec: Vec<Value> = Vec::new();
-        while let Some(elem) = {
-            let seed = self.nested().map_err(de::Error::custom)?;
-            seq.next_element_seed(seed)?
-        } {
-            let prev_cap = vec.capacity();
-            if vec.len() == prev_cap {
-                let next_cap = if prev_cap == 0 {
-                    4
-                } else {
-                    prev_cap.saturating_mul(2)
-                };
-                let overhead = if prev_cap == 0 {
-                    HEAP_ALLOC_OVERHEAD_BYTES
-                } else {
-                    0
-                };
-                let delta = next_cap
-                    .saturating_sub(prev_cap)
-                    .saturating_mul(VALUE_SLOT_BYTES)
-                    .saturating_add(overhead);
-                self.budget.charge(delta).map_err(de::Error::custom)?;
+        let mut exceeded = false;
+
+        loop {
+            if exceeded {
+                if seq.next_element::<IgnoredAny>()?.is_none() {
+                    break;
+                }
+                continue;
             }
-            vec.push(elem);
-            let actual_cap = vec.capacity();
-            if actual_cap > prev_cap {
-                let predicted_cap = if prev_cap == 0 {
-                    4
-                } else {
-                    prev_cap.saturating_mul(2)
-                };
-                if actual_cap > predicted_cap {
-                    let extra = actual_cap
-                        .saturating_sub(predicted_cap)
-                        .saturating_mul(VALUE_SLOT_BYTES);
-                    self.budget.charge(extra).map_err(de::Error::custom)?;
+
+            let Some(seed) = self.nested(false) else {
+                vec = Vec::new();
+                exceeded = true;
+                continue;
+            };
+
+            match seq.next_element_seed(seed)? {
+                None => break,
+                Some(ElementOutcome::OverBudget) => {
+                    vec = Vec::new();
+                    exceeded = true;
+                }
+                Some(ElementOutcome::Parsed(elem)) => {
+                    let prev_cap = vec.capacity();
+                    if vec.len() == prev_cap {
+                        let next_cap = if prev_cap == 0 {
+                            4
+                        } else {
+                            prev_cap.saturating_mul(2)
+                        };
+                        let overhead = if prev_cap == 0 {
+                            HEAP_ALLOC_OVERHEAD_BYTES
+                        } else {
+                            0
+                        };
+                        let delta = next_cap
+                            .saturating_sub(prev_cap)
+                            .saturating_mul(VALUE_SLOT_BYTES)
+                            .saturating_add(overhead);
+                        if self.budget.charge(delta).is_err() {
+                            drop(elem);
+                            vec = Vec::new();
+                            exceeded = true;
+                            continue;
+                        }
+                    }
+                    vec.push(elem);
+                    let actual_cap = vec.capacity();
+                    if actual_cap > prev_cap {
+                        let predicted_cap = if prev_cap == 0 {
+                            4
+                        } else {
+                            prev_cap.saturating_mul(2)
+                        };
+                        if actual_cap > predicted_cap {
+                            let extra = actual_cap
+                                .saturating_sub(predicted_cap)
+                                .saturating_mul(VALUE_SLOT_BYTES);
+                            if self.budget.charge(extra).is_err() {
+                                vec = Vec::new();
+                                exceeded = true;
+                            }
+                        }
+                    }
                 }
             }
         }
-        Ok(Value::Array(vec))
+
+        if exceeded {
+            Ok(ElementOutcome::OverBudget)
+        } else {
+            Ok(ElementOutcome::Parsed(Value::Array(vec)))
+        }
     }
 
     fn visit_map<A>(mut self, mut map: A) -> Result<Self::Value, A::Error>
@@ -311,23 +455,67 @@ impl<'de> Visitor<'de> for BudgetedValueSeed<'_> {
         A: MapAccess<'de>,
     {
         let mut values = Map::new();
-        while let Some(key) = map.next_key_seed(BudgetedStringSeed {
-            budget: self.budget,
-        })? {
+        let mut exceeded = false;
+
+        loop {
+            if exceeded {
+                if map.next_entry::<IgnoredAny, IgnoredAny>()?.is_none() {
+                    break;
+                }
+                continue;
+            }
+
+            let key = match map.next_key_seed(SoftBudgetedKeySeed {
+                budget: self.budget,
+            })? {
+                None => break,
+                Some(None) => {
+                    // Key exceeded budget: drain its value and the rest of this object.
+                    let _ = map.next_value::<IgnoredAny>()?;
+                    values = Map::new();
+                    exceeded = true;
+                    continue;
+                }
+                Some(Some(k)) => k,
+            };
+
             let next_len = values.len() + 1;
-            self.budget
-                .charge_map_bucket(next_len)
-                .map_err(de::Error::custom)?;
-            let seed = self.nested().map_err(de::Error::custom)?;
-            let val = map.next_value_seed(seed)?;
-            values.insert(key, val);
+            if self.budget.charge_map_bucket(next_len).is_err() {
+                let _ = map.next_value::<IgnoredAny>()?;
+                values = Map::new();
+                exceeded = true;
+                continue;
+            }
+
+            let is_binary_field = is_binary_media_key(&key);
+            let Some(seed) = self.nested(is_binary_field) else {
+                let _ = map.next_value::<IgnoredAny>()?;
+                values = Map::new();
+                exceeded = true;
+                continue;
+            };
+
+            match map.next_value_seed(seed)? {
+                ElementOutcome::Parsed(val) => {
+                    values.insert(key, val);
+                }
+                ElementOutcome::OverBudget => {
+                    values = Map::new();
+                    exceeded = true;
+                }
+            }
         }
-        Ok(Value::Object(values))
+
+        if exceeded {
+            Ok(ElementOutcome::OverBudget)
+        } else {
+            Ok(ElementOutcome::Parsed(Value::Object(values)))
+        }
     }
 }
 
 /// Parses a single JSON value from `input` while strictly bounding peak AST memory to
-/// `max_ast_bytes`. Aborts mid-parse immediately when the budget is exceeded.
+/// `max_ast_bytes`. Drops partial AST and skips remaining tokens immediately when over budget.
 pub(super) fn parse_value_budgeted(
     input: &str,
     max_ast_bytes: usize,
@@ -338,11 +526,14 @@ pub(super) fn parse_value_budgeted(
     let mut budget = AstBudget::new(max_ast_bytes);
     budget.charge(VALUE_SLOT_BYTES).map_err(str::to_owned)?;
     let mut de = serde_json::Deserializer::from_str(input);
-    let val = BudgetedValueSeed::new(&mut budget)
+    let outcome = BudgetedValueSeed::new(&mut budget)
         .deserialize(&mut de)
         .map_err(|e| e.to_string())?;
     de.end().map_err(|e| e.to_string())?;
-    Ok((val, budget.used()))
+    match outcome {
+        ElementOutcome::Parsed(val) => Ok((val, budget.used())),
+        ElementOutcome::OverBudget => Err(BUDGET_EXCEEDED_ERR.to_owned()),
+    }
 }
 
 /// Bounded ring buffer of parsed transcript messages tracking record count, AST byte usage, and
@@ -354,6 +545,7 @@ pub(super) struct BoundedMessageRing {
     max_records: usize,
     max_ast_bytes: usize,
     live_state_valid_from: usize,
+    skipped_count: usize,
 }
 
 impl BoundedMessageRing {
@@ -364,6 +556,7 @@ impl BoundedMessageRing {
             max_records,
             max_ast_bytes,
             live_state_valid_from: 0,
+            skipped_count: 0,
         }
     }
 
@@ -372,6 +565,7 @@ impl BoundedMessageRing {
     /// live-state candidates.
     pub(super) fn record_skipped(&mut self) {
         self.live_state_valid_from = self.ring.len();
+        self.skipped_count = self.skipped_count.saturating_add(1);
     }
 
     pub(super) fn push(&mut self, value: Value, ast_bytes: usize) {
@@ -402,10 +596,15 @@ impl BoundedMessageRing {
     pub(super) fn is_empty(&self) -> bool {
         self.ring.is_empty()
     }
+
+    pub(super) fn had_skipped(&self) -> bool {
+        self.skipped_count > 0
+    }
 }
 
 /// Result of parsing a hook stdin JSON payload in a single streaming pass without constructing an
 /// unbounded full JSON AST.
+#[derive(Default)]
 pub(super) struct ParsedHookStdin {
     pub(super) session_id: Option<String>,
     pub(super) transcript_path: Option<String>,
@@ -416,18 +615,18 @@ pub(super) struct ParsedHookStdin {
 
 impl ParsedHookStdin {
     fn empty() -> Self {
-        Self {
-            session_id: None,
-            transcript_path: None,
-            cwd: None,
-            inline_messages: Vec::new(),
-            live_state_valid_from: 0,
-        }
+        Self::default()
+    }
+
+    fn has_any_metadata(&self) -> bool {
+        self.session_id.is_some() || self.transcript_path.is_some() || self.cwd.is_some()
     }
 }
 
 /// Streams a JSON array of messages directly into `ring`, bounding every element's AST during
-/// deserialization and evicting oldest entries immediately.
+/// deserialization. When a single element exceeds `max_record_ast_bytes`, it is drained via
+/// `IgnoredAny`, `ring.record_skipped()` is called, and streaming continues with subsequent
+/// elements so one oversized element never discards the rest of the array or sibling fields.
 struct StreamingMessageArraySeed<'a> {
     ring: &'a mut BoundedMessageRing,
     max_record_ast_bytes: usize,
@@ -459,12 +658,19 @@ impl<'de> Visitor<'de> for StreamingMessageArraySeed<'_> {
         loop {
             let mut elem_budget = AstBudget::new(self.max_record_ast_bytes);
             if elem_budget.charge(VALUE_SLOT_BYTES).is_err() {
-                return Err(de::Error::custom(BUDGET_EXCEEDED_ERR));
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    self.ring.record_skipped();
+                    continue;
+                }
+                return Ok(true);
             }
             match seq.next_element_seed(BudgetedValueSeed::new(&mut elem_budget))? {
-                Some(val) => {
+                Some(ElementOutcome::Parsed(val)) => {
                     let cost = elem_budget.used();
                     self.ring.push(val, cost);
+                }
+                Some(ElementOutcome::OverBudget) => {
+                    self.ring.record_skipped();
                 }
                 None => return Ok(true),
             }
@@ -717,14 +923,37 @@ fn inline_messages_key_priority(key: &str) -> Option<usize> {
     }
 }
 
+/// Partial hook stdin metadata captured incrementally during streaming deserialization so that if
+/// the stream later hits the raw-byte limit (e.g. an oversized trailing field), already-parsed
+/// `session_id`, `transcript_path`, and `cwd` metadata are preserved.
+#[derive(Default)]
+struct HookStdinPartialMeta {
+    session_id: Option<(usize, String)>,
+    transcript_path: Option<(usize, String)>,
+    cwd: Option<String>,
+}
+
+impl HookStdinPartialMeta {
+    fn into_parsed_meta_only(self) -> ParsedHookStdin {
+        ParsedHookStdin {
+            session_id: self.session_id.map(|(_, v)| v),
+            transcript_path: self.transcript_path.map(|(_, v)| v),
+            cwd: self.cwd,
+            inline_messages: Vec::new(),
+            live_state_valid_from: 0,
+        }
+    }
+}
+
 /// Streams a hook stdin JSON value (`[...]` or `{...}`) with strict memory bounds.
-struct HookStdinSeed {
+struct HookStdinSeed<'a> {
     max_records: usize,
     max_ast_bytes: usize,
     parse_inline_messages: bool,
+    partial_meta: &'a mut HookStdinPartialMeta,
 }
 
-impl<'de> DeserializeSeed<'de> for HookStdinSeed {
+impl<'de> DeserializeSeed<'de> for HookStdinSeed<'_> {
     type Value = ParsedHookStdin;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
@@ -735,7 +964,7 @@ impl<'de> DeserializeSeed<'de> for HookStdinSeed {
     }
 }
 
-impl<'de> Visitor<'de> for HookStdinSeed {
+impl<'de> Visitor<'de> for HookStdinSeed<'_> {
     type Value = ParsedHookStdin;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -768,9 +997,6 @@ impl<'de> Visitor<'de> for HookStdinSeed {
     where
         A: MapAccess<'de>,
     {
-        let mut session_id: Option<(usize, String)> = None;
-        let mut transcript_path: Option<(usize, String)> = None;
-        let mut cwd: Option<String> = None;
         let mut best_msg_priority: Option<usize> = None;
         let mut best_ring: Option<BoundedMessageRing> = None;
         let mut request_ring: Option<BoundedMessageRing> = None;
@@ -779,16 +1005,24 @@ impl<'de> Visitor<'de> for HookStdinSeed {
             match key {
                 HookStdinKey::SessionId(prio) => {
                     if let Some(val) = map.next_value_seed(OptionalStringSeed)?
-                        && session_id.as_ref().is_none_or(|(p, _)| prio < *p)
+                        && self
+                            .partial_meta
+                            .session_id
+                            .as_ref()
+                            .is_none_or(|(p, _)| prio < *p)
                     {
-                        session_id = Some((prio, val));
+                        self.partial_meta.session_id = Some((prio, val));
                     }
                 }
                 HookStdinKey::TranscriptPath(prio) => {
                     if let Some(val) = map.next_value_seed(OptionalStringSeed)?
-                        && transcript_path.as_ref().is_none_or(|(p, _)| prio < *p)
+                        && self
+                            .partial_meta
+                            .transcript_path
+                            .as_ref()
+                            .is_none_or(|(p, _)| prio < *p)
                     {
-                        transcript_path = Some((prio, val));
+                        self.partial_meta.transcript_path = Some((prio, val));
                         // Once a transcript file path is known, inline messages are unused: drop
                         // any previously streamed inline ring immediately.
                         best_ring = None;
@@ -797,12 +1031,12 @@ impl<'de> Visitor<'de> for HookStdinSeed {
                 }
                 HookStdinKey::Cwd => {
                     if let Some(val) = map.next_value_seed(OptionalStringSeed)? {
-                        cwd = Some(val);
+                        self.partial_meta.cwd = Some(val);
                     }
                 }
                 HookStdinKey::Messages(prio)
                     if self.parse_inline_messages
-                        && transcript_path.is_none()
+                        && self.partial_meta.transcript_path.is_none()
                         && best_msg_priority.is_none_or(|best| prio < best) =>
                 {
                     let mut candidate_ring =
@@ -819,7 +1053,7 @@ impl<'de> Visitor<'de> for HookStdinSeed {
                 }
                 HookStdinKey::Request
                     if self.parse_inline_messages
-                        && transcript_path.is_none()
+                        && self.partial_meta.transcript_path.is_none()
                         && best_ring.is_none() =>
                 {
                     let mut candidate_ring =
@@ -838,19 +1072,20 @@ impl<'de> Visitor<'de> for HookStdinSeed {
             }
         }
 
-        let (inline_messages, live_state_valid_from) = if transcript_path.is_some() {
-            (Vec::new(), 0)
-        } else {
-            match best_ring.or(request_ring) {
-                Some(ring) => ring.into_parts(),
-                None => (Vec::new(), 0),
-            }
-        };
+        let (inline_messages, live_state_valid_from) =
+            if self.partial_meta.transcript_path.is_some() {
+                (Vec::new(), 0)
+            } else {
+                match best_ring.or(request_ring) {
+                    Some(ring) => ring.into_parts(),
+                    None => (Vec::new(), 0),
+                }
+            };
 
         Ok(ParsedHookStdin {
-            session_id: session_id.map(|(_, v)| v),
-            transcript_path: transcript_path.map(|(_, v)| v),
-            cwd,
+            session_id: self.partial_meta.session_id.take().map(|(_, v)| v),
+            transcript_path: self.partial_meta.transcript_path.take().map(|(_, v)| v),
+            cwd: self.partial_meta.cwd.take(),
             inline_messages,
             live_state_valid_from,
         })
@@ -875,6 +1110,9 @@ impl<'de> Visitor<'de> for HookStdinSeed {
         Ok(ParsedHookStdin::empty())
     }
 }
+
+/// Error message emitted when hook stdin exceeds its maximum byte cap.
+const STDIN_LIMIT_EXCEEDED_ERR: &str = "stdin exceeded maximum byte limit";
 
 /// Reader wrapper that errors cleanly if the stream exceeds `max_bytes` without buffering the
 /// whole input in memory.
@@ -901,7 +1139,7 @@ impl<R: Read> Read for BoundedLimitReader<R> {
         if self.read_bytes > self.max_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "stdin exceeded maximum byte limit",
+                STDIN_LIMIT_EXCEEDED_ERR,
             ));
         }
         Ok(n)
@@ -911,7 +1149,9 @@ impl<R: Read> Read for BoundedLimitReader<R> {
 /// Parses hook stdin JSON directly from `reader` with strict raw-byte and AST memory bounds.
 ///
 /// Returns `Ok(None)` when the stream is empty or whitespace-only, `Ok(Some(parsed))` on valid
-/// JSON within limits, and `Err(...)` when malformed, oversized, or over AST budget.
+/// JSON within limits (or when the byte cap is exceeded AFTER valid metadata such as
+/// `transcript_path` / `session_id` has already been parsed), and `Err(...)` when malformed or
+/// oversized before any metadata could be extracted.
 pub(super) fn parse_hook_stdin_reader_budgeted<R: Read>(
     reader: R,
     max_bytes: u64,
@@ -936,16 +1176,36 @@ pub(super) fn parse_hook_stdin_reader_budgeted<R: Read>(
         buf_reader.consume(len);
     }
 
+    let mut partial_meta = HookStdinPartialMeta::default();
     let mut de = serde_json::Deserializer::from_reader(buf_reader);
-    let parsed = HookStdinSeed {
+    match (HookStdinSeed {
         max_records,
         max_ast_bytes,
         parse_inline_messages,
-    }
+        partial_meta: &mut partial_meta,
+    })
     .deserialize(&mut de)
-    .map_err(|e| e.to_string())?;
-    de.end().map_err(|e| e.to_string())?;
-    Ok(Some(parsed))
+    {
+        Ok(parsed) => {
+            if let Err(err) = de.end() {
+                if err.to_string().contains(STDIN_LIMIT_EXCEEDED_ERR) && parsed.has_any_metadata() {
+                    return Ok(Some(parsed));
+                }
+                return Err(err.to_string());
+            }
+            Ok(Some(parsed))
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains(STDIN_LIMIT_EXCEEDED_ERR) {
+                let recovered = partial_meta.into_parsed_meta_only();
+                if recovered.has_any_metadata() {
+                    return Ok(Some(recovered));
+                }
+            }
+            Err(msg)
+        }
+    }
 }
 
 /// Outcome of streaming a single JSON document (array or object) from a transcript file.
@@ -962,6 +1222,39 @@ pub(super) enum StreamedDocumentOutcome {
     NotSingleJson,
     /// Exceeded AST memory budget during streaming deserialization.
     BudgetExceeded,
+}
+
+/// Zero-allocation map key classifier used in `StreamingTranscriptSeed::visit_map` once
+/// `fallback_obj` has been dropped, so huge unknown top-level keys never allocate.
+enum TranscriptContainerKey {
+    Messages(usize),
+    Request,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for TranscriptContainerKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        struct KeyVisitor;
+        impl Visitor<'_> for KeyVisitor {
+            type Value = TranscriptContainerKey;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a transcript JSON object key")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                if let Some(prio) = inline_messages_key_priority(v) {
+                    Ok(TranscriptContainerKey::Messages(prio))
+                } else if v == "request" {
+                    Ok(TranscriptContainerKey::Request)
+                } else {
+                    Ok(TranscriptContainerKey::Other)
+                }
+            }
+        }
+        deserializer.deserialize_str(KeyVisitor)
+    }
 }
 
 /// Streaming visitor for a whole-file JSON transcript (`[...]` or `{"messages": [...]}` /
@@ -1011,56 +1304,138 @@ impl<'de> Visitor<'de> for StreamingTranscriptSeed {
         let mut best_msg_priority: Option<usize> = None;
         let mut best_ring: Option<BoundedMessageRing> = None;
         let mut request_ring: Option<BoundedMessageRing> = None;
+        let mut saw_empty_container = false;
 
-        // If the object turns out to be a standalone single message (no message-array container),
-        // retain its fields in `fallback_obj` under the AST budget. Drop `fallback_obj` as soon as
-        // a message-array container is found so we never hold both in memory.
+        // If the object turns out to be a standalone single message (no non-empty message-array
+        // container), retain its fields in `fallback_obj` under the AST budget. Drop
+        // `fallback_obj` as soon as a non-empty (or element-skipping) message-array container is
+        // found, or if `fallback_obj` itself exceeds the AST budget.
         let mut fallback_obj: Option<Map<String, Value>> = Some(Map::new());
         let mut fallback_budget = AstBudget::new(self.max_ast_bytes);
         let _ = fallback_budget.charge(VALUE_SLOT_BYTES);
+        let mut fallback_exceeded = false;
 
-        while let Some(key) = if fallback_obj.is_some() {
-            map.next_key_seed(BudgetedStringSeed {
-                budget: &mut fallback_budget,
-            })?
-        } else {
-            map.next_key::<String>()?
-        } {
-            if let Some(prio) = inline_messages_key_priority(&key)
-                && best_msg_priority.is_none_or(|best| prio < best)
-            {
-                let mut candidate_ring =
-                    BoundedMessageRing::new(self.max_records, self.max_ast_bytes);
-                let is_array = map.next_value_seed(StreamingMessageArraySeed {
-                    ring: &mut candidate_ring,
-                    max_record_ast_bytes: self.max_ast_bytes,
-                })?;
-                if is_array {
-                    fallback_obj = None;
-                    request_ring = None;
-                    best_msg_priority = Some(prio);
-                    best_ring = Some(candidate_ring);
+        loop {
+            if fallback_obj.is_some() {
+                let key = match map.next_key_seed(SoftBudgetedKeySeed {
+                    budget: &mut fallback_budget,
+                })? {
+                    None => break,
+                    Some(None) => {
+                        // Key exceeded fallback budget: drop `fallback_obj` and drain its value,
+                        // while still allowing a subsequent `messages`/`contents` key to succeed.
+                        fallback_obj = None;
+                        fallback_exceeded = true;
+                        let _ = map.next_value::<IgnoredAny>()?;
+                        continue;
+                    }
+                    Some(Some(k)) => k,
+                };
+
+                if let Some(prio) = inline_messages_key_priority(&key)
+                    && best_msg_priority.is_none_or(|best| prio < best)
+                {
+                    let mut candidate_ring =
+                        BoundedMessageRing::new(self.max_records, self.max_ast_bytes);
+                    let is_array = map.next_value_seed(StreamingMessageArraySeed {
+                        ring: &mut candidate_ring,
+                        max_record_ast_bytes: self.max_ast_bytes,
+                    })?;
+                    if is_array {
+                        if !candidate_ring.is_empty() || candidate_ring.had_skipped() {
+                            fallback_obj = None;
+                            request_ring = None;
+                            best_msg_priority = Some(prio);
+                            best_ring = Some(candidate_ring);
+                        } else {
+                            // Empty array (e.g. `{"role":"user","content":"...","events":[]}`):
+                            // keep `fallback_obj` alive so a standalone message with an empty
+                            // `events`/`steps`/`turns` array still produces a turn.
+                            saw_empty_container = true;
+                        }
+                    }
+                } else if key == "request" && best_msg_priority.is_none() {
+                    let mut candidate_ring =
+                        BoundedMessageRing::new(self.max_records, self.max_ast_bytes);
+                    let found = map.next_value_seed(RequestContentsSeed {
+                        ring: &mut candidate_ring,
+                        max_record_ast_bytes: self.max_ast_bytes,
+                    })?;
+                    if found {
+                        if !candidate_ring.is_empty() || candidate_ring.had_skipped() {
+                            fallback_obj = None;
+                            request_ring = Some(candidate_ring);
+                        } else {
+                            saw_empty_container = true;
+                        }
+                    }
+                } else if let Some(ref mut obj) = fallback_obj {
+                    let next_len = obj.len() + 1;
+                    if fallback_budget.charge_map_bucket(next_len).is_err() {
+                        fallback_obj = None;
+                        fallback_exceeded = true;
+                        let _ = map.next_value::<IgnoredAny>()?;
+                        continue;
+                    }
+                    let is_binary_field = is_binary_media_key(&key);
+                    let seed = BudgetedValueSeed {
+                        budget: &mut fallback_budget,
+                        depth: 0,
+                        in_binary_data_field: is_binary_field,
+                    };
+                    match map.next_value_seed(seed)? {
+                        ElementOutcome::Parsed(val) => {
+                            obj.insert(key, val);
+                        }
+                        ElementOutcome::OverBudget => {
+                            fallback_obj = None;
+                            fallback_exceeded = true;
+                        }
+                    }
                 }
-            } else if key == "request" && best_ring.is_none() {
-                let mut candidate_ring =
-                    BoundedMessageRing::new(self.max_records, self.max_ast_bytes);
-                let found = map.next_value_seed(RequestContentsSeed {
-                    ring: &mut candidate_ring,
-                    max_record_ast_bytes: self.max_ast_bytes,
-                })?;
-                if found {
-                    fallback_obj = None;
-                    request_ring = Some(candidate_ring);
-                }
-            } else if let Some(ref mut obj) = fallback_obj {
-                let next_len = obj.len() + 1;
-                fallback_budget
-                    .charge_map_bucket(next_len)
-                    .map_err(de::Error::custom)?;
-                let val = map.next_value_seed(BudgetedValueSeed::new(&mut fallback_budget))?;
-                obj.insert(key, val);
             } else {
-                let _ = map.next_value::<IgnoredAny>()?;
+                let Some(key) = map.next_key::<TranscriptContainerKey>()? else {
+                    break;
+                };
+                match key {
+                    TranscriptContainerKey::Messages(prio)
+                        if best_msg_priority.is_none_or(|best| prio < best) =>
+                    {
+                        let mut candidate_ring =
+                            BoundedMessageRing::new(self.max_records, self.max_ast_bytes);
+                        let is_array = map.next_value_seed(StreamingMessageArraySeed {
+                            ring: &mut candidate_ring,
+                            max_record_ast_bytes: self.max_ast_bytes,
+                        })?;
+                        if is_array {
+                            if !candidate_ring.is_empty() || candidate_ring.had_skipped() {
+                                request_ring = None;
+                                best_msg_priority = Some(prio);
+                                best_ring = Some(candidate_ring);
+                            } else {
+                                saw_empty_container = true;
+                            }
+                        }
+                    }
+                    TranscriptContainerKey::Request if best_msg_priority.is_none() => {
+                        let mut candidate_ring =
+                            BoundedMessageRing::new(self.max_records, self.max_ast_bytes);
+                        let found = map.next_value_seed(RequestContentsSeed {
+                            ring: &mut candidate_ring,
+                            max_record_ast_bytes: self.max_ast_bytes,
+                        })?;
+                        if found {
+                            if !candidate_ring.is_empty() || candidate_ring.had_skipped() {
+                                request_ring = Some(candidate_ring);
+                            } else {
+                                saw_empty_container = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
             }
         }
 
@@ -1072,8 +1447,21 @@ impl<'de> Visitor<'de> for StreamingTranscriptSeed {
             return Ok(StreamedDocumentOutcome::Empty);
         }
 
+        if saw_empty_container {
+            if let Some(obj) = fallback_obj
+                && looks_like_standalone_message(&obj)
+            {
+                return Ok(StreamedDocumentOutcome::SingleObject(Value::Object(obj)));
+            }
+            return Ok(StreamedDocumentOutcome::Empty);
+        }
+
         if let Some(obj) = fallback_obj {
             return Ok(StreamedDocumentOutcome::SingleObject(Value::Object(obj)));
+        }
+
+        if fallback_exceeded {
+            return Ok(StreamedDocumentOutcome::BudgetExceeded);
         }
 
         Ok(StreamedDocumentOutcome::Empty)
@@ -1097,6 +1485,15 @@ impl<'de> Visitor<'de> for StreamingTranscriptSeed {
     fn visit_unit<E>(self) -> Result<Self::Value, E> {
         Ok(StreamedDocumentOutcome::Empty)
     }
+}
+
+fn looks_like_standalone_message(obj: &Map<String, Value>) -> bool {
+    obj.contains_key("content")
+        || obj.contains_key("parts")
+        || obj.contains_key("text")
+        || obj.contains_key("output")
+        || obj.contains_key("message")
+        || obj.contains_key("payload")
 }
 
 /// Streams a single JSON document (array or object) from `reader` with strict AST memory bounds.

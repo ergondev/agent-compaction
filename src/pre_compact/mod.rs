@@ -26,7 +26,6 @@ use crate::scoring::{
     HeuristicScorer, SalienceScorer, ScoreCandidate, ScoreRequest, ScorerConfig, fnv1a_64,
     redact_secrets,
 };
-use crate::skills::estimate_tokens_str;
 use crate::telemetry::{TelemetrySink, current_utc_rfc3339};
 
 /// Environment variable configuring the minimum transcript byte size before `agy` pre-compact fires.
@@ -81,6 +80,17 @@ pub const MAX_PRE_COMPACT_STDIN_BYTES: u64 = 8 * 1024 * 1024;
 
 const TAIL_READER_BUF_BYTES: usize = 64 * 1024;
 const LINE_BUF_SHRINK_THRESHOLD_BYTES: usize = 256 * 1024;
+
+/// Maximum byte budget retained for extracted turn text before stripping, redacting, and preview
+/// generation (`256 KiB` split as a bounded head + tail window on UTF-8 char boundaries).
+///
+/// Full token counts and error-signal scans run over the original text without cloning it, while
+/// text copies (`strip_injected_and_salience_blocks`, `redact_secrets`, `collapse_whitespace`)
+/// operate only on the bounded slice so a single multi-megabyte turn never triggers multi-copy
+/// memory spikes.
+const MAX_EXTRACTED_TURN_TEXT_BYTES: usize = 256 * 1024;
+const MAX_EXTRACTED_TURN_HEAD_BYTES: usize = 192 * 1024;
+const MAX_EXTRACTED_TURN_TAIL_BYTES: usize = 64 * 1024;
 
 /// Output format for `agent-compaction pre-compact` / `salience`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -949,8 +959,14 @@ fn discard_until_newline<R: BufRead>(reader: &mut R) -> io::Result<bool> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BoundedLineStatus {
     Eof,
-    Line,
-    Oversized,
+    /// Complete line terminated by `b'\n'`.
+    CompleteLine,
+    /// Trailing final line terminated by EOF without a trailing `b'\n'` (e.g. concurrent write).
+    TrailingLine,
+    /// Complete line exceeding `max_line_bytes`, terminated by `b'\n'`.
+    OversizedComplete,
+    /// Trailing final line exceeding `max_line_bytes`, terminated by EOF without `b'\n'`.
+    OversizedTrailing,
 }
 
 /// Reads a single line (up to `b'\n'` or EOF) into `out` at the byte level, never growing `out`
@@ -971,9 +987,9 @@ fn read_line_bytes_bounded<R: BufRead>(
             return Ok(if !read_any {
                 BoundedLineStatus::Eof
             } else if oversized {
-                BoundedLineStatus::Oversized
+                BoundedLineStatus::OversizedTrailing
             } else {
-                BoundedLineStatus::Line
+                BoundedLineStatus::TrailingLine
             });
         }
         read_any = true;
@@ -989,9 +1005,9 @@ fn read_line_bytes_bounded<R: BufRead>(
             }
             reader.consume(pos + 1);
             return Ok(if oversized {
-                BoundedLineStatus::Oversized
+                BoundedLineStatus::OversizedComplete
             } else {
-                BoundedLineStatus::Line
+                BoundedLineStatus::CompleteLine
             });
         }
 
@@ -1029,14 +1045,20 @@ fn parse_jsonl_reader_bounded<R: BufRead>(
     let mut ring = BoundedMessageRing::new(max_retained_records, max_retained_ast_bytes);
 
     loop {
-        match read_line_bytes_bounded(reader, &mut line_buf, max_line_bytes)? {
+        let status = read_line_bytes_bounded(reader, &mut line_buf, max_line_bytes)?;
+        match status {
             BoundedLineStatus::Eof => break,
-            BoundedLineStatus::Oversized => {
+            BoundedLineStatus::OversizedComplete | BoundedLineStatus::OversizedTrailing => {
+                // Any oversized line (even without trailing newline) could carry a newer
+                // live-state revision, so invalidate earlier candidates.
                 ring.record_skipped();
             }
-            BoundedLineStatus::Line => {
+            BoundedLineStatus::CompleteLine | BoundedLineStatus::TrailingLine => {
+                let is_trailing_unterminated = status == BoundedLineStatus::TrailingLine;
                 let Ok(line_str) = std::str::from_utf8(&line_buf) else {
-                    ring.record_skipped();
+                    if !is_trailing_unterminated {
+                        ring.record_skipped();
+                    }
                     continue;
                 };
                 let trimmed = line_str.trim();
@@ -1047,8 +1069,14 @@ fn parse_jsonl_reader_bounded<R: BufRead>(
                     Ok((val, ast_bytes)) => {
                         ring.push(val, ast_bytes);
                     }
-                    Err(_) => {
-                        ring.record_skipped();
+                    Err(err) => {
+                        // Exempt an unterminated/partial trailing line (e.g. a concurrent write in
+                        // progress) from blocking live-state persistence unless it was a complete
+                        // line or exceeded the AST budget (which implies substantial content).
+                        let is_budget_err = err.contains("memory budget exceeded");
+                        if !is_trailing_unterminated || is_budget_err {
+                            ring.record_skipped();
+                        }
                     }
                 }
             }
@@ -1146,50 +1174,64 @@ fn extract_turn_fields(index: usize, msg: &Value) -> Option<ExtractedTurn> {
         return None;
     }
 
-    let mut text_parts = Vec::new();
+    let mut text_parts: Vec<std::borrow::Cow<'_, str>> = Vec::new();
     collect_text_from_turn(inner, &mut text_parts);
     if text_parts.is_empty() && !std::ptr::eq(inner, msg) {
         collect_text_from_turn(msg, &mut text_parts);
     }
 
-    let raw_text = text_parts
-        .into_iter()
-        .map(|s| s.trim().to_owned())
+    let trimmed_parts: Vec<&str> = text_parts
+        .iter()
+        .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    if raw_text.is_empty() {
+        .collect();
+    if trimmed_parts.is_empty() {
         return None;
     }
 
-    let text = strip_injected_and_salience_blocks(&raw_text);
+    // Compute full byte length (including `\n` separators) before any truncation so token
+    // estimates reflect the full turn rather than the bounded extraction window.
+    let total_raw_bytes: usize = trimmed_parts.iter().map(|s| s.len()).sum::<usize>()
+        + trimmed_parts.len().saturating_sub(1);
+
+    let (bounded_raw, was_truncated) =
+        join_bounded_head_tail(&trimmed_parts, MAX_EXTRACTED_TURN_TEXT_BYTES);
+
+    let text = strip_injected_and_salience_blocks(&bounded_raw);
+    drop(bounded_raw);
     if text.is_empty() || is_tool_status_noise(&text) {
         return None;
     }
 
-    let tokens = estimate_tokens_str(&text);
-    let collapsed = collapse_whitespace(&text);
-    let preview = if collapsed.len() > MAX_TURN_PREVIEW_BYTES {
-        format!(
-            "{}...",
-            truncate_utf8_prefix(&collapsed, MAX_TURN_PREVIEW_BYTES)
-        )
+    // For non-truncated turns, `tokens` matches `estimate_tokens_str(&text)` exactly (after
+    // stripping injected/salience blocks). For truncated turns, charge the full original raw
+    // byte count minus any bytes removed during stripping on the bounded slice.
+    let stripped_removed_bytes = if was_truncated {
+        MAX_EXTRACTED_TURN_TEXT_BYTES.saturating_sub(text.len())
     } else {
-        collapsed
+        0
+    };
+    let effective_token_bytes = if was_truncated {
+        total_raw_bytes
+            .saturating_sub(stripped_removed_bytes)
+            .max(text.len())
+    } else {
+        text.len()
+    };
+    let tokens = if effective_token_bytes == 0 {
+        0
+    } else {
+        (effective_token_bytes as u64).div_ceil(4)
     };
 
+    let preview = collapse_whitespace_preview(&text, MAX_TURN_PREVIEW_BYTES);
+
+    // Redact secrets over the bounded text BEFORE slicing `goal_text` or `redacted_preview` so a
+    // secret near a preview boundary is never split and leaked.
     let redacted_text = redact_secrets(&text);
     let goal_text = truncate_utf8_prefix(&redacted_text, 500).to_owned();
-    let redacted_collapsed = collapse_whitespace(&redacted_text);
-    let redacted_preview = if redacted_collapsed.len() > MAX_TURN_PREVIEW_BYTES {
-        format!(
-            "{}...",
-            truncate_utf8_prefix(&redacted_collapsed, MAX_TURN_PREVIEW_BYTES)
-        )
-    } else {
-        redacted_collapsed
-    };
+    let redacted_preview = collapse_whitespace_preview(&redacted_text, MAX_TURN_PREVIEW_BYTES);
+    drop(redacted_text);
 
     let is_mutating = message_has_mutating_tool(msg) || message_has_mutating_tool(inner);
     let has_error = has_structured_error_flag(msg)
@@ -1209,6 +1251,139 @@ fn extract_turn_fields(index: usize, msg: &Value) -> Option<ExtractedTurn> {
     })
 }
 
+/// Joins `parts` with `'\n'` into a `String` strictly bounded to `max_bytes`.
+///
+/// When the combined length fits within `max_bytes`, returns the exact joined text and `false`.
+/// Otherwise, retains up to `MAX_EXTRACTED_TURN_HEAD_BYTES` from the start and
+/// `MAX_EXTRACTED_TURN_TAIL_BYTES` from the end (aligned to UTF-8 char boundaries) separated by
+/// `"\n"`, returning `(bounded, true)`.
+fn join_bounded_head_tail(parts: &[&str], max_bytes: usize) -> (String, bool) {
+    let total_len: usize =
+        parts.iter().map(|s| s.len()).sum::<usize>() + parts.len().saturating_sub(1);
+    if total_len <= max_bytes {
+        let mut out = String::with_capacity(total_len);
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(part);
+        }
+        return (out, false);
+    }
+
+    let head_budget = MAX_EXTRACTED_TURN_HEAD_BYTES.min(max_bytes);
+    let tail_budget = MAX_EXTRACTED_TURN_TAIL_BYTES.min(max_bytes.saturating_sub(head_budget));
+
+    let mut head = String::with_capacity(head_budget);
+    for (i, part) in parts.iter().enumerate() {
+        if head.len() >= head_budget {
+            break;
+        }
+        if i > 0 {
+            if head.len() + 1 > head_budget {
+                break;
+            }
+            head.push('\n');
+        }
+        let rem = head_budget - head.len();
+        if part.len() <= rem {
+            head.push_str(part);
+        } else {
+            head.push_str(truncate_utf8_prefix(part, rem));
+            break;
+        }
+    }
+
+    // Collect tail segments from the end up to `tail_budget` bytes, aligned to UTF-8 char
+    // boundaries, then append them in forward order.
+    let mut tail_chunks: Vec<&str> = Vec::new();
+    let mut tail_bytes = 0usize;
+    for (rev_i, part) in parts.iter().rev().enumerate() {
+        if tail_bytes >= tail_budget {
+            break;
+        }
+        let sep_len = usize::from(rev_i > 0);
+        if tail_bytes + sep_len >= tail_budget {
+            break;
+        }
+        let rem = tail_budget - tail_bytes - sep_len;
+        if part.len() <= rem {
+            if sep_len > 0 {
+                tail_chunks.push("\n");
+                tail_bytes += 1;
+            }
+            tail_chunks.push(part);
+            tail_bytes += part.len();
+        } else {
+            if sep_len > 0 {
+                tail_chunks.push("\n");
+                tail_bytes += 1;
+            }
+            let suffix = truncate_utf8_suffix(part, rem);
+            if !suffix.is_empty() {
+                tail_chunks.push(suffix);
+                tail_bytes += suffix.len();
+            }
+            break;
+        }
+    }
+
+    let mut out = String::with_capacity(head.len() + 1 + tail_bytes);
+    out.push_str(&head);
+    if !tail_chunks.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        for chunk in tail_chunks.into_iter().rev() {
+            out.push_str(chunk);
+        }
+    }
+    (out, true)
+}
+
+/// Returns the longest UTF-8 suffix of `text` with byte length `<= max_bytes`.
+fn truncate_utf8_suffix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+/// Collapses runs of whitespace into single ASCII spaces while stopping as soon as the preview
+/// exceeds `max_bytes` (so we never allocate a full-size collapsed copy of a large turn).
+fn collapse_whitespace_preview(text: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(max_bytes.min(text.len()) + 4);
+    let mut truncated = false;
+
+    for word in text.split_whitespace() {
+        let needed = word.len() + usize::from(!out.is_empty());
+        if out.len() + needed > max_bytes {
+            if !out.is_empty() && out.len() < max_bytes {
+                out.push(' ');
+            }
+            let rem = max_bytes.saturating_sub(out.len());
+            if rem > 0 {
+                out.push_str(truncate_utf8_prefix(word, rem));
+            }
+            truncated = true;
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
 fn has_structured_error_flag(msg: &Value) -> bool {
     if msg.get("is_error").and_then(Value::as_bool) == Some(true) {
         return true;
@@ -1222,13 +1397,17 @@ fn has_structured_error_flag(msg: &Value) -> bool {
 }
 
 fn text_has_error_signal(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("error:")
-        || lower.contains("failed")
-        || lower.contains("panic")
-        || lower.contains("exception")
-        || lower.contains("traceback")
-        || lower.contains("exit code")
+    const SIGNALS: &[&[u8]] = &[
+        b"error:",
+        b"failed",
+        b"panic",
+        b"exception",
+        b"traceback",
+        b"exit code",
+    ];
+    SIGNALS
+        .iter()
+        .any(|needle| find_ascii_ci(text, needle, 0).is_some())
 }
 
 /// Returns the byte slice starting at `offset` lowercased for ASCII case-insensitive matching.
@@ -1507,10 +1686,10 @@ fn normalize_role(role: &str) -> String {
     }
 }
 
-fn collect_text_from_turn(value: &Value, out: &mut Vec<String>) {
+fn collect_text_from_turn<'a>(value: &'a Value, out: &mut Vec<std::borrow::Cow<'a, str>>) {
     let Some(obj) = value.as_object() else {
         if let Some(s) = value.as_str() {
-            out.push(s.to_owned());
+            out.push(std::borrow::Cow::Borrowed(s));
         }
         return;
     };
@@ -1522,39 +1701,39 @@ fn collect_text_from_turn(value: &Value, out: &mut Vec<String>) {
         collect_content_value(parts, out);
     }
     if let Some(text) = obj.get("text").and_then(Value::as_str) {
-        out.push(text.to_owned());
+        out.push(std::borrow::Cow::Borrowed(text));
     }
     if let Some(output) = obj.get("output").and_then(Value::as_str) {
-        out.push(output.to_owned());
+        out.push(std::borrow::Cow::Borrowed(output));
     }
 }
 
-fn collect_content_value(value: &Value, out: &mut Vec<String>) {
+fn collect_content_value<'a>(value: &'a Value, out: &mut Vec<std::borrow::Cow<'a, str>>) {
     match value {
-        Value::String(s) => out.push(s.clone()),
+        Value::String(s) => out.push(std::borrow::Cow::Borrowed(s.as_str())),
         Value::Array(items) => {
             for item in items {
                 match item {
-                    Value::String(s) => out.push(s.clone()),
+                    Value::String(s) => out.push(std::borrow::Cow::Borrowed(s.as_str())),
                     Value::Object(map) => {
                         if let Some(text) = map.get("text").and_then(Value::as_str) {
-                            out.push(text.to_owned());
+                            out.push(std::borrow::Cow::Borrowed(text));
                         } else if let Some(input_text) =
                             map.get("input_text").and_then(Value::as_str)
                         {
-                            out.push(input_text.to_owned());
+                            out.push(std::borrow::Cow::Borrowed(input_text));
                         } else if let Some(output_text) =
                             map.get("output_text").and_then(Value::as_str)
                         {
-                            out.push(output_text.to_owned());
+                            out.push(std::borrow::Cow::Borrowed(output_text));
                         } else if map.get("type").and_then(Value::as_str) == Some("tool_use")
                             && let Some(name) = map.get("name").and_then(Value::as_str)
                         {
-                            out.push(format!("[tool_use:{name}]"));
+                            out.push(std::borrow::Cow::Owned(format!("[tool_use:{name}]")));
                         } else if let Some(fc) = map.get("functionCall")
                             && let Some(name) = fc.get("name").and_then(Value::as_str)
                         {
-                            out.push(format!("[functionCall:{name}]"));
+                            out.push(std::borrow::Cow::Owned(format!("[functionCall:{name}]")));
                         } else if let Some(content) = map.get("content") {
                             collect_content_value(content, out);
                         }
@@ -1565,7 +1744,7 @@ fn collect_content_value(value: &Value, out: &mut Vec<String>) {
         }
         Value::Object(map) => {
             if let Some(text) = map.get("text").and_then(Value::as_str) {
-                out.push(text.to_owned());
+                out.push(std::borrow::Cow::Borrowed(text));
             }
         }
         _ => {}
@@ -2334,5 +2513,272 @@ mod tests {
             total_est <= ast_cap,
             "retained AST estimate ({total_est}) must stay within cap ({ast_cap})"
         );
+    }
+
+    #[test]
+    fn b1_large_turn_computes_full_tokens_and_redacts_before_preview_cut() {
+        // Place a realistic secret straddling `MAX_TURN_PREVIEW_BYTES` (320) inside a ~400 KiB
+        // user turn so redaction MUST happen before preview truncation, and token count must
+        // reflect the full original ~400 KiB body rather than the 256 KiB extraction window.
+        let prefix = "A".repeat(MAX_TURN_PREVIEW_BYTES - 12);
+        let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyzABCD";
+        let tail_body = "z".repeat(400 * 1024);
+        let content = format!("{prefix} token={secret}\n{tail_body}");
+        let expected_min_tokens = (content.len() as u64).div_ceil(4);
+
+        let msg = json!({
+            "role": "user",
+            "content": content,
+        });
+        let turn = extract_turn_fields(0, &msg).expect("turn extracted");
+        assert!(
+            turn.tokens >= expected_min_tokens.saturating_sub(1),
+            "tokens ({}) must reflect full original byte length (expected ~{expected_min_tokens})",
+            turn.tokens
+        );
+        assert!(
+            !turn.redacted_preview.contains("ghp_0123456789"),
+            "secret crossing preview boundary must be redacted before preview cut: {}",
+            turn.redacted_preview
+        );
+        assert!(
+            !turn.goal_text.contains("ghp_0123456789"),
+            "secret must be redacted in goal_text"
+        );
+    }
+
+    #[test]
+    fn n2_unterminated_partial_last_line_does_not_block_live_state_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let store = StateStore::new(&state_dir);
+
+        // Case 1: Valid live-state line followed by an unterminated partial trailing line (no `\n`,
+        // simulating a concurrent write in progress) -> live state MUST be persisted.
+        let partial_eof_path = dir.path().join("partial-eof.jsonl");
+        let state_line = serde_json::to_string(&json!({
+            "role": "assistant",
+            "metadata": { "state_key": "deploy:status" },
+            "content": "LIVE_STATE_OK"
+        }))
+        .unwrap();
+        fs::write(
+            &partial_eof_path,
+            format!("{state_line}\n{{\"role\":\"user\",\"content\":\"half-written concurrent"),
+        )
+        .unwrap();
+
+        let opts_ok = PreCompactOptions {
+            format: PreCompactOutputFormat::Json,
+            transcript: Some(partial_eof_path),
+            session_id: Some("n2-partial-eof".to_owned()),
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        };
+        run_pre_compact(opts_ok, &HookDiscoveryConfig::default(), None).unwrap();
+        let session_ok = store.load_session("n2-partial-eof").unwrap();
+        assert_eq!(
+            session_ok.live_state["deploy:status"].content, "LIVE_STATE_OK",
+            "trailing unterminated partial line must not block live-state persistence"
+        );
+
+        // Case 2: An earlier COMPLETE malformed line (terminated by `\n`) followed by a trailing
+        // partial line MUST still block earlier live-state persistence.
+        store
+            .upsert_live_state(
+                "n2-earlier-bad",
+                &[crate::state_blocks::LiveStateEntry {
+                    state_key: "deploy:status".to_owned(),
+                    source: crate::state_blocks::StateKeySource::ExplicitMetadata,
+                    role: "assistant".to_owned(),
+                    content: "EXISTING_GOOD".to_owned(),
+                    updated_at: "2027-01-01T00:00:00Z".to_owned(),
+                }],
+            )
+            .unwrap();
+
+        let earlier_bad_path = dir.path().join("earlier-bad.jsonl");
+        let old_state_line = serde_json::to_string(&json!({
+            "role": "assistant",
+            "metadata": { "state_key": "deploy:status" },
+            "content": "STALE_BEFORE_BAD_LINE"
+        }))
+        .unwrap();
+        fs::write(
+            &earlier_bad_path,
+            format!(
+                "{old_state_line}\n{{malformed complete line\n{{\"role\":\"user\",\"content\":\"half-written"
+            ),
+        )
+        .unwrap();
+
+        let opts_blocked = PreCompactOptions {
+            format: PreCompactOutputFormat::Json,
+            transcript: Some(earlier_bad_path),
+            session_id: Some("n2-earlier-bad".to_owned()),
+            state_dir: Some(state_dir),
+            ..Default::default()
+        };
+        run_pre_compact(opts_blocked, &HookDiscoveryConfig::default(), None).unwrap();
+        let session_blocked = store.load_session("n2-earlier-bad").unwrap();
+        assert_eq!(
+            session_blocked.live_state["deploy:status"].content, "EXISTING_GOOD",
+            "earlier complete malformed line must still block stale live-state overwrite"
+        );
+    }
+
+    #[test]
+    fn n3_stdin_over_8mib_preserves_already_parsed_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript_path = dir.path().join("from-over-8mib-stdin.jsonl");
+        fs::write(
+            &transcript_path,
+            "{\"role\":\"user\",\"content\":\"error: failed check from transcript_path\"}\n{\"role\":\"assistant\",\"content\":\"fixed check from transcript_path\"}\n",
+        )
+        .unwrap();
+
+        // Build > 8 MiB hook stdin where `session_id` and `transcript_path` appear before a 9 MiB
+        // unused field.
+        let mut big_stdin = String::with_capacity(9 * 1024 * 1024 + 512);
+        big_stdin.push_str(&format!(
+            "{{\"session_id\":\"sid-preserved-over-8mib\",\"transcript_path\":{},\"unused\":\"",
+            serde_json::to_string(&transcript_path.display().to_string()).unwrap()
+        ));
+        let chunk = "u".repeat(64 * 1024);
+        for _ in 0..145 {
+            big_stdin.push_str(&chunk);
+        }
+        big_stdin.push_str("\"}");
+        assert!(big_stdin.len() as u64 > MAX_PRE_COMPACT_STDIN_BYTES);
+
+        let opts = PreCompactOptions {
+            format: PreCompactOutputFormat::Json,
+            threshold: 0.30,
+            ..Default::default()
+        };
+        let out = run_pre_compact(opts, &HookDiscoveryConfig::default(), Some(&big_stdin)).unwrap();
+        let parsed: PreCompactJsonOutput = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed.meta.session_id, "sid-preserved-over-8mib");
+        assert_eq!(parsed.meta.total_turns, 2);
+        assert!(
+            parsed
+                .kept
+                .iter()
+                .any(|t| t.preview.contains("from transcript_path")),
+            "transcript_path parsed before 8 MiB cap must still be opened"
+        );
+    }
+
+    #[test]
+    fn n4_single_message_object_with_empty_events_array_produces_one_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("single-with-empty-events.json");
+        fs::write(
+            &path,
+            r#"{"role":"user","content":"error: failed deployment on node alpha","events":[]}"#,
+        )
+        .unwrap();
+
+        let opts = PreCompactOptions {
+            format: PreCompactOutputFormat::Json,
+            transcript: Some(path),
+            session_id: Some("n4-single-empty-events".to_owned()),
+            threshold: 0.30,
+            ..Default::default()
+        };
+        let out = run_pre_compact(opts, &HookDiscoveryConfig::default(), None).unwrap();
+        let parsed: PreCompactJsonOutput = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            parsed.meta.total_turns, 1,
+            "single message object with empty `events: []` must still produce 1 turn"
+        );
+        assert_eq!(parsed.kept.len(), 1);
+        assert!(parsed.kept[0].preview.contains("node alpha"));
+
+        // An empty container object with NO standalone message fields still produces 0 turns.
+        let empty_container_path = dir.path().join("empty-messages-wrapper.json");
+        fs::write(&empty_container_path, r#"{"messages":[]}"#).unwrap();
+        let msgs = read_transcript_messages_bounded(&empty_container_path).unwrap();
+        assert!(msgs.is_empty());
+    }
+
+    #[test]
+    fn n1_base64_image_blobs_replaced_so_earlier_user_messages_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("screenshots-and-messages.jsonl");
+        let b64_img = "iVBORw0KGgoAAAANSUhEUgAA".repeat(75_000); // ~1.80 MiB base64 blob
+        assert!(b64_img.len() > 1_700_000);
+
+        let mut lines = Vec::new();
+        for i in 0..5 {
+            lines.push(
+                serde_json::to_string(&json!({
+                    "role": "user",
+                    "content": format!("USER_MSG_{i} error: failed assertion in module {i}")
+                }))
+                .unwrap(),
+            );
+        }
+        // Append three ~1.8 MiB base64 screenshots (~5.4 MiB total: fits within the 8 MiB
+        // small/medium transcript window, yet exceeds the 4 MiB AST ring budget if stored
+        // verbatim, which would evict all 5 earlier user messages).
+        for i in 0..2 {
+            lines.push(
+                serde_json::to_string(&json!({
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": format!("SCREENSHOT_{i} caption")},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": b64_img
+                            }
+                        }
+                    ]
+                }))
+                .unwrap(),
+            );
+        }
+        lines.push(
+            serde_json::to_string(&json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "SCREENSHOT_2 data uri caption"},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:image/png;base64,{b64_img}")
+                        }
+                    }
+                ]
+            }))
+            .unwrap(),
+        );
+        let raw = format!("{}\n", lines.join("\n"));
+        assert!(
+            (raw.len() as u64) <= MAX_TRANSCRIPT_TAIL_BYTES,
+            "medium transcript ({}) must stay <= 8 MiB tail window",
+            raw.len()
+        );
+        fs::write(&path, raw).unwrap();
+
+        let msgs = read_transcript_messages_bounded(&path).unwrap();
+        assert_eq!(
+            msgs.len(),
+            8,
+            "base64 media blobs must be replaced with placeholders so all 8 messages survive in the ring"
+        );
+        assert!(
+            msgs[0]["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("USER_MSG_0")),
+            "earliest user message must not be pushed out by base64 screenshots"
+        );
+        let placeholder = msgs[5]["content"][1]["source"]["data"].as_str().unwrap();
+        assert!(placeholder.starts_with("[omitted-media-blob:"));
+        let uri_placeholder = msgs[7]["content"][1]["image_url"]["url"].as_str().unwrap();
+        assert!(uri_placeholder.starts_with("[omitted-media-blob:"));
     }
 }
