@@ -9,7 +9,10 @@ use crate::adapters::{
 use crate::profiles::{ROLE_CONTRACT_PIN_ID_PREFIX, ReasoningPolicy};
 use crate::skills::is_skill_protected_message;
 
-use super::groups::{extract_tool_names, is_plain_user_text, message_has_media};
+use super::groups::{
+    extract_tool_names, is_plain_user_text, message_has_media, text_has_nonzero_exit_code,
+    user_message_has_constraint_marker,
+};
 
 /// Default character limit when abridging thinking/reasoning blocks under `ReasoningPolicy::Abridge`.
 const REASONING_ABRIDGE_CHARS: usize = 200;
@@ -61,7 +64,7 @@ pub fn is_failure_line(line: &str) -> bool {
         || lower.contains("traceback")
         || lower.contains("fatal")
         || lower.contains("assertion")
-        || lower.contains("exit code")
+        || text_has_nonzero_exit_code(&lower)
         || lower.contains("errno")
         || trimmed.starts_with("FAIL")
         || trimmed.starts_with("ERR!")
@@ -480,6 +483,11 @@ pub fn apply_profile_prescore_transform(
         }
     }
 
+    // Track the first and last plain user text messages so the root mandate and active user
+    // request are never stripped or mutated during prescore transforms.
+    let first_plain_user_idx = messages.iter().position(is_plain_user_text);
+    let last_plain_user_idx = messages.iter().rposition(is_plain_user_text);
+
     // Track the last assistant/model text turn so final summaries are always preserved.
     let last_assistant_idx = messages.iter().rposition(|m| {
         matches!(
@@ -491,8 +499,13 @@ pub fn apply_profile_prescore_transform(
     let mut out = Vec::with_capacity(n);
     let mut original_indices = Vec::with_capacity(n);
     for (idx, msg) in messages.iter().enumerate() {
+        let is_protected_user_request = is_plain_user_text(msg)
+            && (first_plain_user_idx == Some(idx)
+                || last_plain_user_idx == Some(idx)
+                || user_message_has_constraint_marker(msg));
         let is_protected = protected_indices.contains(&idx)
             || paired_idless_response_indices.contains(&idx)
+            || is_protected_user_request
             || is_skill_protected_message(msg)
             || is_role_contract_message(msg)
             || is_system_message(msg)

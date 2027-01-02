@@ -149,7 +149,7 @@ pub fn build_atomic_groups(
 
     let tail_start = safe_tail_start(messages, preserve_recent);
 
-    groups_raw
+    let mut groups: Vec<AtomicGroup> = groups_raw
         .into_iter()
         .map(|indices| {
             let mut protected = false;
@@ -184,6 +184,9 @@ pub fn build_atomic_groups(
             }
 
             let is_user_text_only = indices.len() == 1 && is_plain_user_text(&messages[indices[0]]);
+            if is_user_text_only && user_message_has_constraint_marker(&messages[indices[0]]) {
+                protected = true;
+            }
 
             AtomicGroup {
                 indices,
@@ -196,7 +199,19 @@ pub fn build_atomic_groups(
                 tokens,
             }
         })
-        .collect()
+        .collect();
+
+    // Protect the first and most recent (last) plain user text groups across
+    // Pass 1, Pass 2, and DeterministicOverflowFallback so the root mandate
+    // and active user request are always preserved byte-for-byte.
+    if let Some(first_user_pos) = groups.iter().position(|g| g.is_user_text_only) {
+        groups[first_user_pos].protected = true;
+    }
+    if let Some(last_user_pos) = groups.iter().rposition(|g| g.is_user_text_only) {
+        groups[last_user_pos].protected = true;
+    }
+
+    groups
 }
 
 /// Extracts tool names called by a message across all supported wire formats.
@@ -278,7 +293,104 @@ pub(crate) fn message_has_error_signal(msg: &Value) -> bool {
         || text.contains("panic")
         || text.contains("exception")
         || text.contains("traceback")
-        || text.contains("exit code")
+        || text_has_nonzero_exit_code(&text)
+}
+
+/// Scans `text` (expected lowercased) for exit-code/status markers and returns `true` only when
+/// the integer immediately following the marker is non-zero (e.g. `1`, `2`, `127`, `-1`).
+pub(crate) fn text_has_nonzero_exit_code(text: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "exit code",
+        "exit_code",
+        "exit status",
+        "exit_status",
+        "exited with code",
+    ];
+
+    for pattern in PATTERNS {
+        let mut search_from = 0;
+        while let Some(rel_pos) = text[search_from..].find(pattern) {
+            let after_start = search_from + rel_pos + pattern.len();
+            let rest = &text[after_start..];
+            // Advance past optional punctuation/whitespace separators like `:`, `=`, `"`, spaces.
+            let skipped = rest.trim_start_matches(|c: char| {
+                c.is_ascii_whitespace() || matches!(c, ':' | '=' | '"' | '\'' | '\\')
+            });
+            // Parse an optional leading minus sign followed by ASCII digits.
+            let (neg, digits_start) = match skipped.strip_prefix('-') {
+                Some(after_minus) => (true, after_minus),
+                None => (false, skipped),
+            };
+            let digit_len = digits_start
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if digit_len > 0 {
+                let num_str = &digits_start[..digit_len];
+                // Treat any non-zero digit as a non-zero exit code (handles arbitrarily large ints
+                // without overflow, and treats "-0" / "0" / "00" as zero).
+                let is_nonzero = num_str.bytes().any(|b| b != b'0');
+                let _ = neg;
+                if is_nonzero {
+                    return true;
+                }
+            }
+            search_from = after_start;
+        }
+    }
+    false
+}
+
+/// Case-insensitive markers that identify a plain user message carrying explicit constraints,
+/// prohibitions, destinations, or corrections.
+const USER_CONSTRAINT_MARKERS: &[&str] = &[
+    "do not",
+    "don't",
+    "must not",
+    "never ",
+    "only ",
+    "requirement",
+    "constraint",
+    "prohibition",
+    "destination",
+    "save to",
+    "write to",
+    "output to",
+    "correction:",
+];
+
+pub(crate) fn extract_plain_user_text(msg: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(s) = msg.get("content").and_then(Value::as_str) {
+        parts.push(s.to_owned());
+    } else if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+        for block in blocks {
+            if let Some(s) = block.get("text").and_then(Value::as_str) {
+                parts.push(s.to_owned());
+            }
+        }
+    }
+    if let Some(gem_parts) = msg.get("parts").and_then(Value::as_array) {
+        for part in gem_parts {
+            if let Some(s) = part.get("text").and_then(Value::as_str) {
+                parts.push(s.to_owned());
+            }
+        }
+    }
+    if let Some(s) = msg.get("text").and_then(Value::as_str) {
+        parts.push(s.to_owned());
+    }
+    parts.join("\n")
+}
+
+pub(crate) fn user_message_has_constraint_marker(msg: &Value) -> bool {
+    let lower = extract_plain_user_text(msg).to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    USER_CONSTRAINT_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 pub(crate) fn message_has_media(value: &Value) -> bool {
@@ -307,4 +419,132 @@ pub(crate) fn is_plain_user_text(msg: &Value) -> bool {
         return false;
     }
     !is_tool_result_message_any(msg) && !is_tool_use_message_any(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn text_has_nonzero_exit_code_ignores_zero_and_detects_nonzero() {
+        // Zero exit codes must NOT be flagged as error signals.
+        for zero in [
+            "exit code: 0",
+            "exit code 0",
+            "command exited with code 0.",
+            "\"exit_code\": 0",
+            "exit_code=0",
+            "exit status: 0",
+            "exit_status=0",
+            "exit code: -0",
+            "exit code: 00",
+        ] {
+            assert!(
+                !text_has_nonzero_exit_code(zero),
+                "expected false for zero exit code string: {zero:?}"
+            );
+        }
+
+        // Non-zero exit codes MUST be flagged.
+        for nonzero in [
+            "exit code: 1",
+            "exit code 2",
+            "command exited with code 127.",
+            "\"exit_code\": 1",
+            "exit_code=255",
+            "exit status: 1",
+            "exit_status=137",
+            "exit code: -1",
+            "first exit code: 0, second exit code: 1",
+            "exit code: 0\nexit_status: 2",
+        ] {
+            assert!(
+                text_has_nonzero_exit_code(nonzero),
+                "expected true for non-zero exit code string: {nonzero:?}"
+            );
+        }
+
+        // Unrelated text mentioning "exit code" without a number must NOT be flagged.
+        assert!(!text_has_nonzero_exit_code(
+            "please check the exit code handling"
+        ));
+    }
+
+    #[test]
+    fn message_has_error_signal_does_not_flag_exit_code_zero() {
+        let ok_msg = json!({
+            "type": "function_call_output",
+            "call_id": "c1",
+            "output": "Exit code: 0\nAll checks passed."
+        });
+        assert!(!message_has_error_signal(&ok_msg));
+
+        let err_msg = json!({
+            "type": "function_call_output",
+            "call_id": "c2",
+            "output": "Exit code: 0\nSubprocess exited with code 1"
+        });
+        assert!(message_has_error_signal(&err_msg));
+    }
+
+    #[test]
+    fn build_atomic_groups_protects_first_last_and_constraint_user_messages() {
+        let messages = vec![
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Initial task mandate"}]
+            }),
+            json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Working on it."}]
+            }),
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Mid conversation chatter"}]
+            }),
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "DO NOT modify src/core.rs"}]
+            }),
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Also save to /reports/out.json"}]
+            }),
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Active final request"}]
+            }),
+        ];
+
+        let groups = build_atomic_groups(&messages, &BTreeSet::new(), &HashSet::new(), 0);
+        assert_eq!(groups.len(), 6);
+        assert!(
+            groups[0].protected,
+            "first plain user message must be protected"
+        );
+        assert!(
+            !groups[1].protected,
+            "assistant message must not be protected"
+        );
+        assert!(
+            !groups[2].protected,
+            "plain non-constraint mid user message need not be protected"
+        );
+        assert!(groups[3].protected, "DO NOT user message must be protected");
+        assert!(
+            groups[4].protected,
+            "save to user message must be protected"
+        );
+        assert!(
+            groups[5].protected,
+            "last plain user message must be protected"
+        );
+    }
 }
