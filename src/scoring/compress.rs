@@ -454,6 +454,9 @@ pub fn apply_profile_prescore_transform(
     // preserved recent window so neither half of a boundary-straddling or hook-protected pair is
     // ever dropped or stripped.
     let mut preserved_tool_ids: HashSet<String> = protected_tool_ids.clone();
+    // Track id-less Gemini `functionResponse` messages that immediately follow a signed id-less
+    // `functionCall` message so pairing is never broken when the signed call is retained.
+    let mut paired_idless_response_indices: HashSet<usize> = HashSet::new();
     for (idx, msg) in messages.iter().enumerate() {
         if message_has_error_flag(msg) {
             error_tool_ids.extend(extract_tool_result_ids_any(msg));
@@ -467,6 +470,13 @@ pub fn apply_profile_prescore_transform(
         if msg_is_protected || idx >= keep_recent_from {
             preserved_tool_ids.extend(extract_tool_use_ids_any(msg));
             preserved_tool_ids.extend(extract_tool_result_ids_any(msg));
+        }
+        if message_has_thought_signature(msg)
+            && has_idless_gemini_part(msg, "functionCall")
+            && let Some(next_msg) = messages.get(idx + 1)
+            && has_idless_gemini_part(next_msg, "functionResponse")
+        {
+            paired_idless_response_indices.insert(idx + 1);
         }
     }
 
@@ -482,6 +492,7 @@ pub fn apply_profile_prescore_transform(
     let mut original_indices = Vec::with_capacity(n);
     for (idx, msg) in messages.iter().enumerate() {
         let is_protected = protected_indices.contains(&idx)
+            || paired_idless_response_indices.contains(&idx)
             || is_skill_protected_message(msg)
             || is_role_contract_message(msg)
             || is_system_message(msg)
@@ -503,6 +514,7 @@ pub fn apply_profile_prescore_transform(
         if strip_tool_traces
             && idx < keep_recent_from
             && !has_error
+            && !message_has_thought_signature(msg)
             && (is_tool_use_message_any(msg) || is_tool_result_message_any(msg))
             && !has_non_tool_user_text(msg)
             && !is_last_assistant
@@ -683,6 +695,20 @@ fn message_has_thought_signature(msg: &Value) -> bool {
         .is_some_and(|parts| parts.iter().any(has_thought_signature))
 }
 
+fn has_idless_gemini_part(msg: &Value, key: &str) -> bool {
+    msg.get("parts")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part.get(key).is_some_and(|v| {
+                    v.get("id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|id| id.trim().is_empty())
+                })
+            })
+        })
+}
+
 fn is_thinking_block(block: &Value) -> bool {
     if let Some(t) = block.get("type").and_then(Value::as_str)
         && matches!(t, "thinking" | "redacted_thinking" | "reasoning")
@@ -730,11 +756,12 @@ fn transform_thinking_in_message(msg: &Value, strip: bool) -> Value {
             let mut next = Vec::with_capacity(parts.len());
             for mut part in std::mem::take(parts) {
                 if is_thinking_block(&part) {
-                    if !strip {
-                        abridge_reasoning_item(&mut part);
+                    if has_thought_signature(&part) {
+                        // Never drop or mutate Gemini parts carrying thoughtSignature /
+                        // thought_signature.
                         next.push(part);
-                    } else if has_thought_signature(&part) {
-                        // Never drop Gemini parts carrying thoughtSignature / thought_signature.
+                    } else if !strip {
+                        abridge_reasoning_item(&mut part);
                         next.push(part);
                     }
                 } else {
@@ -1006,7 +1033,8 @@ mod tests {
                 .all(|p| p.get("thought") != Some(&Value::Bool(true)) || has_thought_signature(p))
         );
 
-        // Under Abridge, signed thinking part text is abridged while signature stays intact.
+        // Under Abridge, signed thinking part text is preserved verbatim while unsigned thinking
+        // part text is abridged.
         let abridged = apply_profile_prescore_transform(
             &messages,
             ReasoningPolicy::Abridge,
@@ -1015,13 +1043,79 @@ mod tests {
             &protected_tools,
             1,
         );
-        let abridged_part = &abridged.messages[1]["parts"][0];
-        assert_eq!(abridged_part["thoughtSignature"], "sig-camel-thought-1");
+        let original_thought_text = messages[1]["parts"][0]["text"].as_str().unwrap();
+        let abridged_camel = &abridged.messages[1]["parts"][0];
+        assert_eq!(abridged_camel["thoughtSignature"], "sig-camel-thought-1");
+        assert_eq!(
+            abridged_camel["text"].as_str().unwrap(),
+            original_thought_text
+        );
+        let abridged_snake = &abridged.messages[1]["parts"][1];
+        assert_eq!(abridged_snake["thought_signature"], "sig-snake-thought-2");
+        assert_eq!(
+            abridged_snake["text"].as_str().unwrap(),
+            original_thought_text
+        );
+        let abridged_unsigned = &abridged.messages[1]["parts"][2];
         assert!(
-            abridged_part["text"]
+            abridged_unsigned["text"]
                 .as_str()
                 .unwrap()
                 .contains("[... abridged")
+        );
+    }
+
+    #[test]
+    fn prescore_transform_preserves_signed_idless_function_call_and_response() {
+        let messages = vec![
+            serde_json::json!({
+                "role": "user",
+                "parts": [{ "text": "Inspect Cargo.toml" }]
+            }),
+            serde_json::json!({
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "name": "read_file",
+                            "args": { "path": "Cargo.toml" }
+                        },
+                        "thoughtSignature": "sig-idless-fn-1"
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "name": "read_file",
+                            "response": { "output": "ok" }
+                        }
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "role": "model",
+                "parts": [{ "text": "Done checking." }]
+            }),
+        ];
+        let out = apply_profile_prescore_transform(
+            &messages,
+            ReasoningPolicy::StripThinkingAndToolTraces,
+            true,
+            &BTreeSet::new(),
+            &HashSet::new(),
+            1,
+        );
+        let encoded = serde_json::to_string(&out.messages).unwrap();
+        assert!(
+            encoded.contains("sig-idless-fn-1"),
+            "signed id-less functionCall must be preserved"
+        );
+        assert!(
+            encoded.contains("\"functionCall\"") && encoded.contains("\"functionResponse\""),
+            "signed id-less functionCall and its paired id-less functionResponse must both survive"
         );
     }
 

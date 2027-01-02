@@ -185,42 +185,10 @@ fn write_sse_response(stream: &mut TcpStream, sse_body: &str) {
 
 fn build_large_cloud_code_contents(extra_turns: usize) -> Vec<Value> {
     let filler = "Verbose build output line for compaction testing. ".repeat(20);
-    let mut contents = vec![
-        json!({
-            "role": "user",
-            "parts": [{ "text": "Start debugging the failing service." }]
-        }),
-        json!({
-            "role": "model",
-            "parts": [
-                {
-                    "thought": true,
-                    "text": "Plan: inspect logs and configuration first.",
-                    "thoughtSignature": "sig-thought-1"
-                },
-                {
-                    "functionCall": {
-                        "id": "call-init",
-                        "name": "read_file",
-                        "args": { "path": "Cargo.toml" }
-                    },
-                    "thoughtSignature": "sig-fn-1"
-                }
-            ]
-        }),
-        json!({
-            "role": "user",
-            "parts": [
-                {
-                    "functionResponse": {
-                        "id": "call-init",
-                        "name": "read_file",
-                        "response": { "output": filler }
-                    }
-                }
-            ]
-        }),
-    ];
+    let mut contents = vec![json!({
+        "role": "user",
+        "parts": [{ "text": "Start debugging the failing service." }]
+    })];
 
     for i in 0..extra_turns {
         contents.push(json!({
@@ -233,6 +201,38 @@ fn build_large_cloud_code_contents(extra_turns: usize) -> Vec<Value> {
         }));
     }
 
+    // Place a signed thought + functionCall/functionResponse pair in the recent tail
+    // so proactive compaction retains it intact.
+    contents.push(json!({
+        "role": "model",
+        "parts": [
+            {
+                "thought": true,
+                "text": "Plan: inspect logs and configuration first.",
+                "thoughtSignature": "sig-thought-1"
+            },
+            {
+                "functionCall": {
+                    "id": "call-init",
+                    "name": "read_file",
+                    "args": { "path": "Cargo.toml" }
+                },
+                "thoughtSignature": "sig-fn-1"
+            }
+        ]
+    }));
+    contents.push(json!({
+        "role": "user",
+        "parts": [
+            {
+                "functionResponse": {
+                    "id": "call-init",
+                    "name": "read_file",
+                    "response": { "output": "package name = agent-compaction" }
+                }
+            }
+        ]
+    }));
     contents.push(json!({
         "role": "user",
         "parts": [{ "text": "Summarize the root cause and next fix." }]
@@ -401,18 +401,18 @@ fn stream_generate_content_proactively_compacts_preserves_envelope_and_hits_pref
         "functionCall/functionResponse pairing must stay balanced"
     );
     let fwd_text = serde_json::to_string(&forwarded).unwrap();
-    if fwd_text.contains("\"functionCall\"") {
-        assert!(
-            fwd_text.contains("sig-fn-1"),
-            "thoughtSignature on retained functionCall must survive"
-        );
-    }
-    if fwd_text.contains("Plan: inspect logs") {
-        assert!(
-            fwd_text.contains("sig-thought-1"),
-            "thoughtSignature on retained thought part must survive"
-        );
-    }
+    assert!(
+        fwd_text.contains("\"functionCall\""),
+        "expected retained signed functionCall in forwarded contents"
+    );
+    assert!(
+        fwd_text.contains("sig-fn-1"),
+        "thoughtSignature on retained functionCall must survive"
+    );
+    assert!(
+        fwd_text.contains("sig-thought-1"),
+        "thoughtSignature on retained thought part must survive"
+    );
 
     // Turn 2 extends the same conversation under `agy-sess-1` -> should hit PrefixCache.
     let mut turn2_contents = initial_contents;

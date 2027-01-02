@@ -1327,7 +1327,7 @@ fn inspect_wire_request(req: &http::HttpRequest, state: &ProxyState) -> Option<P
 /// so they pass through transparently without mutating payloads, `PrefixCache`, or stats.
 fn is_compaction_eligible_target(target: &str) -> bool {
     let path = target.split('?').next().unwrap_or(target);
-    let lower = path.to_ascii_lowercase();
+    let lower = path.to_ascii_lowercase().replace("%3a", ":");
 
     // Gemini / Cloud Code Assist RPC action suffix (`...:<action>`).
     if let Some((_, action)) = lower.rsplit_once(':')
@@ -1821,13 +1821,31 @@ mod tests {
         assert!(!is_compaction_eligible_target(
             "/v1beta/models/gemini-4-neon:countTokens?key=abc"
         ));
+        assert!(!is_compaction_eligible_target(
+            "/v1internal%3AloadCodeAssist"
+        ));
+        assert!(!is_compaction_eligible_target(
+            "/v1internal%3aloadCodeAssist"
+        ));
+        assert!(!is_compaction_eligible_target(
+            "/v1beta/models/gemini-4-neon%3AcountTokens"
+        ));
+        assert!(!is_compaction_eligible_target(
+            "/v1beta/models/gemini-4-neon%3acountTokens?key=abc"
+        ));
 
         assert!(is_compaction_eligible_target("/v1internal:generateContent"));
         assert!(is_compaction_eligible_target(
             "/v1internal:streamGenerateContent?alt=sse"
         ));
         assert!(is_compaction_eligible_target(
+            "/v1internal%3AstreamGenerateContent?alt=sse"
+        ));
+        assert!(is_compaction_eligible_target(
             "/v1beta/models/gemini-4-neon:generateContent"
+        ));
+        assert!(is_compaction_eligible_target(
+            "/v1beta/models/gemini-4-neon%3agenerateContent"
         ));
         assert!(is_compaction_eligible_target(
             "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
