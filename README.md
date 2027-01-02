@@ -287,7 +287,7 @@ Hooks are discovered from `$AGENT_COMPACTION_HOOKS` (inline JSON or path to a JS
 | `AGENT_COMPACTION_LOG` | Path to append-only structured JSONL telemetry log file |
 | `AGENT_COMPACTION_LOG_SCHEMA` | Schema identifier written to each JSONL event (default `agent-compaction/v1`, e.g. `t3.compaction/v1`) |
 | `AGENT_COMPACTION_CA_CERT` | Optional PEM root CA bundle added to TLS verification for HTTPS upstreams and scorers |
-| `AGENT_COMPACTION_SCORER_URL` | Optional primary HTTP/HTTPS salience scorer endpoint URL (supports generic JSON and SubQ `/systemone` endpoints; secrets in `goal` and `candidates[].preview` are redacted before every outbound POST) |
+| `AGENT_COMPACTION_SCORER_URL` | Optional primary HTTP/HTTPS salience scorer endpoint URL (supports generic JSON and SubQ `/systemone` endpoints; best-effort secret redaction is applied to `goal`, `candidates[].preview`, and `candidates[].role` before every outbound POST) |
 | `AGENT_COMPACTION_SCORER_FALLBACK_URL` | Optional secondary HTTP/HTTPS salience scorer endpoint URL used on primary failure |
 | `AGENT_COMPACTION_SCORER_MODEL` | Optional model name sent to SubQ `/systemone` salience scorer endpoints (default `subq-snap-latest`) |
 | `AGENT_COMPACTION_SCORER_TIMEOUT_MS` | Timeout in milliseconds for HTTP salience scorer calls (default `4000`) |

@@ -872,7 +872,7 @@ fn spawn_systemone_mock(
 
 #[test]
 fn systemone_scorer_redacts_secrets_and_parses_noul_answers() {
-    for path in ["/v1/systemone", "/agents-subq/systemone"] {
+    for path in ["/v1/systemone", "/gateway/systemone"] {
         let (addr, handle) = spawn_systemone_mock("sys1-token");
         let scorer =
             HttpSalienceScorer::new(format!("http://{addr}{path}")).with_api_key("sys1-token");
@@ -1379,4 +1379,111 @@ fn systemone_rejects_401_422_and_incomplete_answers_with_clean_fallback() {
         assert!(fallback_scores.contains_key("g0"));
         assert!(fallback_scores.contains_key("g1"));
     }
+}
+
+#[test]
+fn run_pre_compact_redacts_secret_straddling_preview_truncation_cut() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transcript_path = dir.path().join("straddle.jsonl");
+
+    // Pad 308 bytes so `sk-1234567890abcdefghij` straddles the 320-byte preview cut:
+    // without pre-truncation redaction, truncating at 320 bytes would leave `sk-123456789`,
+    // which is too short for `SK_KEY_RE` to catch afterwards.
+    let padding = "a".repeat(308);
+    let straddling_secret = "sk-1234567890abcdefghij";
+    let line = json!({
+        "role": "assistant",
+        "content": format!("{padding} {straddling_secret} trailing")
+    });
+    std::fs::write(&transcript_path, format!("{line}\n")).expect("write transcript");
+
+    let (addr, handle) = spawn_capture_server(|_req_line, _headers, raw_body| {
+        let parsed: serde_json::Value = serde_json::from_str(raw_body).expect("json");
+        let cands = parsed["candidates"].as_array().expect("candidates");
+        let mut scores = serde_json::Map::new();
+        for c in cands {
+            let id = c["id"].as_str().expect("id");
+            scores.insert(id.to_owned(), json!(0.85));
+        }
+        ("200 OK", json!({"scores": scores}).to_string())
+    });
+
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(transcript_path),
+        session_id: Some("pre-straddle-test".to_owned()),
+        scorer_url: Some(format!("http://{addr}/score")),
+        state_dir: Some(dir.path().join("state")),
+        ..PreCompactOptions::default()
+    };
+    let discovery = HookDiscoveryConfig::default();
+    let _ = run_pre_compact(opts, &discovery, None).expect("run_pre_compact");
+    let (_, _, wire_body) = handle.join().expect("server");
+
+    assert!(
+        !wire_body.contains("sk-123456"),
+        "truncated secret prefix leaked across 320-byte cut: {wire_body}"
+    );
+    assert!(
+        wire_body.contains("[REDACTED]"),
+        "expected [REDACTED] in wire payload: {wire_body}"
+    );
+}
+
+#[test]
+fn gateway_scorer_direct_score_redacts_secrets_in_score_request() {
+    let (addr, handle) = spawn_capture_server(|req_line, _headers, raw_body| {
+        assert!(req_line.starts_with("POST /v1/chat/completions HTTP/1.1"));
+        let parsed: serde_json::Value = serde_json::from_str(raw_body).expect("json");
+        let user_content = parsed["messages"][1]["content"].as_str().expect("content");
+        let inner: serde_json::Value = serde_json::from_str(user_content).expect("inner json");
+        let cands = inner["candidates"].as_array().expect("candidates");
+        let mut scores = serde_json::Map::new();
+        for c in cands {
+            let id = c["id"].as_str().expect("id");
+            scores.insert(id.to_owned(), json!(0.82));
+        }
+        let resp = json!({
+            "choices": [{
+                "message": {
+                    "content": json!({"scores": scores}).to_string()
+                }
+            }]
+        });
+        ("200 OK", resp.to_string())
+    });
+
+    let scorer = GatewayScorerConfig::new(format!("http://{addr}"), "test-model")
+        .with_fallback_to_heuristic(false)
+        .build();
+
+    let req = ScoreRequest {
+        goal: "debug Authorization: direct_gw_goal_secret".to_owned(),
+        candidates: vec![agent_compaction::ScoreCandidate {
+            id: "g0".to_owned(),
+            content_key: 1,
+            preview: "os.environ[\"API_KEY\"] = \"direct_gw_preview_secret\"".to_owned(),
+            tokens: 16,
+            role: "assistant PASSWORD=direct_gw_role_secret".to_owned(),
+            is_mutating: false,
+            has_error: false,
+            position_ratio: 0.5,
+        }],
+    };
+
+    let scores = scorer.score(&req).expect("gateway direct score");
+    let (_, _, wire_body) = handle.join().expect("server");
+
+    for leaked in [
+        "direct_gw_goal_secret",
+        "direct_gw_preview_secret",
+        "direct_gw_role_secret",
+    ] {
+        assert!(
+            !wire_body.contains(leaked),
+            "GatewayScorer::score leaked '{leaked}': {wire_body}"
+        );
+    }
+    assert!(wire_body.contains("[REDACTED]"));
+    assert_eq!(scores.get("g0"), Some(&0.82));
 }

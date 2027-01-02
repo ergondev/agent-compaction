@@ -1261,7 +1261,7 @@ mod tests {
     #[test]
     fn systemone_path_detection_handles_queries_and_trailing_slashes() {
         assert!(is_systemone_path("/v1/systemone"));
-        assert!(is_systemone_path("/agents-subq/systemone/"));
+        assert!(is_systemone_path("/gateway/systemone/"));
         assert!(is_systemone_path("/SYSTEMONE?foo=bar"));
         assert!(is_systemone_path("systemone"));
         assert!(!is_systemone_path("/score"));
