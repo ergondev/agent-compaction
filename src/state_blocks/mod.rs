@@ -218,6 +218,38 @@ pub fn supersede_keyed_state_blocks(
     }
 }
 
+/// Extracts the latest `LiveStateEntry` snapshot for every distinct `state_key` present in
+/// `messages` without cloning the message list.
+///
+/// Produces the same `live_entries` ordering and content as
+/// `supersede_keyed_state_blocks(messages, &BTreeSet::new()).live_entries`.
+pub fn extract_live_state_entries(messages: &[Value]) -> Vec<LiveStateEntry> {
+    let mut latest_by_key: BTreeMap<String, (usize, StateKeySource)> = BTreeMap::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        if let Some(matched) = extract_state_key(msg) {
+            latest_by_key.insert(matched.key, (idx, matched.source));
+        }
+    }
+    if latest_by_key.is_empty() {
+        return Vec::new();
+    }
+
+    let now = current_utc_rfc3339();
+    latest_by_key
+        .into_iter()
+        .map(|(state_key, (orig_idx, source))| {
+            let msg = &messages[orig_idx];
+            LiveStateEntry {
+                state_key,
+                source,
+                role: message_role(msg),
+                content: extract_live_content(msg, MAX_LIVE_STATE_CONTENT_BYTES),
+                updated_at: now.clone(),
+            }
+        })
+        .collect()
+}
+
 fn preserve_tool_pairing(messages: &[Value], keep: &mut [bool]) {
     let mut use_indices_by_id: HashMap<String, Vec<usize>> = HashMap::new();
     let mut result_indices_by_id: HashMap<String, Vec<usize>> = HashMap::new();

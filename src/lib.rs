@@ -54,5 +54,6 @@ pub use scoring::{
 };
 pub use state_blocks::{
     LiveStateEntry, StateKeyMatch, StateKeySource, SupersedeOutput, SupersededRecord,
-    extract_state_key, normalize_state_key, supersede_keyed_state_blocks,
+    extract_live_state_entries, extract_state_key, normalize_state_key,
+    supersede_keyed_state_blocks,
 };
