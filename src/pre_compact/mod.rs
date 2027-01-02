@@ -1190,34 +1190,33 @@ fn extract_turn_fields(index: usize, msg: &Value) -> Option<ExtractedTurn> {
         return None;
     }
 
-    // Strip `<SYSTEM_MESSAGE>` and prior salience boilerplate over borrowed slices first (zero
-    // full-size allocation for stripped boilerplate) so large injected blocks never drop trailing
-    // user text or distort token/error calculations.
-    let clean_slices = collect_clean_turn_slices(&trimmed_parts);
-    let clean_byte_len: usize = clean_slices.iter().map(|s| s.len()).sum();
-    if clean_byte_len == 0 || slices_is_tool_status_noise(&clean_slices) {
+    // Strip `<SYSTEM_MESSAGE>` and prior salience boilerplate in a single O(1)-memory streaming
+    // pass over `trimmed_parts` (never allocating per-line slice vectors).
+
+    // Stream `<SYSTEM_MESSAGE>` / prior salience boilerplate stripping directly into bounded
+    // head/tail buffers (O(1) working memory regardless of line count), while simultaneously
+    // computing exact clean byte length, noise classification, and full-turn error signals.
+    let extracted_text = extract_clean_bounded_turn_text(&trimmed_parts);
+    if extracted_text.clean_byte_len == 0 || !extracted_text.has_substantive_line {
         return None;
     }
 
-    // Scan the full clean borrowed slices for error signals before bounding to 256 KiB so an error
-    // in the removed middle still sets `has_error` (zero allocation).
     let has_error = has_structured_error_flag(msg)
         || has_structured_error_flag(inner)
-        || slices_have_error_signal(&clean_slices);
+        || extracted_text.has_error;
 
-    let tokens = (clean_byte_len as u64).div_ceil(4);
+    let tokens = (extracted_text.clean_byte_len as u64).div_ceil(4);
 
-    // Bound the clean turn text to 256 KiB (snapping cut seams to line/whitespace/token boundaries
-    // with a `[truncated]` marker so secret tokens are never split in half across the cut).
-    let (text, _) = join_slices_bounded_head_tail(&clean_slices, MAX_EXTRACTED_TURN_TEXT_BYTES);
-
+    let (text, redacted_head, redacted_text) = extracted_text.into_bounded_and_redacted();
     let preview = collapse_whitespace_preview(&text, MAX_TURN_PREVIEW_BYTES);
 
-    // Redact secrets over the bounded text BEFORE slicing `goal_text` or `redacted_preview` so a
-    // secret near a preview boundary is never split and leaked.
-    let redacted_text = redact_secrets(&text);
-    let goal_text = truncate_utf8_prefix(&redacted_text, 500).to_owned();
-    let redacted_preview = collapse_whitespace_preview(&redacted_text, MAX_TURN_PREVIEW_BYTES);
+    // When a turn is truncated, build `goal_text` and `redacted_preview` from the redacted head so
+    // the tail never bleeds into the head preview or goal summary; otherwise slice from the full
+    // redacted text.
+    let preview_source = redacted_head.as_deref().unwrap_or(&redacted_text);
+    let goal_text = truncate_utf8_prefix(preview_source, 500).to_owned();
+    let redacted_preview = collapse_whitespace_preview(preview_source, MAX_TURN_PREVIEW_BYTES);
+    drop(redacted_head);
     drop(redacted_text);
 
     let is_mutating = message_has_mutating_tool(msg) || message_has_mutating_tool(inner);
@@ -1237,6 +1236,11 @@ fn extract_turn_fields(index: usize, msg: &Value) -> Option<ExtractedTurn> {
 
 const TRUNCATION_MARKER: &str = "\n[truncated]\n";
 const BOUNDARY_LINE_SNAP_WINDOW_BYTES: usize = 4 * 1024;
+/// Extra context retained past the head cut and before the tail cut so secret redaction sees
+/// intact `key = value`, JSON `"password": "..."`, and PEM headers/footers across cut seams.
+const REDACT_SEAM_OVERLAP_BYTES: usize = 8 * 1024;
+/// Bounded ring window kept in memory for the clean turn tail during single-pass streaming.
+const STREAM_TAIL_RING_BYTES: usize = MAX_EXTRACTED_TURN_TAIL_BYTES + REDACT_SEAM_OVERLAP_BYTES;
 
 fn is_secret_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=' | '~')
@@ -1253,13 +1257,343 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn redact_orphan_pem_fragments(text: &str) -> String {
+    // Handle orphan `-----END ... PRIVATE KEY-----` (or any orphan PEM END marker whose matching
+    // BEGIN fell before the retained slice): redact from the start of the slice (or the preceding
+    // `[truncated]` seam) through the END line. Also handle any unclosed `-----BEGIN ...-----`
+    // that reaches the end of the slice.
+    const BEGIN_PREFIX: &str = "-----BEGIN ";
+    const END_PREFIX: &str = "-----END ";
+    const MARKER_SUFFIX: &str = "-----";
+
+    let mut out = text.to_owned();
+
+    // Repeatedly redact any orphan `-----END <LABEL>-----` appearing before any `-----BEGIN `
+    // inside the current segment (a segment starts at index 0 or right after `[truncated]`).
+    let mut search_from = 0usize;
+    while let Some(rel_end) = out[search_from..].find(END_PREFIX) {
+        let end_pos = search_from + rel_end;
+        let Some(rel_close) = out[end_pos + END_PREFIX.len()..].find(MARKER_SUFFIX) else {
+            break;
+        };
+        let label = &out[end_pos + END_PREFIX.len()..end_pos + END_PREFIX.len() + rel_close];
+        let valid_label = !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ');
+        let marker_end = end_pos + END_PREFIX.len() + rel_close + MARKER_SUFFIX.len();
+        if !valid_label {
+            search_from = marker_end;
+            continue;
+        }
+
+        // Segment start is either after the last `[truncated]` marker before `end_pos`, or 0.
+        let seg_start = out[..end_pos]
+            .rfind("[truncated]")
+            .map_or(0, |p| p + "[truncated]".len());
+        let has_matching_begin = out[seg_start..end_pos].contains(BEGIN_PREFIX);
+        if has_matching_begin {
+            search_from = marker_end;
+            continue;
+        }
+
+        // Keep leading newline right after `[truncated]` if present, then redact the orphan PEM
+        // body through the end of the `-----END ...-----` marker.
+        let mut redact_start = seg_start;
+        if seg_start > 0 && out[redact_start..].starts_with('\n') {
+            redact_start += 1;
+        }
+        let newlines = out[redact_start..marker_end]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let mut replacement = String::with_capacity("[REDACTED PEM]".len() + newlines);
+        replacement.push_str("[REDACTED PEM]");
+        for _ in 0..newlines {
+            replacement.push('\n');
+        }
+        out.replace_range(redact_start..marker_end, &replacement);
+        search_from = redact_start + replacement.len();
+    }
+
+    out
+}
+
+/// Snaps a head buffer (which may include overlap beyond `head_budget`) back to a clean boundary
+/// within at most `BOUNDARY_LINE_SNAP_WINDOW_BYTES` (4 KiB) of `head_budget`. Never collapses
+/// the head past `head_budget.saturating_sub(BOUNDARY_LINE_SNAP_WINDOW_BYTES)`.
+fn snap_head_cut(head_with_overlap: &str, head_budget: usize) -> &str {
+    if head_with_overlap.len() <= head_budget {
+        return head_with_overlap.trim_end();
+    }
+    let cut = floor_char_boundary(head_with_overlap, head_budget);
+    let next_c = head_with_overlap[cut..].chars().next();
+    let mut end = cut;
+
+    if let Some(next_c) = next_c
+        && next_c != '\n'
+        && !head_with_overlap[..end].ends_with('\n')
+    {
+        let win_start = ceil_char_boundary(
+            head_with_overlap,
+            end.saturating_sub(BOUNDARY_LINE_SNAP_WINDOW_BYTES),
+        );
+        let window = &head_with_overlap[win_start..end];
+        if let Some(rel_nl) = window.rfind('\n')
+            && win_start + rel_nl > 0
+        {
+            end = win_start + rel_nl;
+        } else if head_with_overlap[..end]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace())
+            && !next_c.is_whitespace()
+        {
+            if let Some(rel_ws) = window.rfind(char::is_whitespace)
+                && win_start + rel_ws > 0
+            {
+                end = win_start + rel_ws;
+            } else if let Some(rel_delim) = window.rfind(|c: char| !is_secret_token_char(c)) {
+                let abs_pos = win_start + rel_delim;
+                let delim_len = head_with_overlap[abs_pos..]
+                    .chars()
+                    .next()
+                    .map_or(0, char::len_utf8);
+                end = abs_pos + delim_len;
+            }
+            // Otherwise keep `cut` (exact UTF-8 char boundary); never search past the 4 KiB window.
+        }
+    }
+
+    head_with_overlap[..end].trim_end()
+}
+
+/// Snaps a tail buffer (whose final `tail_budget` bytes are the target tail, preceded by optional
+/// overlap context) forward past any partial line or token fragment within a bounded window.
+fn snap_tail_cut(tail_with_overlap: &str, tail_budget: usize) -> &str {
+    if tail_with_overlap.len() <= tail_budget {
+        return tail_with_overlap.trim_start();
+    }
+    let raw_start = ceil_char_boundary(
+        tail_with_overlap,
+        tail_with_overlap.len().saturating_sub(tail_budget),
+    );
+    let prev_c = tail_with_overlap[..raw_start].chars().next_back();
+    let mut start = raw_start;
+
+    if prev_c.is_some_and(|c| c != '\n') && !tail_with_overlap[start..].starts_with('\n') {
+        let rest = &tail_with_overlap[start..];
+        let win_end = floor_char_boundary(rest, rest.len().min(BOUNDARY_LINE_SNAP_WINDOW_BYTES));
+        let window = &rest[..win_end];
+        if let Some(nl_pos) = window.find('\n') {
+            start += nl_pos + 1;
+        } else if let Some(ws_pos) = window.find(char::is_whitespace) {
+            let after_ws = rest[ws_pos..]
+                .find(|c: char| !c.is_whitespace())
+                .map_or(rest.len(), |rel| ws_pos + rel);
+            start += after_ws;
+        } else if let Some(delim_pos) = window.find(|c: char| !is_secret_token_char(c)) {
+            start += delim_pos;
+        } else {
+            // Bounded snap: keep UTF-8 char boundary (redaction has already run over the overlap).
+        }
+    }
+
+    tail_with_overlap[start..].trim_start()
+}
+
+fn common_prefix_len(a: &str, b: &str) -> usize {
+    a.as_bytes()
+        .iter()
+        .zip(b.as_bytes().iter())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// If `idx` falls inside a `[REDACTED]`, `[REDACTED PEM]`, or `[REDACTED JWT]` marker in `s`,
+/// snaps `idx` backward to the opening `'['` (for tail cuts) or forward past `']'` (for head cuts).
+fn avoid_splitting_redacted_marker_for_tail(s: &str, mut idx: usize) -> usize {
+    idx = ceil_char_boundary(s, idx);
+    let lookback_start = floor_char_boundary(s, idx.saturating_sub(16));
+    if let Some(rel_open) = s[lookback_start..idx].rfind("[REDACTED") {
+        let open_pos = lookback_start + rel_open;
+        if let Some(rel_close) = s[open_pos..].find(']') {
+            let close_end = open_pos + rel_close + 1;
+            if close_end >= idx {
+                return open_pos;
+            }
+        }
+    }
+    idx
+}
+
+fn avoid_splitting_redacted_marker_for_head(s: &str, mut end: usize) -> usize {
+    end = floor_char_boundary(s, end);
+    let lookback_start = floor_char_boundary(s, end.saturating_sub(16));
+    if let Some(rel_open) = s[lookback_start..end].rfind("[REDACTED") {
+        let open_pos = lookback_start + rel_open;
+        if let Some(rel_close) = s[open_pos..].find(']') {
+            let close_end = open_pos + rel_close + 1;
+            if close_end > end {
+                return open_pos;
+            }
+        }
+    }
+    end
+}
+
+/// Redacts a head buffer that carries up to `REDACT_SEAM_OVERLAP_BYTES` past `head_budget`,
+/// then snaps cleanly back to `<= head_budget` bytes so secrets spanning the head seam are
+/// redacted with their full context before truncation.
+fn redact_and_slice_head(head_with_overlap: &str, head_budget: usize) -> String {
+    if head_with_overlap.len() <= head_budget {
+        return redact_orphan_pem_fragments(&redact_secrets(head_with_overlap))
+            .trim_end()
+            .to_owned();
+    }
+    // Snap the outer edge of the overlap window back past any partial token (at most 4 KiB back,
+    // still keeping >= 4 KiB of overlap past `head_budget`) so a secret cut at the outer edge
+    // cannot survive even if earlier redactions shrink the redacted head below `head_budget`.
+    let outer_edge_budget = head_with_overlap
+        .len()
+        .saturating_sub(1)
+        .max(head_budget.saturating_add(REDACT_SEAM_OVERLAP_BYTES / 2));
+    let safe_input = if head_with_overlap.len() > outer_edge_budget {
+        snap_head_cut(head_with_overlap, outer_edge_budget)
+    } else {
+        head_with_overlap
+    };
+
+    let redacted_full = redact_orphan_pem_fragments(&redact_secrets(safe_input));
+    let target = head_budget.min(redacted_full.len());
+    let mut snapped = snap_head_cut(&redacted_full, target);
+    let clean_end = avoid_splitting_redacted_marker_for_head(snapped, snapped.len());
+    snapped = snapped[..clean_end].trim_end();
+
+    let mut out = snapped.to_owned();
+    // If slicing left an unclosed `-----BEGIN ` marker, redact it.
+    if out.contains("-----BEGIN ") && !out.contains("-----END ") {
+        out = redact_secrets(&out);
+    }
+    out
+}
+
+/// Redacts a tail buffer that carries up to `REDACT_SEAM_OVERLAP_BYTES` BEFORE the tail cut
+/// (so `password = <value>`, `"password": "<value>"`, and `-----BEGIN ... PRIVATE KEY-----`
+/// preceding the cut are present during `redact_secrets`), then drops the overlap prefix and
+/// slices cleanly to `<= tail_budget` bytes while scrubbing any orphan `-----END ...-----` PEM
+/// fragments whose `BEGIN` fell even earlier.
+fn redact_and_slice_tail(tail_with_overlap: &str, tail_budget: usize) -> String {
+    // First scrub any orphan PEM END markers whose BEGIN was dropped before the overlap window.
+    let pre_pem = redact_orphan_pem_fragments(tail_with_overlap);
+    let redacted_full = redact_secrets(&pre_pem);
+    let post_pem = redact_orphan_pem_fragments(&redacted_full);
+
+    // Discard the leading overlap prefix (bytes before the `tail_budget` seam) using the common
+    // prefix with `redact_secrets(raw_overlap)`, so an unredacted partial token at the outer
+    // overlap edge can never survive even if large redactions inside the tail shrink `post_pem`
+    // below `tail_budget`.
+    let after_overlap = if tail_with_overlap.len() > tail_budget && pre_pem == tail_with_overlap {
+        let overlap_cut = ceil_char_boundary(
+            tail_with_overlap,
+            tail_with_overlap.len().saturating_sub(tail_budget),
+        );
+        let raw_overlap = &tail_with_overlap[..overlap_cut];
+        let overlap_redacted = redact_orphan_pem_fragments(&redact_secrets(raw_overlap));
+        let prefix_len = common_prefix_len(&overlap_redacted, &post_pem);
+        let safe_start = avoid_splitting_redacted_marker_for_tail(&post_pem, prefix_len);
+        &post_pem[safe_start..]
+    } else {
+        post_pem.as_str()
+    };
+
+    let sliced = if after_overlap.len() <= tail_budget {
+        after_overlap.trim_start()
+    } else {
+        snap_tail_cut(after_overlap, tail_budget)
+    };
+    // Run one final orphan-PEM pass in case slicing stepped past a `BEGIN` marker.
+    redact_orphan_pem_fragments(sliced).trim_start().to_owned()
+}
+
+fn assemble_head_tail(head: &str, tail: &str) -> String {
+    let mut out = String::with_capacity(head.len() + TRUNCATION_MARKER.len() + tail.len());
+    match (head.is_empty(), tail.is_empty()) {
+        (false, false) => {
+            out.push_str(head);
+            out.push_str(TRUNCATION_MARKER);
+            out.push_str(tail);
+        }
+        (false, true) => {
+            out.push_str(head);
+            out.push_str("\n[truncated]");
+        }
+        (true, false) => {
+            out.push_str("[truncated]\n");
+            out.push_str(tail);
+        }
+        (true, true) => {
+            out.push_str("[truncated]");
+        }
+    }
+    out
+}
+
+/// Result of single-pass streaming clean-turn extraction (O(1) memory regardless of line count).
+struct StreamedCleanTurn {
+    clean_byte_len: usize,
+    has_substantive_line: bool,
+    has_error: bool,
+    /// When `clean_byte_len <= MAX_EXTRACTED_TURN_TEXT_BYTES`, holds the exact complete clean text.
+    /// Otherwise holds up to `MAX_EXTRACTED_TURN_HEAD_BYTES + REDACT_SEAM_OVERLAP_BYTES` bytes.
+    head_buf: String,
+    /// Only populated when `clean_byte_len > MAX_EXTRACTED_TURN_TEXT_BYTES`; holds up to
+    /// `STREAM_TAIL_RING_BYTES` bytes from the end of the clean stream.
+    tail_buf: String,
+    truncated: bool,
+}
+
+impl StreamedCleanTurn {
+    fn into_bounded_and_redacted(self) -> (String, Option<String>, String) {
+        if !self.truncated {
+            let text = self.head_buf;
+            let redacted = redact_orphan_pem_fragments(&redact_secrets(&text));
+            return (text, None, redacted);
+        }
+
+        let marker_len = TRUNCATION_MARKER.len();
+        let head_budget = MAX_EXTRACTED_TURN_HEAD_BYTES
+            .min(MAX_EXTRACTED_TURN_TEXT_BYTES.saturating_sub(marker_len));
+        let tail_budget = MAX_EXTRACTED_TURN_TAIL_BYTES.min(
+            MAX_EXTRACTED_TURN_TEXT_BYTES.saturating_sub(head_budget.saturating_add(marker_len)),
+        );
+
+        let raw_head = snap_head_cut(&self.head_buf, head_budget);
+        let raw_tail = snap_tail_cut(&self.tail_buf, tail_budget);
+        let raw_text = assemble_head_tail(raw_head, raw_tail);
+
+        let red_head = redact_and_slice_head(&self.head_buf, head_budget);
+        let red_tail = redact_and_slice_tail(&self.tail_buf, tail_budget);
+        let redacted_text = assemble_head_tail(&red_head, &red_tail);
+
+        (raw_text, Some(red_head), redacted_text)
+    }
+}
+
 /// Joins borrowed `slices` into a `String` strictly bounded to `max_bytes`.
 ///
-/// When the combined length fits within `max_bytes`, returns the exact joined text and `false`.
-/// Otherwise, retains up to `MAX_EXTRACTED_TURN_HEAD_BYTES` from the start and
-/// `MAX_EXTRACTED_TURN_TAIL_BYTES` from the end separated by `\n[truncated]\n`, snapping both cut
-/// boundaries to line, whitespace, or non-token delimiter boundaries so identifier/secret tokens
-/// are never split in half across the cut seam.
+/// Retained for unit testing head/tail boundary snapping and redaction directly.
+#[cfg(test)]
 fn join_slices_bounded_head_tail(slices: &[&str], max_bytes: usize) -> (String, bool) {
     let total_len: usize = slices.iter().map(|s| s.len()).sum();
     if total_len <= max_bytes {
@@ -1275,143 +1609,54 @@ fn join_slices_bounded_head_tail(slices: &[&str], max_bytes: usize) -> (String, 
     let tail_budget = MAX_EXTRACTED_TURN_TAIL_BYTES
         .min(max_bytes.saturating_sub(head_budget.saturating_add(marker_len)));
 
-    // 1. Collect head up to `head_budget` bytes and record the next char immediately after the cut.
-    let mut head = String::with_capacity(head_budget);
-    let mut next_char_after_head: Option<char> = None;
-    for (idx, &slice) in slices.iter().enumerate() {
-        let rem = head_budget.saturating_sub(head.len());
+    let head_cap = head_budget.saturating_add(REDACT_SEAM_OVERLAP_BYTES);
+    let tail_cap = tail_budget.saturating_add(REDACT_SEAM_OVERLAP_BYTES);
+
+    let mut head_buf = String::with_capacity(head_cap.min(total_len));
+    for &s in slices {
+        let rem = head_cap.saturating_sub(head_buf.len());
         if rem == 0 {
-            next_char_after_head = slices[idx..].iter().find_map(|s| s.chars().next());
             break;
         }
-        if slice.len() <= rem {
-            head.push_str(slice);
+        if s.len() <= rem {
+            head_buf.push_str(s);
         } else {
-            let prefix = truncate_utf8_prefix(slice, rem);
-            head.push_str(prefix);
-            next_char_after_head = slice[prefix.len()..]
-                .chars()
-                .next()
-                .or_else(|| slices[idx + 1..].iter().find_map(|s| s.chars().next()));
+            head_buf.push_str(truncate_utf8_prefix(s, rem));
             break;
         }
     }
 
-    // Snap the head cut backward to a line, whitespace, or non-token delimiter boundary so a
-    // secret token or key=value line spanning the cut is never truncated mid-token.
-    if let Some(next_c) = next_char_after_head
-        && next_c != '\n'
-        && !head.ends_with('\n')
-    {
-        let win_start = ceil_char_boundary(
-            &head,
-            head.len().saturating_sub(BOUNDARY_LINE_SNAP_WINDOW_BYTES),
-        );
-        if let Some(rel_nl) = head[win_start..].rfind('\n')
-            && win_start + rel_nl > 0
-        {
-            head.truncate(win_start + rel_nl);
-        } else if head.chars().next_back().is_some_and(|c| !c.is_whitespace())
-            && !next_c.is_whitespace()
-        {
-            if let Some(ws_pos) = head.rfind(char::is_whitespace) {
-                if ws_pos > 0 {
-                    head.truncate(ws_pos);
-                } else {
-                    head.clear();
-                }
-            } else if let Some(delim_pos) = head.rfind(|c: char| !is_secret_token_char(c)) {
-                let delim_len = head[delim_pos..].chars().next().map_or(0, char::len_utf8);
-                head.truncate(delim_pos + delim_len);
-            }
-        }
-    }
-    let trimmed_head_len = head.trim_end().len();
-    head.truncate(trimmed_head_len);
-
-    // 2. Collect tail up to `tail_budget` bytes from the end and record the char immediately
-    // before the cut.
-    let mut tail_chunks: Vec<&str> = Vec::new();
+    let mut tail_rev: Vec<&str> = Vec::new();
     let mut tail_bytes = 0usize;
-    let mut prev_char_before_tail: Option<char> = None;
-    for (idx, &slice) in slices.iter().enumerate().rev() {
-        let rem = tail_budget.saturating_sub(tail_bytes);
+    for &s in slices.iter().rev() {
+        let rem = tail_cap.saturating_sub(tail_bytes);
         if rem == 0 {
-            prev_char_before_tail = slices[..=idx]
-                .iter()
-                .rev()
-                .find_map(|s| s.chars().next_back());
             break;
         }
-        if slice.len() <= rem {
-            tail_chunks.push(slice);
-            tail_bytes += slice.len();
+        if s.len() <= rem {
+            tail_rev.push(s);
+            tail_bytes += s.len();
         } else {
-            let suffix = truncate_utf8_suffix(slice, rem);
-            let cut_at = slice.len() - suffix.len();
-            if !suffix.is_empty() {
-                tail_chunks.push(suffix);
-                tail_bytes += suffix.len();
+            let suf = truncate_utf8_suffix(s, rem);
+            if !suf.is_empty() {
+                tail_rev.push(suf);
+                tail_bytes += suf.len();
             }
-            prev_char_before_tail = slice[..cut_at].chars().next_back().or_else(|| {
-                slices[..idx]
-                    .iter()
-                    .rev()
-                    .find_map(|s| s.chars().next_back())
-            });
             break;
         }
     }
-
-    let mut tail = String::with_capacity(tail_bytes);
-    for chunk in tail_chunks.into_iter().rev() {
-        tail.push_str(chunk);
+    let mut tail_buf = String::with_capacity(tail_bytes);
+    for chunk in tail_rev.into_iter().rev() {
+        tail_buf.push_str(chunk);
     }
 
-    // Snap the tail cut forward past any partial line or token fragment so a secret suffix or
-    // value half of a `key = secret` pair spanning the cut is never exposed without its prefix.
-    if prev_char_before_tail.is_some_and(|prev_c| prev_c != '\n') && !tail.starts_with('\n') {
-        if let Some(nl_pos) = tail.find('\n') {
-            tail.drain(..=nl_pos);
-        } else if let Some(ws_pos) = tail.find(char::is_whitespace) {
-            let after_ws = tail[ws_pos..]
-                .find(|c: char| !c.is_whitespace())
-                .map_or(tail.len(), |rel| ws_pos + rel);
-            tail.drain(..after_ws);
-        } else if let Some(delim_pos) = tail.find(|c: char| !is_secret_token_char(c)) {
-            tail.drain(..delim_pos);
-        } else {
-            tail.clear();
-        }
-    }
-    let tail_lead_ws = tail.len() - tail.trim_start().len();
-    if tail_lead_ws > 0 {
-        tail.drain(..tail_lead_ws);
-    }
-
-    let mut out = String::with_capacity(head.len() + marker_len + tail.len());
-    match (head.is_empty(), tail.is_empty()) {
-        (false, false) => {
-            out.push_str(&head);
-            out.push_str(TRUNCATION_MARKER);
-            out.push_str(&tail);
-        }
-        (false, true) => {
-            out.push_str(&head);
-            out.push_str("\n[truncated]");
-        }
-        (true, false) => {
-            out.push_str("[truncated]\n");
-            out.push_str(&tail);
-        }
-        (true, true) => {
-            out.push_str("[truncated]");
-        }
-    }
-    (out, true)
+    let head = snap_head_cut(&head_buf, head_budget);
+    let tail = snap_tail_cut(&tail_buf, tail_budget);
+    (assemble_head_tail(head, tail), true)
 }
 
 /// Returns the longest UTF-8 suffix of `text` with byte length `<= max_bytes`.
+#[cfg(test)]
 fn truncate_utf8_suffix(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
@@ -1480,43 +1725,129 @@ fn bytes_have_error_signal(bytes: &[u8]) -> bool {
         .any(|needle| find_ascii_ci_bytes(bytes, needle, 0).is_some())
 }
 
-fn slices_have_error_signal(slices: &[&str]) -> bool {
-    const OVERLAP_BYTES: usize = 16;
-    let mut prev_tail = [0u8; OVERLAP_BYTES];
-    let mut prev_tail_len = 0usize;
+/// Streaming error-signal scanner using a fixed 16-byte stack overlap buffer (O(1) memory).
+struct StreamingErrorDetector {
+    found: bool,
+    prev_tail: [u8; 16],
+    prev_tail_len: usize,
+}
 
-    for &slice in slices {
-        if bytes_have_error_signal(slice.as_bytes()) {
-            return true;
-        }
-        if slice.is_empty() {
-            continue;
-        }
-        if prev_tail_len > 0 {
-            let head_len = slice.len().min(OVERLAP_BYTES);
-            let mut bridge = [0u8; OVERLAP_BYTES * 2];
-            bridge[..prev_tail_len].copy_from_slice(&prev_tail[..prev_tail_len]);
-            bridge[prev_tail_len..prev_tail_len + head_len]
-                .copy_from_slice(&slice.as_bytes()[..head_len]);
-            if bytes_have_error_signal(&bridge[..prev_tail_len + head_len]) {
-                return true;
-            }
-        }
-        let tail_start = slice.len().saturating_sub(OVERLAP_BYTES);
-        let tail_slice = &slice.as_bytes()[tail_start..];
-        if tail_slice.len() == OVERLAP_BYTES {
-            prev_tail.copy_from_slice(tail_slice);
-            prev_tail_len = OVERLAP_BYTES;
-        } else {
-            let keep_prev = prev_tail_len.min(OVERLAP_BYTES - tail_slice.len());
-            if keep_prev > 0 {
-                prev_tail.copy_within(prev_tail_len - keep_prev..prev_tail_len, 0);
-            }
-            prev_tail[keep_prev..keep_prev + tail_slice.len()].copy_from_slice(tail_slice);
-            prev_tail_len = keep_prev + tail_slice.len();
+impl StreamingErrorDetector {
+    fn new() -> Self {
+        Self {
+            found: false,
+            prev_tail: [0u8; 16],
+            prev_tail_len: 0,
         }
     }
-    false
+
+    fn push_str(&mut self, slice: &str) {
+        if self.found || slice.is_empty() {
+            return;
+        }
+        let bytes = slice.as_bytes();
+        if bytes_have_error_signal(bytes) {
+            self.found = true;
+            return;
+        }
+        if self.prev_tail_len > 0 {
+            let head_len = bytes.len().min(16);
+            let mut bridge = [0u8; 32];
+            bridge[..self.prev_tail_len].copy_from_slice(&self.prev_tail[..self.prev_tail_len]);
+            bridge[self.prev_tail_len..self.prev_tail_len + head_len]
+                .copy_from_slice(&bytes[..head_len]);
+            if bytes_have_error_signal(&bridge[..self.prev_tail_len + head_len]) {
+                self.found = true;
+                return;
+            }
+        }
+        let tail_start = bytes.len().saturating_sub(16);
+        let tail_slice = &bytes[tail_start..];
+        if tail_slice.len() == 16 {
+            self.prev_tail.copy_from_slice(tail_slice);
+            self.prev_tail_len = 16;
+        } else {
+            let keep_prev = self.prev_tail_len.min(16 - tail_slice.len());
+            if keep_prev > 0 {
+                self.prev_tail
+                    .copy_within(self.prev_tail_len - keep_prev..self.prev_tail_len, 0);
+            }
+            self.prev_tail[keep_prev..keep_prev + tail_slice.len()].copy_from_slice(tail_slice);
+            self.prev_tail_len = keep_prev + tail_slice.len();
+        }
+    }
+}
+
+/// Fixed-capacity byte ring buffer keeping the most recent `capacity` bytes (O(1) memory).
+struct TailRingBuffer {
+    buf: Vec<u8>,
+    capacity: usize,
+    write_pos: usize,
+    filled: bool,
+}
+
+impl TailRingBuffer {
+    fn new(capacity: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            capacity,
+            write_pos: 0,
+            filled: false,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if self.capacity == 0 || bytes.is_empty() {
+            return;
+        }
+        if self.buf.is_empty() {
+            self.buf.resize(self.capacity, 0);
+        }
+        if bytes.len() >= self.capacity {
+            let start = bytes.len() - self.capacity;
+            self.buf.copy_from_slice(&bytes[start..]);
+            self.write_pos = 0;
+            self.filled = true;
+            return;
+        }
+        let first = (self.capacity - self.write_pos).min(bytes.len());
+        self.buf[self.write_pos..self.write_pos + first].copy_from_slice(&bytes[..first]);
+        let rem = bytes.len() - first;
+        if rem > 0 {
+            self.buf[..rem].copy_from_slice(&bytes[first..]);
+            self.write_pos = rem;
+            self.filled = true;
+        } else {
+            self.write_pos += first;
+            if self.write_pos == self.capacity {
+                self.write_pos = 0;
+                self.filled = true;
+            }
+        }
+    }
+
+    fn into_utf8_string(self) -> String {
+        if self.buf.is_empty() || (!self.filled && self.write_pos == 0) {
+            return String::new();
+        }
+        let raw = if !self.filled {
+            self.buf[..self.write_pos].to_vec()
+        } else {
+            let mut out = Vec::with_capacity(self.capacity);
+            out.extend_from_slice(&self.buf[self.write_pos..]);
+            out.extend_from_slice(&self.buf[..self.write_pos]);
+            out
+        };
+        // Skip up to 3 leading UTF-8 continuation bytes (`10xxxxxx`) if the ring overwrote mid-char.
+        let mut start = 0usize;
+        while start < raw.len() && (raw[start] & 0b1100_0000) == 0b1000_0000 {
+            start += 1;
+        }
+        match std::str::from_utf8(&raw[start..]) {
+            Ok(valid) => valid.to_owned(),
+            Err(_) => String::from_utf8_lossy(&raw[start..]).into_owned(),
+        }
+    }
 }
 
 /// ASCII case-insensitive substring search over raw bytes (safe on UTF-8 byte slices because ASCII
@@ -1544,92 +1875,105 @@ fn find_ascii_ci(haystack: &str, needle_lower_ascii: &[u8], from: usize) -> Opti
     find_ascii_ci_bytes(haystack.as_bytes(), needle_lower_ascii, from)
 }
 
-/// Scans `parts` (conceptually joined by `'\n'`) and returns borrowed slices outside
-/// `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` blocks without allocating copies of stripped
-/// boilerplate. Handles case-insensitive, multiline, nested, sibling, orphan closing, and unclosed
-/// tags safely across UTF-8 char boundaries.
-fn collect_non_system_slices<'a>(parts: &[&'a str]) -> Vec<&'a str> {
+/// Single-pass O(n) streaming scanner over `parts` (conceptually joined by `'\n'`) that strips
+/// `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` blocks (case-insensitive, multiline, nested across
+/// parts, sibling, orphan closing, and unclosed tags) and invokes `emit` for each kept slice.
+///
+/// Strictly O(n) linear time (single forward scan using `<` tag dispatch) and O(1) memory.
+fn for_each_non_system_slice<'a, F: FnMut(&'a str)>(parts: &[&'a str], mut emit: F) {
     const OPEN_TAG: &[u8] = b"<system_message>";
     const CLOSE_TAG: &[u8] = b"</system_message>";
 
-    let mut slices: Vec<&'a str> = Vec::with_capacity(parts.len());
-    let mut depth: usize = 0;
-    let mut closed_needs_space_check = false;
+    struct NonSystemEmitter<F> {
+        emit: F,
+        emitted_any: bool,
+        last_emitted_ws: bool,
+        closed_needs_space_check: bool,
+    }
 
-    let push_non_empty = |out: &mut Vec<&'a str>, seg: &'a str, need_space: &mut bool| {
-        if seg.is_empty() {
-            return;
-        }
-        if *need_space {
-            let prev_is_ws = out
-                .last()
-                .and_then(|s| s.chars().next_back())
-                .is_some_and(char::is_whitespace);
-            let next_is_ws = seg.chars().next().is_some_and(char::is_whitespace);
-            if !out.is_empty() && !prev_is_ws && !next_is_ws {
-                out.push(" ");
+    impl<F> NonSystemEmitter<F> {
+        fn push_non_empty<'b>(&mut self, seg: &'b str)
+        where
+            F: FnMut(&'b str),
+        {
+            if seg.is_empty() {
+                return;
             }
-            *need_space = false;
-        }
-        out.push(seg);
-    };
-
-    for (part_idx, &part) in parts.iter().enumerate() {
-        if part_idx > 0 && depth == 0 && !slices.is_empty() {
-            closed_needs_space_check = false;
-            slices.push("\n");
-        }
-
-        let mut cursor = 0;
-        while cursor < part.len() {
-            if depth == 0 {
-                match find_ascii_ci(part, OPEN_TAG, cursor) {
-                    Some(open_pos) => {
-                        if part.is_char_boundary(cursor) && part.is_char_boundary(open_pos) {
-                            push_non_empty(
-                                &mut slices,
-                                &part[cursor..open_pos],
-                                &mut closed_needs_space_check,
-                            );
-                        }
-                        depth = 1;
-                        cursor = open_pos + OPEN_TAG.len();
-                    }
-                    None => {
-                        if part.is_char_boundary(cursor) {
-                            push_non_empty(
-                                &mut slices,
-                                &part[cursor..],
-                                &mut closed_needs_space_check,
-                            );
-                        }
-                        break;
-                    }
+            if self.closed_needs_space_check {
+                let next_is_ws = seg.chars().next().is_some_and(char::is_whitespace);
+                if self.emitted_any && !self.last_emitted_ws && !next_is_ws {
+                    (self.emit)(" ");
                 }
-            } else {
-                let next_open = find_ascii_ci(part, OPEN_TAG, cursor);
-                let next_close = find_ascii_ci(part, CLOSE_TAG, cursor);
-                match (next_open, next_close) {
-                    (Some(o), Some(c)) if o < c => {
-                        depth += 1;
-                        cursor = o + OPEN_TAG.len();
-                    }
-                    (_, Some(c)) => {
-                        depth -= 1;
-                        cursor = c + CLOSE_TAG.len();
-                        if depth == 0 {
-                            closed_needs_space_check = true;
-                        }
-                    }
-                    (Some(_), None) | (None, None) => {
-                        break;
-                    }
-                }
+                self.closed_needs_space_check = false;
+            }
+            (self.emit)(seg);
+            self.emitted_any = true;
+            self.last_emitted_ws = seg.chars().next_back().is_some_and(char::is_whitespace);
+        }
+
+        fn push_part_newline<'b>(&mut self)
+        where
+            F: FnMut(&'b str),
+        {
+            if self.emitted_any {
+                self.closed_needs_space_check = false;
+                (self.emit)("\n");
+                self.last_emitted_ws = true;
             }
         }
     }
 
-    slices
+    let mut depth: usize = 0;
+    let mut emitter = NonSystemEmitter {
+        emit: &mut emit,
+        emitted_any: false,
+        last_emitted_ws: false,
+        closed_needs_space_check: false,
+    };
+
+    for (part_idx, &part) in parts.iter().enumerate() {
+        if part_idx > 0 && depth == 0 {
+            emitter.push_part_newline();
+        }
+
+        let bytes = part.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        let mut plain_start = 0usize;
+
+        while i < len {
+            if bytes[i] == b'<' {
+                if i + OPEN_TAG.len() <= len
+                    && bytes[i..i + OPEN_TAG.len()].eq_ignore_ascii_case(OPEN_TAG)
+                {
+                    if depth == 0 && i > plain_start {
+                        emitter.push_non_empty(&part[plain_start..i]);
+                    }
+                    depth += 1;
+                    i += OPEN_TAG.len();
+                    plain_start = i;
+                    continue;
+                }
+                if depth > 0
+                    && i + CLOSE_TAG.len() <= len
+                    && bytes[i..i + CLOSE_TAG.len()].eq_ignore_ascii_case(CLOSE_TAG)
+                {
+                    depth -= 1;
+                    i += CLOSE_TAG.len();
+                    plain_start = i;
+                    if depth == 0 {
+                        emitter.closed_needs_space_check = true;
+                    }
+                    continue;
+                }
+            }
+            i += 1;
+        }
+
+        if depth == 0 && plain_start < len {
+            emitter.push_non_empty(&part[plain_start..]);
+        }
+    }
 }
 
 /// Strips `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` blocks (case-insensitive, multiline,
@@ -1638,12 +1982,8 @@ fn collect_non_system_slices<'a>(parts: &[&'a str]) -> Vec<&'a str> {
 /// panicking on UTF-8 char boundaries).
 #[cfg(test)]
 fn strip_system_message_blocks(input: &str) -> String {
-    let slices = collect_non_system_slices(&[input]);
-    let total: usize = slices.iter().map(|s| s.len()).sum();
-    let mut out = String::with_capacity(total);
-    for s in slices {
-        out.push_str(s);
-    }
+    let mut out = String::new();
+    for_each_non_system_slice(&[input], |s| out.push_str(s));
     out
 }
 
@@ -1698,50 +2038,209 @@ fn collect_trimmed_line_prefix<'b>(pieces: &[&str], buf: &'b mut [u8; 128]) -> &
     std::str::from_utf8(&buf[..len]).unwrap_or("").trim_end()
 }
 
-fn trim_slices(slices: &mut Vec<&str>) {
-    let mut drop_front = 0;
-    for s in slices.iter_mut() {
-        let trimmed = s.trim_start();
-        if trimmed.is_empty() {
-            drop_front += 1;
-        } else {
-            *s = trimmed;
-            break;
-        }
-    }
-    if drop_front > 0 {
-        slices.drain(..drop_front);
-    }
-    while let Some(last) = slices.last_mut() {
-        let trimmed = last.trim_end();
-        if trimmed.is_empty() {
-            slices.pop();
-        } else {
-            *last = trimmed;
-            break;
-        }
-    }
+/// Streaming O(1)-memory accumulator for clean turn text.
+///
+/// Tracks:
+/// - leading whitespace trimming (zero buffering of leading blank lines/spaces),
+/// - trailing whitespace deferral (only materialized when followed by non-whitespace, so trailing
+///   whitespace never inflates `clean_byte_len` or enters head/tail buffers),
+/// - exact `clean_byte_len`,
+/// - bounded `head_buf` (up to `MAX_EXTRACTED_TURN_TEXT_BYTES` when untruncated, or
+///   `MAX_EXTRACTED_TURN_HEAD_BYTES + REDACT_SEAM_OVERLAP_BYTES` once truncated),
+/// - bounded `tail_ring` (`STREAM_TAIL_RING_BYTES` once truncated), and
+/// - full-turn `has_error` detection via `StreamingErrorDetector`.
+struct CleanTurnAccumulator {
+    started: bool,
+    /// Deferred trailing whitespace: separate exact newline counter and bounded non-newline
+    /// whitespace buffer so even megabytes of blank lines or spaces stay O(1) memory while
+    /// preserving exact newlines/spaces when followed by non-whitespace.
+    pending_ws: String,
+    pending_ws_overflow_newlines: usize,
+    pending_ws_overflow_spaces: usize,
+    clean_byte_len: usize,
+    has_substantive_line: bool,
+    error_detector: StreamingErrorDetector,
+    head_buf: String,
+    tail_ring: TailRingBuffer,
+    truncated: bool,
 }
 
-/// Strips `<SYSTEM_MESSAGE>` blocks and standalone/inline prior salience highlight blocks across
-/// `parts` in a streaming, slice-based pass without allocating copies of stripped boilerplate.
-fn collect_clean_turn_slices<'a>(parts: &[&'a str]) -> Vec<&'a str> {
-    let non_system = collect_non_system_slices(parts);
-    let mut clean: Vec<&'a str> = Vec::with_capacity(non_system.len());
-    let mut line_pieces: Vec<&'a str> = Vec::new();
-    let mut in_salience_block = false;
-    let mut pending_newlines: usize = 0;
+impl CleanTurnAccumulator {
+    fn new() -> Self {
+        Self {
+            started: false,
+            pending_ws: String::new(),
+            pending_ws_overflow_newlines: 0,
+            pending_ws_overflow_spaces: 0,
+            clean_byte_len: 0,
+            has_substantive_line: false,
+            error_detector: StreamingErrorDetector::new(),
+            head_buf: String::new(),
+            tail_ring: TailRingBuffer::new(STREAM_TAIL_RING_BYTES),
+            truncated: false,
+        }
+    }
 
-    let flush_line = |pieces: &mut Vec<&'a str>,
-                      out: &mut Vec<&'a str>,
-                      in_salience: &mut bool,
-                      pending_nls: &mut usize| {
+    fn emit_raw_chunk(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.error_detector.push_str(chunk);
+
+        let new_total = self.clean_byte_len.saturating_add(chunk.len());
+        if !self.truncated {
+            if new_total <= MAX_EXTRACTED_TURN_TEXT_BYTES {
+                self.head_buf.push_str(chunk);
+                self.clean_byte_len = new_total;
+                return;
+            }
+            // Transition into truncated mode: seed `tail_ring` from the tail of `head_buf` and
+            // cap `head_buf` at `MAX_EXTRACTED_TURN_HEAD_BYTES + REDACT_SEAM_OVERLAP_BYTES`.
+            self.truncated = true;
+            let head_cap = MAX_EXTRACTED_TURN_HEAD_BYTES + REDACT_SEAM_OVERLAP_BYTES;
+            let tail_seed_start = self.head_buf.len().saturating_sub(STREAM_TAIL_RING_BYTES);
+            self.tail_ring
+                .push_bytes(&self.head_buf.as_bytes()[tail_seed_start..]);
+            if self.head_buf.len() > head_cap {
+                let cut = floor_char_boundary(&self.head_buf, head_cap);
+                self.head_buf.truncate(cut);
+                self.head_buf.shrink_to(head_cap);
+            }
+        }
+
+        let head_cap = MAX_EXTRACTED_TURN_HEAD_BYTES + REDACT_SEAM_OVERLAP_BYTES;
+        if self.head_buf.len() < head_cap {
+            let rem = head_cap - self.head_buf.len();
+            self.head_buf.push_str(truncate_utf8_prefix(chunk, rem));
+        }
+        self.tail_ring.push_bytes(chunk.as_bytes());
+        self.clean_byte_len = new_total;
+    }
+
+    fn emit_repeated_bytes(&mut self, byte: u8, count: usize) {
+        const NL_CHUNK: &str = "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\
+             \n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
+        const SPACE_CHUNK: &str =
+            "                                                                ";
+        let unit = if byte == b'\n' { NL_CHUNK } else { SPACE_CHUNK };
+        let mut rem = count;
+        while rem > 0 {
+            let take = rem.min(unit.len());
+            self.emit_raw_chunk(&unit[..take]);
+            rem -= take;
+        }
+    }
+
+    fn flush_pending_ws(&mut self) {
+        if self.pending_ws.is_empty()
+            && self.pending_ws_overflow_newlines == 0
+            && self.pending_ws_overflow_spaces == 0
+        {
+            return;
+        }
+        let ws = std::mem::take(&mut self.pending_ws);
+        let overflow_nls = std::mem::take(&mut self.pending_ws_overflow_newlines);
+        let overflow_spaces = std::mem::take(&mut self.pending_ws_overflow_spaces);
+        if !ws.is_empty() {
+            self.emit_raw_chunk(&ws);
+        }
+        if overflow_nls > 0 {
+            self.emit_repeated_bytes(b'\n', overflow_nls);
+        }
+        if overflow_spaces > 0 {
+            self.emit_repeated_bytes(b' ', overflow_spaces);
+        }
+    }
+
+    fn push_pending_ws_str(&mut self, ws: &str) {
+        const MAX_PENDING_WS_BUF: usize = 8 * 1024;
+        if self.pending_ws_overflow_newlines == 0 && self.pending_ws_overflow_spaces == 0 {
+            if self.pending_ws.len() + ws.len() <= MAX_PENDING_WS_BUF {
+                self.pending_ws.push_str(ws);
+                return;
+            }
+            let rem = MAX_PENDING_WS_BUF.saturating_sub(self.pending_ws.len());
+            let fit = truncate_utf8_prefix(ws, rem);
+            self.pending_ws.push_str(fit);
+            let rest = &ws[fit.len()..];
+            let nls = rest.bytes().filter(|&b| b == b'\n').count();
+            self.pending_ws_overflow_newlines =
+                self.pending_ws_overflow_newlines.saturating_add(nls);
+            self.pending_ws_overflow_spaces = self
+                .pending_ws_overflow_spaces
+                .saturating_add(rest.len().saturating_sub(nls));
+        } else {
+            let nls = ws.bytes().filter(|&b| b == b'\n').count();
+            self.pending_ws_overflow_newlines =
+                self.pending_ws_overflow_newlines.saturating_add(nls);
+            self.pending_ws_overflow_spaces = self
+                .pending_ws_overflow_spaces
+                .saturating_add(ws.len().saturating_sub(nls));
+        }
+    }
+
+    fn push_clean_slice(&mut self, slice: &str) {
+        if slice.is_empty() {
+            return;
+        }
+        let slice = if !self.started {
+            let trimmed = slice.trim_start();
+            if trimmed.is_empty() {
+                return;
+            }
+            self.started = true;
+            trimmed
+        } else {
+            slice
+        };
+
+        let trimmed_end = slice.trim_end();
+        if trimmed_end.is_empty() {
+            self.push_pending_ws_str(slice);
+            return;
+        }
+
+        self.flush_pending_ws();
+        self.emit_raw_chunk(trimmed_end);
+
+        let trailing = &slice[trimmed_end.len()..];
+        if !trailing.is_empty() {
+            self.push_pending_ws_str(trailing);
+        }
+    }
+
+    fn push_newlines(&mut self, count: usize) {
+        if !self.started || count == 0 {
+            return;
+        }
+        const MAX_PENDING_WS_BUF: usize = 8 * 1024;
+        if self.pending_ws_overflow_newlines == 0 && self.pending_ws_overflow_spaces == 0 {
+            let rem = MAX_PENDING_WS_BUF.saturating_sub(self.pending_ws.len());
+            let take = rem.min(count);
+            for _ in 0..take {
+                self.pending_ws.push('\n');
+            }
+            self.pending_ws_overflow_newlines = self
+                .pending_ws_overflow_newlines
+                .saturating_add(count - take);
+        } else {
+            self.pending_ws_overflow_newlines =
+                self.pending_ws_overflow_newlines.saturating_add(count);
+        }
+    }
+
+    fn flush_line_pieces(
+        &mut self,
+        pieces: &mut Vec<&str>,
+        in_salience: &mut bool,
+        pending_nls: &mut usize,
+    ) {
         let is_blank = pieces.iter().all(|p| p.trim().is_empty());
         if is_blank {
             pieces.clear();
             if *in_salience {
                 *in_salience = false;
-            } else if !out.is_empty() {
+            } else if self.started {
                 *pending_nls += 1;
             }
             return;
@@ -1768,33 +2267,63 @@ fn collect_clean_turn_slices<'a>(parts: &[&'a str]) -> Vec<&'a str> {
             *in_salience = false;
         }
 
-        // Emit kept pieces, splitting off any inline salience header mid-line.
+        // Track whether this emitted line is substantive (not pure tool-status noise).
+        if !self.has_substantive_line {
+            let line_is_substantive = if pieces.len() == 1 {
+                let piece = pieces[0].strip_suffix('\r').unwrap_or(pieces[0]);
+                let kept = match find_earliest_salience_header(piece) {
+                    Some(pos) => piece[..pos].trim(),
+                    None => piece.trim(),
+                };
+                !kept.is_empty() && !is_noise_token_sequence(kept)
+            } else {
+                let mut joined = String::new();
+                for &raw_p in pieces.iter() {
+                    let p = raw_p.strip_suffix('\r').unwrap_or(raw_p);
+                    let seg = match find_earliest_salience_header(p) {
+                        Some(pos) => &p[..pos],
+                        None => p,
+                    };
+                    if joined.len() < 512 {
+                        let rem = 512 - joined.len();
+                        joined.push_str(truncate_utf8_prefix(seg, rem));
+                    }
+                    if find_earliest_salience_header(p).is_some() {
+                        break;
+                    }
+                }
+                let trimmed = joined.trim();
+                !trimmed.is_empty() && !is_noise_token_sequence(trimmed)
+            };
+            if line_is_substantive {
+                self.has_substantive_line = true;
+            }
+        }
+
         let mut emitted_any = false;
         for &raw_piece in pieces.iter() {
             let piece = raw_piece.strip_suffix('\r').unwrap_or(raw_piece);
             if let Some(hdr_pos) = find_earliest_salience_header(piece) {
                 let before = &piece[..hdr_pos];
                 if !before.is_empty() {
-                    if !emitted_any && !out.is_empty() {
-                        for _ in 0..(*pending_nls).max(1) {
-                            out.push("\n");
-                        }
+                    if !emitted_any && self.started {
+                        let nl_count = (*pending_nls).max(1);
+                        self.push_newlines(nl_count);
                         *pending_nls = 0;
                     }
-                    out.push(before);
+                    self.push_clean_slice(before);
                     emitted_any = true;
                 }
                 *in_salience = true;
                 break;
             }
             if !piece.is_empty() {
-                if !emitted_any && !out.is_empty() {
-                    for _ in 0..(*pending_nls).max(1) {
-                        out.push("\n");
-                    }
+                if !emitted_any && self.started {
+                    let nl_count = (*pending_nls).max(1);
+                    self.push_newlines(nl_count);
                     *pending_nls = 0;
                 }
-                out.push(piece);
+                self.push_clean_slice(piece);
                 emitted_any = true;
             }
         }
@@ -1802,18 +2331,45 @@ fn collect_clean_turn_slices<'a>(parts: &[&'a str]) -> Vec<&'a str> {
             *pending_nls = 1;
         }
         pieces.clear();
-    };
+    }
 
-    for &slice in &non_system {
+    fn finish(self) -> StreamedCleanTurn {
+        // Any remaining `pending_trailing_ws_bytes` is trailing whitespace at the end of the turn
+        // and is intentionally discarded (matching `.trim()` semantics).
+        let tail_buf = if self.truncated {
+            self.tail_ring.into_utf8_string()
+        } else {
+            String::new()
+        };
+        StreamedCleanTurn {
+            clean_byte_len: self.clean_byte_len,
+            has_substantive_line: self.has_substantive_line,
+            has_error: self.error_detector.found,
+            head_buf: self.head_buf,
+            tail_buf,
+            truncated: self.truncated,
+        }
+    }
+}
+
+/// Streams `<SYSTEM_MESSAGE>` stripping, prior salience block stripping, tool-status noise
+/// detection, error-signal scanning, and bounded head/tail capture over `parts` in a single pass
+/// using O(1) memory regardless of line count.
+fn extract_clean_bounded_turn_text(parts: &[&str]) -> StreamedCleanTurn {
+    let mut acc = CleanTurnAccumulator::new();
+    let mut line_pieces: Vec<&str> = Vec::with_capacity(8);
+    let mut in_salience_block = false;
+    let mut pending_newlines: usize = 0;
+
+    for_each_non_system_slice(parts, |slice| {
         let mut rest = slice;
         while let Some(nl) = rest.find('\n') {
             let before = &rest[..nl];
             if !before.is_empty() {
                 line_pieces.push(before);
             }
-            flush_line(
+            acc.flush_line_pieces(
                 &mut line_pieces,
-                &mut clean,
                 &mut in_salience_block,
                 &mut pending_newlines,
             );
@@ -1822,74 +2378,17 @@ fn collect_clean_turn_slices<'a>(parts: &[&'a str]) -> Vec<&'a str> {
         if !rest.is_empty() {
             line_pieces.push(rest);
         }
-    }
+    });
+
     if !line_pieces.is_empty() {
-        flush_line(
+        acc.flush_line_pieces(
             &mut line_pieces,
-            &mut clean,
             &mut in_salience_block,
             &mut pending_newlines,
         );
     }
 
-    trim_slices(&mut clean);
-    clean
-}
-
-/// Returns true if all non-empty logical lines in `slices` are purely tool-status / command-exit /
-/// boilerplate noise (zero allocation on single-piece lines).
-fn slices_is_tool_status_noise(slices: &[&str]) -> bool {
-    let mut has_substantive = false;
-    let mut line_pieces: Vec<&str> = Vec::new();
-
-    let check_line = |pieces: &mut Vec<&str>| -> bool {
-        let is_blank = pieces.iter().all(|p| p.trim().is_empty());
-        if is_blank {
-            pieces.clear();
-            return false;
-        }
-        let substantive = if pieces.len() == 1 {
-            !is_noise_token_sequence(pieces[0].trim())
-        } else {
-            let total: usize = pieces.iter().map(|p| p.len()).sum();
-            let mut joined = String::with_capacity(total.min(512));
-            for p in pieces.iter() {
-                if joined.len() >= 512 {
-                    break;
-                }
-                let rem = 512 - joined.len();
-                joined.push_str(truncate_utf8_prefix(p, rem));
-            }
-            !is_noise_token_sequence(joined.trim())
-        };
-        pieces.clear();
-        substantive
-    };
-
-    for &slice in slices {
-        let mut rest = slice;
-        while let Some(nl) = rest.find('\n') {
-            let before = &rest[..nl];
-            if !before.is_empty() {
-                line_pieces.push(before);
-            }
-            if check_line(&mut line_pieces) {
-                has_substantive = true;
-                break;
-            }
-            rest = &rest[nl + 1..];
-        }
-        if has_substantive {
-            break;
-        }
-        if !rest.is_empty() {
-            line_pieces.push(rest);
-        }
-    }
-    if !has_substantive && !line_pieces.is_empty() && check_line(&mut line_pieces) {
-        has_substantive = true;
-    }
-    !has_substantive
+    acc.finish()
 }
 
 fn is_noise_token_sequence(line: &str) -> bool {
@@ -3317,5 +3816,203 @@ mod tests {
             !clean_turn.has_error,
             "error inside stripped <SYSTEM_MESSAGE> must not set has_error"
         );
+    }
+
+    #[test]
+    fn r4_b1_tail_cut_redacts_password_json_and_orphan_pem_and_bounds_head_snap() {
+        let secret_val = "SuperSecretTailValue_R4B1_987654321";
+
+        // 1. `hi <300 KiB no spaces> ... password = <value>` cut before label, inside label, and
+        // after `=` (single-line payload so head snap is also stressed with no spaces for 300 KiB).
+        for (case_label, secret_expr, tail_pad_offset) in [
+            (
+                "password= cut before label",
+                format!("password = {secret_val}"),
+                0usize,
+            ),
+            (
+                "password= cut inside label",
+                format!("password = {secret_val}"),
+                4usize,
+            ),
+            (
+                "password= cut after =",
+                format!("password = {secret_val}"),
+                11usize,
+            ),
+            (
+                "password= cut mid-value",
+                format!("password = {secret_val}"),
+                16usize,
+            ),
+            (
+                "json spaced password cut inside label",
+                format!(r#""password": "{secret_val}""#),
+                5usize,
+            ),
+            (
+                "json spaced password cut after colon",
+                format!(r#""password": "{secret_val}""#),
+                12usize,
+            ),
+            (
+                "json minified password cut inside label",
+                format!(r#""password":"{secret_val}""#),
+                5usize,
+            ),
+            (
+                "json minified password cut after colon",
+                format!(r#""password":"{secret_val}""#),
+                12usize,
+            ),
+            (
+                "json minified password cut mid-value",
+                format!(r#""password":"{secret_val}""#),
+                18usize,
+            ),
+        ] {
+            let no_space_blob = "X".repeat(300 * 1024);
+            // Position `secret_expr` so that `tail_pad_offset` bytes of `secret_expr` fall BEFORE
+            // the 64 KiB tail cut boundary and the remainder lands right at the tail cut.
+            let tail_after_len = MAX_EXTRACTED_TURN_TAIL_BYTES
+                .saturating_sub(secret_expr.len().saturating_sub(tail_pad_offset));
+            let after = "Y".repeat(tail_after_len);
+            let content = format!("hi {no_space_blob} {secret_expr} {after}");
+
+            // Check the streaming extractor's bounded/redacted text directly AND `extract_turn_fields`.
+            let streamed = extract_clean_bounded_turn_text(&[content.as_str()]);
+            let (_raw_text, _red_head, redacted_text) = streamed.into_bounded_and_redacted();
+            assert!(
+                !redacted_text.contains(secret_val),
+                "{case_label}: leaked secret value in bounded redacted text"
+            );
+
+            let turn = extract_turn_fields(0, &json!({"role": "user", "content": content}))
+                .expect("turn extracted");
+            assert!(
+                !turn.goal_text.contains(secret_val),
+                "{case_label}: leaked secret in goal_text: {}",
+                turn.goal_text
+            );
+            assert!(
+                !turn.redacted_preview.contains(secret_val),
+                "{case_label}: leaked secret in redacted_preview: {}",
+                turn.redacted_preview
+            );
+            // Head snap must stay bounded (never shrink `hi <300 KiB>` back to `hi` and pull the
+            // tail into `goal_text` or `redacted_preview`).
+            assert!(
+                !turn.goal_text.contains("[truncated]"),
+                "{case_label}: bounded head snap must prevent tail from bleeding into goal_text: {}",
+                turn.goal_text
+            );
+            assert!(
+                !turn.redacted_preview.contains("[truncated]"),
+                "{case_label}: bounded head snap must prevent tail from bleeding into redacted_preview: {}",
+                turn.redacted_preview
+            );
+            assert!(turn.goal_text.starts_with("hi XXXXXX"));
+            assert!(turn.redacted_preview.starts_with("hi XXXXXX"));
+        }
+
+        // 2. PEM private key cut mid-body so `-----BEGIN PRIVATE KEY-----` falls well before the
+        // tail cut (even before the 8 KiB overlap window) and only body lines + `-----END PRIVATE KEY-----`
+        // land in the retained tail.
+        let pem_body_secret_line = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSk_R4B1_PEM_SECRET_LINE";
+        let pem_early_body = format!("{}\n", "A".repeat(64)).repeat(200); // ~13 KiB (> 8 KiB overlap)
+        let pem_tail_body = format!("{pem_body_secret_line}\n").repeat(8);
+        let pem_after = format!("{}\n", "clean trailing log line".repeat(4))
+            .repeat(MAX_EXTRACTED_TURN_TAIL_BYTES / 100);
+        let pem_prefix = format!("hi {}\n", "P".repeat(260 * 1024));
+        let pem_content = format!(
+            "{pem_prefix}-----BEGIN RSA PRIVATE KEY-----\n{pem_early_body}{pem_tail_body}-----END RSA PRIVATE KEY-----\n{pem_after}"
+        );
+        // Also test when the PEM END sits right inside the tail window with a shorter trailing pad.
+        let pem_content_in_tail = format!(
+            "{pem_prefix}-----BEGIN RSA PRIVATE KEY-----\n{pem_early_body}{pem_tail_body}-----END RSA PRIVATE KEY-----\n{}",
+            "Z".repeat(MAX_EXTRACTED_TURN_TAIL_BYTES / 2)
+        );
+
+        for (label, payload) in [
+            ("pem far before tail", pem_content),
+            ("pem end inside tail", pem_content_in_tail),
+        ] {
+            let streamed = extract_clean_bounded_turn_text(&[payload.as_str()]);
+            let (_raw, _red_head, redacted_text) = streamed.into_bounded_and_redacted();
+            assert!(
+                !redacted_text.contains(pem_body_secret_line),
+                "{label}: leaked orphan PEM body line in redacted text"
+            );
+            assert!(
+                !redacted_text.contains("-----END RSA PRIVATE KEY-----"),
+                "{label}: orphan PEM footer must be redacted"
+            );
+
+            let turn = extract_turn_fields(0, &json!({"role": "user", "content": payload}))
+                .expect("PEM turn extracted");
+            assert!(
+                !turn.goal_text.contains(pem_body_secret_line),
+                "{label}: leaked PEM body in goal_text"
+            );
+            assert!(
+                !turn.redacted_preview.contains(pem_body_secret_line),
+                "{label}: leaked PEM body in redacted_preview"
+            );
+        }
+    }
+
+    #[test]
+    fn n1_nested_1mib_system_message_tags_strip_in_linear_time() {
+        // 1 MiB of nested `<SYSTEM_MESSAGE>` tags (over 65,000 nested open tags). Previously O(n^2)
+        // taking ~24s; with the linear depth-counter pass this must finish well under 1 second.
+        let nested_opens = "<SYSTEM_MESSAGE>".repeat(65_536); // 1,048,576 bytes
+        let input = format!("user prefix {nested_opens} hidden tail");
+
+        let start = std::time::Instant::now();
+        let cleaned = strip_system_message_blocks(&input);
+        let elapsed = start.elapsed();
+
+        assert_eq!(cleaned.trim(), "user prefix");
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "1 MiB nested <SYSTEM_MESSAGE> stripping took {:?} (expected < 1s)",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn n2_cross_part_nested_system_message_tracks_depth_across_parts() {
+        let parts = [
+            "<SYSTEM_MESSAGE> a <SYSTEM_MESSAGE> b",
+            "</SYSTEM_MESSAGE> INTERNAL </SYSTEM_MESSAGE> user",
+        ];
+        let mut out = String::new();
+        for_each_non_system_slice(&parts, |s| out.push_str(s));
+        assert!(
+            !out.contains("INTERNAL"),
+            "cross-part nested <SYSTEM_MESSAGE> must strip INTERNAL; got: {out:?}"
+        );
+        assert_eq!(out.trim(), "user");
+
+        // Verify end-to-end through `extract_turn_fields` with a multi-part content array.
+        let msg = json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "<SYSTEM_MESSAGE> a <SYSTEM_MESSAGE> b"},
+                {"type": "text", "text": "</SYSTEM_MESSAGE> INTERNAL </SYSTEM_MESSAGE> keep real user prompt"}
+            ]
+        });
+        let turn = extract_turn_fields(0, &msg).expect("turn with trailing user text must survive");
+        assert!(
+            !turn.preview.contains("INTERNAL"),
+            "INTERNAL must not leak into preview: {}",
+            turn.preview
+        );
+        assert!(
+            !turn.redacted_preview.contains("INTERNAL"),
+            "INTERNAL must not leak into redacted_preview: {}",
+            turn.redacted_preview
+        );
+        assert!(turn.preview.contains("keep real user prompt"));
     }
 }

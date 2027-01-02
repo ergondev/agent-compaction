@@ -1602,3 +1602,169 @@ fn rss_probe_r3_b1_openui_fence() {
     assert!(peak < MAX_PEAK_HEAP_BYTES);
     assert_isolated_rss_under_budget("R3-B1 3.1 MiB ```openui fence");
 }
+
+/// Writes a single JSONL message whose raw JSON line is ~3.7 MiB (`< MAX_TRANSCRIPT_LINE_BYTES`)
+/// filled with short lines (`a\n` -> `a\n` JSON-escaped as `a\\n`, 3 bytes per line) or blank
+/// lines (`\n` -> `\\n`, 2 bytes per line) between a head marker and tail marker so the message
+/// has >1.2M–1.8M lines.
+fn write_short_lines_3_7mib_jsonl(
+    path: &std::path::Path,
+    head_marker: &str,
+    escaped_unit: &[u8],
+    target_raw_bytes: usize,
+) {
+    let mut file = File::create(path).unwrap();
+    let prefix = format!("{{\"role\":\"user\",\"content\":\"{head_marker}\\n");
+    let suffix = b"\\nSHORT_LINES_TAIL_END\"}\n";
+    file.write_all(prefix.as_bytes()).unwrap();
+
+    let mut chunk = Vec::with_capacity(64 * 1024);
+    while chunk.len() + escaped_unit.len() <= 64 * 1024 {
+        chunk.extend_from_slice(escaped_unit);
+    }
+
+    let mut written = prefix.len();
+    while written + chunk.len() + suffix.len() <= target_raw_bytes {
+        file.write_all(&chunk).unwrap();
+        written += chunk.len();
+    }
+    while written + escaped_unit.len() + suffix.len() <= target_raw_bytes {
+        file.write_all(escaped_unit).unwrap();
+        written += escaped_unit.len();
+    }
+    file.write_all(suffix).unwrap();
+    file.flush().unwrap();
+
+    let actual_len = fs::metadata(path).unwrap().len() as usize;
+    assert!(
+        actual_len > 3_600 * 1024 && actual_len < MAX_TRANSCRIPT_LINE_BYTES,
+        "short-lines JSONL length {actual_len} must be ~3.7 MiB and < MAX_TRANSCRIPT_LINE_BYTES"
+    );
+}
+
+#[test]
+fn memory_r4_b2_3_7mib_short_lines_and_blank_lines_stay_under_budget() {
+    let guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let discovery = HookDiscoveryConfig::default();
+
+    // Case A: ~3.7 MiB JSONL line of `a\n` (~1.29M short lines).
+    let path_a = dir.path().join("r4-b2-3_7mib-a-nl.jsonl");
+    write_short_lines_3_7mib_jsonl(
+        &path_a,
+        "SHORT_LINES_A_HEAD error: failed short line check",
+        b"a\\n",
+        3_790 * 1024,
+    );
+
+    let opts_a = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(path_a),
+        session_id: Some("r4-b2-a-nl".to_owned()),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (out_a, peak_a) =
+        measure_peak_heap_bytes(&guard, "R4-B2 3.7 MiB `a\\n` short lines", || {
+            run_pre_compact(opts_a, &discovery, None).unwrap()
+        });
+    let parsed_a: PreCompactJsonOutput = serde_json::from_str(&out_a).unwrap();
+    assert_eq!(parsed_a.meta.total_turns, 1);
+    assert!(!parsed_a.kept.is_empty());
+    assert!(parsed_a.kept[0].preview.contains("SHORT_LINES_A_HEAD"));
+    assert!(
+        peak_a < MAX_PEAK_HEAP_BYTES,
+        "R4-B2 3.7 MiB `a\\n` peak heap {peak_a} exceeded {MAX_PEAK_HEAP_BYTES}"
+    );
+    run_isolated_rss_probe("rss_probe_r4_b2_3_7mib_a_nl");
+
+    // Case B: ~3.7 MiB JSONL line of blank lines `\n` (~1.94M blank lines).
+    let path_nl = dir.path().join("r4-b2-3_7mib-blank-nl.jsonl");
+    write_short_lines_3_7mib_jsonl(
+        &path_nl,
+        "BLANK_LINES_HEAD error: failed blank line check",
+        b"\\n",
+        3_790 * 1024,
+    );
+
+    let opts_nl = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(path_nl),
+        session_id: Some("r4-b2-blank-nl".to_owned()),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (out_nl, peak_nl) =
+        measure_peak_heap_bytes(&guard, "R4-B2 3.7 MiB blank `\\n` lines", || {
+            run_pre_compact(opts_nl, &discovery, None).unwrap()
+        });
+    let parsed_nl: PreCompactJsonOutput = serde_json::from_str(&out_nl).unwrap();
+    assert_eq!(parsed_nl.meta.total_turns, 1);
+    assert!(!parsed_nl.kept.is_empty());
+    assert!(parsed_nl.kept[0].preview.contains("BLANK_LINES_HEAD"));
+    assert!(
+        peak_nl < MAX_PEAK_HEAP_BYTES,
+        "R4-B2 3.7 MiB blank `\\n` peak heap {peak_nl} exceeded {MAX_PEAK_HEAP_BYTES}"
+    );
+    run_isolated_rss_probe("rss_probe_r4_b2_3_7mib_blank_nl");
+}
+
+#[test]
+#[ignore = "spawned in an isolated child process by memory_r4_b2_* to measure exact per-workload VmHWM"]
+fn rss_probe_r4_b2_3_7mib_a_nl() {
+    let guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("probe-r4-b2-a-nl.jsonl");
+    write_short_lines_3_7mib_jsonl(
+        &path,
+        "SHORT_LINES_A_HEAD error: failed short line check",
+        b"a\\n",
+        3_790 * 1024,
+    );
+
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(path),
+        session_id: Some("rss-r4-b2-a-nl".to_owned()),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (out, peak) =
+        measure_peak_heap_bytes(&guard, "isolated R4-B2 3.7 MiB `a\\n` short lines", || {
+            run_pre_compact(opts, &HookDiscoveryConfig::default(), None).unwrap()
+        });
+    let parsed: PreCompactJsonOutput = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed.meta.total_turns, 1);
+    assert!(peak < MAX_PEAK_HEAP_BYTES);
+    assert_isolated_rss_under_budget("R4-B2 3.7 MiB `a\\n` short lines");
+}
+
+#[test]
+#[ignore = "spawned in an isolated child process by memory_r4_b2_* to measure exact per-workload VmHWM"]
+fn rss_probe_r4_b2_3_7mib_blank_nl() {
+    let guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("probe-r4-b2-blank-nl.jsonl");
+    write_short_lines_3_7mib_jsonl(
+        &path,
+        "BLANK_LINES_HEAD error: failed blank line check",
+        b"\\n",
+        3_790 * 1024,
+    );
+
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(path),
+        session_id: Some("rss-r4-b2-blank-nl".to_owned()),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (out, peak) =
+        measure_peak_heap_bytes(&guard, "isolated R4-B2 3.7 MiB blank `\\n` lines", || {
+            run_pre_compact(opts, &HookDiscoveryConfig::default(), None).unwrap()
+        });
+    let parsed: PreCompactJsonOutput = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed.meta.total_turns, 1);
+    assert!(peak < MAX_PEAK_HEAP_BYTES);
+    assert_isolated_rss_under_budget("R4-B2 3.7 MiB blank `\\n` lines");
+}
