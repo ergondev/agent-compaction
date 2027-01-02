@@ -6,8 +6,16 @@ use std::thread;
 
 use serde_json::{Value, json};
 
-use agent_compaction::hooks::HookDiscoveryConfig;
+use agent_compaction::adapters::GeminiAdapter;
+use agent_compaction::engine::{
+    CompactionEngine, CompactionRequest, DeterministicOverflowFallback, WireAdapter,
+};
+use agent_compaction::hooks::{CompactionTrigger, HookDiscoveryConfig, HookRunner, ProviderKind};
+use agent_compaction::profiles::{CompactionLevel, CompactionProfile, ReasoningPolicy};
 use agent_compaction::proxy::{ProxyConfig, ProxyMode, ProxyServer, UpstreamUrl};
+use agent_compaction::scoring::{
+    HeuristicScorer, SalienceCompactionStrategy, SalienceConfig, SalienceScorer, ScoreRequest,
+};
 
 #[derive(Debug, Clone)]
 struct RecordedRequest {
@@ -506,4 +514,588 @@ fn stream_generate_content_retries_with_compacted_contents_on_400_overflow() {
 
     let stats = proxy.stats();
     assert_eq!(stats.overflow_retries, 1);
+}
+
+fn validate_gemini_function_response_schema(payload: &Value) -> Result<(), String> {
+    let contents = payload
+        .get("request")
+        .and_then(|r| r.get("contents"))
+        .or_else(|| payload.get("contents"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing contents array".to_owned())?;
+
+    for (c_idx, content) in contents.iter().enumerate() {
+        let Some(parts) = content.get("parts").and_then(Value::as_array) else {
+            continue;
+        };
+        for (p_idx, part) in parts.iter().enumerate() {
+            for fr_key in ["function_response", "functionResponse"] {
+                if let Some(fr) = part.get(fr_key) {
+                    if let Some(resp) = fr.get("response")
+                        && !resp.is_object()
+                    {
+                        return Err(format!(
+                            "request.contents[{c_idx}].parts[{p_idx}].{fr_key}.response must be an object, got {resp}"
+                        ));
+                    }
+                    if let Some(fr_parts) = fr.get("parts") {
+                        let arr = fr_parts.as_array().ok_or_else(|| {
+                            format!(
+                                "request.contents[{c_idx}].parts[{p_idx}].{fr_key}.parts must be an array"
+                            )
+                        })?;
+                        if arr.is_empty() {
+                            return Err(format!(
+                                "request.contents[{c_idx}].parts[{p_idx}].{fr_key}.parts must be omitted when empty"
+                            ));
+                        }
+                        for (fp_idx, fp) in arr.iter().enumerate() {
+                            if fp.get("text").is_some() {
+                                return Err(format!(
+                                    "Invalid JSON payload received. Unknown name \"text\" at 'request.contents[{c_idx}].parts[{p_idx}].function_response.parts[{fp_idx}]': Cannot find field."
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fixed-score scorer that places every candidate in the Abridge band so multimodal
+/// function_response parts are deterministically abridged rather than kept verbatim or dropped.
+struct FixedAbridgeScorer(f64);
+
+impl SalienceScorer for FixedAbridgeScorer {
+    fn score(
+        &self,
+        request: &ScoreRequest,
+    ) -> Result<std::collections::HashMap<String, f64>, agent_compaction::engine::CompactionError>
+    {
+        Ok(request
+            .candidates
+            .iter()
+            .map(|c| (c.id.clone(), self.0))
+            .collect())
+    }
+}
+
+fn build_multimodal_function_response_contents() -> Vec<Value> {
+    let b64_blob = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB".repeat(128);
+    let long_output = "Tool output detail line for compaction regression testing. ".repeat(30);
+    vec![
+        json!({
+            "role": "user",
+            "parts": [{ "text": "Inspect the screenshots and attachments." }]
+        }),
+        // Snake_case function_call + function_response with single inline_data part.
+        json!({
+            "role": "model",
+            "parts": [{
+                "function_call": {
+                    "id": "call-snake-inline",
+                    "name": "read_file",
+                    "args": { "path": "shot1.png" }
+                }
+            }]
+        }),
+        json!({
+            "role": "user",
+            "parts": [{
+                "function_response": {
+                    "id": "call-snake-inline",
+                    "name": "read_file",
+                    "response": { "output": format!("Read shot1.png: {long_output}") },
+                    "parts": [{
+                        "inline_data": {
+                            "mime_type": "image/png",
+                            "data": b64_blob
+                        }
+                    }]
+                }
+            }]
+        }),
+        // Snake_case function_call + function_response with file_data and a remaining non-media part.
+        json!({
+            "role": "model",
+            "parts": [{
+                "function_call": {
+                    "id": "call-snake-mixed",
+                    "name": "read_file",
+                    "args": { "path": "clip.mp4" }
+                }
+            }]
+        }),
+        json!({
+            "role": "user",
+            "parts": [{
+                "function_response": {
+                    "id": "call-snake-mixed",
+                    "name": "read_file",
+                    "response": { "ok": true },
+                    "parts": [
+                        {
+                            "file_data": {
+                                "mime_type": "video/mp4",
+                                "file_uri": "gs://bucket/clip.mp4"
+                            }
+                        },
+                        {
+                            "video_metadata": { "fps": 1 }
+                        }
+                    ]
+                }
+            }]
+        }),
+        // CamelCase functionCall + functionResponse with inlineData + fileData.
+        json!({
+            "role": "model",
+            "parts": [{
+                "functionCall": {
+                    "id": "call-camel-media",
+                    "name": "capture_screenshot",
+                    "args": { "url": "https://example.com" }
+                }
+            }]
+        }),
+        json!({
+            "role": "user",
+            "parts": [{
+                "functionResponse": {
+                    "id": "call-camel-media",
+                    "name": "capture_screenshot",
+                    "response": { "result": format!("Captured page: {long_output}") },
+                    "parts": [
+                        {
+                            "inlineData": {
+                                "mimeType": "image/png",
+                                "data": b64_blob
+                            }
+                        },
+                        {
+                            "fileData": {
+                                "mimeType": "application/pdf",
+                                "fileUri": "https://generativelanguage.googleapis.com/v1beta/files/report"
+                            }
+                        }
+                    ]
+                }
+            }]
+        }),
+        // Top-level model Content.parts[] with inlineData & inline_data plus a long descriptive
+        // text part (not folded by short-narration folding; media parts must still become {"text": ...}).
+        json!({
+            "role": "model",
+            "parts": [
+                {
+                    "text": format!("Rendered diagnostic charts for src/scoring/compress.rs: {long_output}")
+                },
+                {
+                    "inlineData": {
+                        "mimeType": "image/png",
+                        "data": b64_blob
+                    }
+                },
+                {
+                    "inline_data": {
+                        "mime_type": "image/jpeg",
+                        "data": b64_blob
+                    }
+                }
+            ]
+        }),
+        // Mutating tool call + snake_case function_response with inline_data (tests DropResultOnly path).
+        json!({
+            "role": "model",
+            "parts": [{
+                "function_call": {
+                    "id": "call-mut-1",
+                    "name": "write_file",
+                    "args": { "path": "out.png" }
+                }
+            }]
+        }),
+        json!({
+            "role": "user",
+            "parts": [{
+                "function_response": {
+                    "id": "call-mut-1",
+                    "name": "write_file",
+                    "response": { "output": "wrote out.png" },
+                    "parts": [{
+                        "inline_data": {
+                            "mime_type": "image/png",
+                            "data": b64_blob
+                        }
+                    }]
+                }
+            }]
+        }),
+        // Recent tail anchor.
+        json!({
+            "role": "user",
+            "parts": [{ "text": "Summarize what you observed in all screenshots." }]
+        }),
+    ]
+}
+
+#[test]
+fn gemini_compaction_across_all_levels_and_modes_never_writes_text_into_function_response_parts() {
+    let custom_aggressive = CompactionProfile {
+        name: "aggressive-test".to_owned(),
+        level: CompactionLevel::Aggressive,
+        threshold_ratio: 0.55,
+        target_ratio: 0.25,
+        threshold_tokens_cap: Some(80_000),
+        target_tokens_cap: Some(32_000),
+        preserve_recent: 1,
+        reasoning_policy: ReasoningPolicy::Abridge,
+        role_contract: None,
+        strip_chatter: true,
+        supersede_keyed_state: true,
+        protect_latest_state_blocks: true,
+    };
+
+    let mut worker = CompactionProfile::builtin("worker").unwrap();
+    worker.preserve_recent = 1;
+    let mut orchestrator = CompactionProfile::builtin("orchestrator").unwrap();
+    orchestrator.preserve_recent = 1;
+    let mut inbox = CompactionProfile::builtin("inbox").unwrap();
+    inbox.preserve_recent = 1;
+
+    let profiles: Vec<(&str, Option<CompactionProfile>)> = vec![
+        ("default-none", None),
+        ("light-worker", Some(worker)),
+        ("balanced-orchestrator", Some(orchestrator)),
+        ("aggressive-custom", Some(custom_aggressive)),
+        ("razor-inbox", Some(inbox)),
+    ];
+
+    for (label, profile) in profiles {
+        for (mode_label, score_val, target_tokens) in [
+            ("abridge-band", 0.35, 100_000),
+            ("low-score-drop-and-drop-result", 0.05, 100_000),
+            ("budget-pressure", 0.80, 400),
+        ] {
+            let envelope = cloud_code_envelope(
+                &format!("sess-{label}-{mode_label}"),
+                build_multimodal_function_response_contents(),
+            );
+            let adapter = GeminiAdapter;
+            let decoded = adapter.decode_payload(envelope).expect("decode gemini");
+
+            let salience_cfg = profile
+                .as_ref()
+                .map(|p| {
+                    let mut cfg = p.salience_config();
+                    cfg.preserve_recent = 1;
+                    cfg
+                })
+                .unwrap_or(SalienceConfig {
+                    preserve_recent: 1,
+                    ..SalienceConfig::default()
+                });
+
+            let strategy = SalienceCompactionStrategy::new(
+                Box::new(FixedAbridgeScorer(score_val)),
+                salience_cfg,
+            );
+            let engine = CompactionEngine::new(
+                HookRunner::from_config(&HookDiscoveryConfig::disabled()),
+                Box::new(GeminiAdapter),
+                Box::new(strategy),
+                Some(Box::new(DeterministicOverflowFallback)),
+            );
+
+            let res = engine.compact(CompactionRequest {
+                compaction_id: None,
+                session_id: format!("sess-{label}-{mode_label}"),
+                thread_id: None,
+                parent_thread_id: None,
+                run_id: None,
+                project: None,
+                provider: ProviderKind::Gemini,
+                model: "gemini-4-neon".to_owned(),
+                trigger: CompactionTrigger::Auto,
+                tokens_before: None,
+                target_tokens,
+                cwd: None,
+                transcript_path: None,
+                issue_ids: Vec::new(),
+                active_skills: Vec::new(),
+                rehydrate_budget_tokens: None,
+                profile: profile.clone(),
+                pinned_context: Vec::new(),
+                messages: decoded.messages,
+            });
+
+            let encoded = adapter
+                .encode_payload(decoded.envelope, res.messages)
+                .expect("encode gemini");
+            validate_gemini_function_response_schema(&encoded).unwrap_or_else(|err| {
+                panic!("schema violation under profile={label} mode={mode_label}: {err}\npayload={encoded}")
+            });
+
+            // In the abridge-band case under non-strip profiles, verify exact compaction semantics:
+            // - snake_case single inline_data -> parts omitted + note in response.output
+            // - snake_case mixed parts -> file_data & invalid bare video_metadata stripped, parts omitted, note in response.compaction_note
+            // - camelCase inlineData + fileData -> parts omitted + note in response.result
+            // - top-level model inlineData/inline_data -> replaced with {"text": "[image omitted by compaction]"}
+            if mode_label == "abridge-band"
+                && profile.as_ref().is_none_or(|p| {
+                    p.reasoning_policy != ReasoningPolicy::StripThinkingAndToolTraces
+                })
+            {
+                let out_contents = encoded["request"]["contents"].as_array().unwrap();
+
+                let snake_inline_fr = out_contents
+                    .iter()
+                    .find_map(|m| {
+                        m.get("parts")?.as_array()?.iter().find_map(|p| {
+                            let fr = p.get("function_response")?;
+                            (fr.get("id")?.as_str()? == "call-snake-inline").then_some(fr)
+                        })
+                    })
+                    .expect("expected abridged call-snake-inline function_response");
+                assert!(snake_inline_fr.get("parts").is_none());
+                assert!(
+                    snake_inline_fr["response"]["output"]
+                        .as_str()
+                        .unwrap()
+                        .contains("[image omitted by compaction]")
+                );
+
+                let snake_mixed_fr = out_contents
+                    .iter()
+                    .find_map(|m| {
+                        m.get("parts")?.as_array()?.iter().find_map(|p| {
+                            let fr = p.get("function_response")?;
+                            (fr.get("id")?.as_str()? == "call-snake-mixed").then_some(fr)
+                        })
+                    })
+                    .expect("expected abridged call-snake-mixed function_response");
+                assert!(
+                    snake_mixed_fr.get("parts").is_none(),
+                    "invalid bare video_metadata in function_response.parts must be stripped and empty parts omitted: {snake_mixed_fr}"
+                );
+                assert!(
+                    snake_mixed_fr["response"]["compaction_note"]
+                        .as_str()
+                        .unwrap()
+                        .contains("[media omitted by compaction: video/mp4]")
+                );
+
+                let camel_fr = out_contents
+                    .iter()
+                    .find_map(|m| {
+                        m.get("parts")?.as_array()?.iter().find_map(|p| {
+                            let fr = p.get("functionResponse")?;
+                            (fr.get("id")?.as_str()? == "call-camel-media").then_some(fr)
+                        })
+                    })
+                    .expect("expected abridged call-camel-media functionResponse");
+                assert!(camel_fr.get("parts").is_none());
+                assert!(
+                    camel_fr["response"]["result"]
+                        .as_str()
+                        .unwrap()
+                        .contains("[2 media parts omitted by compaction]")
+                );
+
+                let top_level_model_replaced = out_contents.iter().any(|m| {
+                    m.get("role").and_then(Value::as_str) == Some("model")
+                        && m.get("parts").and_then(Value::as_array).is_some_and(|ps| {
+                            ps.len() == 3
+                                && ps[0]
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|t| t.contains("Rendered diagnostic charts"))
+                                && ps[1..].iter().all(|p| {
+                                    p.get("text").and_then(Value::as_str)
+                                        == Some("[image omitted by compaction]")
+                                        && p.get("inlineData").is_none()
+                                        && p.get("inline_data").is_none()
+                                })
+                        })
+                });
+                assert!(
+                    top_level_model_replaced,
+                    "top-level model inlineData/inline_data must still be replaced with text parts under {label}"
+                );
+            }
+        }
+    }
+
+    // Also verify DeterministicOverflowFallback directly under tight budget pressure.
+    let envelope = cloud_code_envelope(
+        "sess-overflow-fallback",
+        build_multimodal_function_response_contents(),
+    );
+    let adapter = GeminiAdapter;
+    let decoded = adapter.decode_payload(envelope).expect("decode gemini");
+    struct AlwaysFailStrategy;
+    impl agent_compaction::engine::CompactionStrategy for AlwaysFailStrategy {
+        fn compact(
+            &self,
+            _plan: &agent_compaction::engine::CompactionPlan<'_>,
+        ) -> Result<
+            agent_compaction::engine::StrategyOutput,
+            agent_compaction::engine::CompactionError,
+        > {
+            Err(agent_compaction::engine::CompactionError::StrategyFailed(
+                "force overflow fallback".to_owned(),
+            ))
+        }
+    }
+    let engine = CompactionEngine::new(
+        HookRunner::from_config(&HookDiscoveryConfig::disabled()),
+        Box::new(GeminiAdapter),
+        Box::new(AlwaysFailStrategy),
+        Some(Box::new(DeterministicOverflowFallback)),
+    );
+    let res = engine.compact(CompactionRequest {
+        compaction_id: None,
+        session_id: "sess-overflow-fallback".to_owned(),
+        thread_id: None,
+        parent_thread_id: None,
+        run_id: None,
+        project: None,
+        provider: ProviderKind::Gemini,
+        model: "gemini-4-neon".to_owned(),
+        trigger: CompactionTrigger::Overflow,
+        tokens_before: None,
+        target_tokens: 2_500,
+        cwd: None,
+        transcript_path: None,
+        issue_ids: Vec::new(),
+        active_skills: Vec::new(),
+        rehydrate_budget_tokens: None,
+        profile: None,
+        pinned_context: Vec::new(),
+        messages: decoded.messages,
+    });
+    let encoded = adapter
+        .encode_payload(decoded.envelope, res.messages)
+        .expect("encode gemini");
+    validate_gemini_function_response_schema(&encoded)
+        .expect("DeterministicOverflowFallback must preserve Gemini FunctionResponsePart schema");
+
+    // Also verify default HeuristicScorer under budget pressure.
+    let envelope2 = cloud_code_envelope(
+        "sess-heuristic-budget",
+        build_multimodal_function_response_contents(),
+    );
+    let decoded2 = adapter.decode_payload(envelope2).expect("decode gemini");
+    let engine2 = CompactionEngine::new(
+        HookRunner::from_config(&HookDiscoveryConfig::disabled()),
+        Box::new(GeminiAdapter),
+        Box::new(SalienceCompactionStrategy::new(
+            Box::new(HeuristicScorer),
+            SalienceConfig {
+                preserve_recent: 1,
+                ..SalienceConfig::default()
+            },
+        )),
+        Some(Box::new(DeterministicOverflowFallback)),
+    );
+    let res2 = engine2.compact(CompactionRequest {
+        compaction_id: None,
+        session_id: "sess-heuristic-budget".to_owned(),
+        thread_id: None,
+        parent_thread_id: None,
+        run_id: None,
+        project: None,
+        provider: ProviderKind::Gemini,
+        model: "gemini-4-neon".to_owned(),
+        trigger: CompactionTrigger::Auto,
+        tokens_before: None,
+        target_tokens: 2_500,
+        cwd: None,
+        transcript_path: None,
+        issue_ids: Vec::new(),
+        active_skills: Vec::new(),
+        rehydrate_budget_tokens: None,
+        profile: None,
+        pinned_context: Vec::new(),
+        messages: decoded2.messages,
+    });
+    let encoded2 = adapter
+        .encode_payload(decoded2.envelope, res2.messages)
+        .expect("encode gemini");
+    validate_gemini_function_response_schema(&encoded2)
+        .expect("HeuristicScorer compaction must preserve Gemini FunctionResponsePart schema");
+}
+
+#[test]
+fn cloud_code_proxy_compacting_multimodal_function_response_passes_strict_gemini_schema() {
+    let sse_ok = "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"All valid.\"}]}}]}}\n\n";
+    let upstream = MockUpstream::start(move |req, stream| {
+        let parsed: Value = serde_json::from_slice(&req.body).expect("valid JSON");
+        if let Err(err) = validate_gemini_function_response_schema(&parsed) {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &json!({
+                    "error": {
+                        "code": 400,
+                        "message": err,
+                        "status": "INVALID_ARGUMENT"
+                    }
+                }),
+            );
+            return;
+        }
+        write_sse_response(stream, sse_ok);
+    });
+
+    let mut cfg = ProxyConfig::new("127.0.0.1:0", upstream.url());
+    cfg.mode = ProxyMode::Proactive;
+    cfg.threshold_tokens = 1_500;
+    cfg.target_tokens = 1_000;
+    cfg.threshold_tokens_explicit = true;
+    cfg.target_tokens_explicit = true;
+    cfg.hook_discovery = HookDiscoveryConfig::disabled();
+    cfg.strategy_factory = Some(Arc::new(|| {
+        Box::new(SalienceCompactionStrategy::new(
+            Box::new(FixedAbridgeScorer(0.35)),
+            SalienceConfig {
+                preserve_recent: 1,
+                ..SalienceConfig::default()
+            },
+        ))
+    }));
+
+    let proxy = ProxyServer::start(cfg).expect("start proxy");
+
+    let req_body = cloud_code_envelope(
+        "agy-fn-resp-media-sess",
+        build_multimodal_function_response_contents(),
+    );
+    let raw_len = serde_json::to_vec(&req_body).unwrap().len();
+    let (status, ct, body) = send_post_json(
+        proxy.local_addr(),
+        "/v1internal:streamGenerateContent?alt=sse",
+        &req_body,
+    );
+    assert_eq!(
+        status,
+        200,
+        "upstream must accept compacted Gemini payload without 400 INVALID_ARGUMENT, got body: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(ct.contains("text/event-stream"));
+    assert_eq!(String::from_utf8_lossy(&body), sse_ok);
+
+    let recorded = upstream.requests();
+    assert_eq!(recorded.len(), 1);
+    assert!(
+        recorded[0].body.len() < raw_len,
+        "expected compacted request body ({}) < original ({raw_len})",
+        recorded[0].body.len()
+    );
+    let forwarded: Value = serde_json::from_slice(&recorded[0].body).unwrap();
+    validate_gemini_function_response_schema(&forwarded).unwrap();
 }

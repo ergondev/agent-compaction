@@ -131,19 +131,42 @@ fn abridge_value_in_place(value: &mut Value, max_chars: usize, is_tool_result: b
     match value {
         Value::Object(map) => {
             // Replace inline base64 media blocks with a concise marker.
-            if matches!(
-                map.get("type").and_then(Value::as_str),
-                Some("image" | "input_image")
-            ) {
-                *value = serde_json::json!({
-                    "type": "text",
-                    "text": "[image omitted by compaction]"
-                });
-                return;
+            if let Some(ty) = map.get("type").and_then(Value::as_str) {
+                match ty {
+                    "image" => {
+                        *value = serde_json::json!({
+                            "type": "text",
+                            "text": "[image omitted by compaction]"
+                        });
+                        return;
+                    }
+                    "input_image" => {
+                        *value = serde_json::json!({
+                            "type": "input_text",
+                            "text": "[image omitted by compaction]"
+                        });
+                        return;
+                    }
+                    "input_file" => {
+                        let note = map
+                            .get("filename")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|name| format!("[file omitted by compaction: {name}]"))
+                            .unwrap_or_else(|| "[file omitted by compaction]".to_owned());
+                        *value = serde_json::json!({
+                            "type": "input_text",
+                            "text": note
+                        });
+                        return;
+                    }
+                    _ => {}
+                }
             }
-            if map.contains_key("inlineData") || map.contains_key("inline_data") {
+            if let Some(note) = classify_gemini_media_part_map(map) {
                 let mut replacement = serde_json::json!({
-                    "text": "[image omitted by compaction]"
+                    "text": note
                 });
                 if let Some(sig) = map.get("thoughtSignature").cloned() {
                     replacement["thoughtSignature"] = sig;
@@ -158,6 +181,7 @@ fn abridge_value_in_place(value: &mut Value, max_chars: usize, is_tool_result: b
             let block_is_tool_result = is_tool_result
                 || map.get("type").and_then(Value::as_str) == Some("tool_result")
                 || map.contains_key("functionResponse")
+                || map.contains_key("function_response")
                 || map
                     .get("type")
                     .and_then(Value::as_str)
@@ -172,10 +196,13 @@ fn abridge_value_in_place(value: &mut Value, max_chars: usize, is_tool_result: b
                             *s = abridge_head_tail(s, max_chars / 2, max_chars / 3);
                         }
                     }
+                    ("functionResponse" | "function_response", nested) => {
+                        abridge_gemini_function_response(nested, max_chars);
+                    }
                     ("content" | "output" | "parts" | "toolResults" | "tool_results", nested) => {
                         abridge_value_in_place(nested, max_chars, block_is_tool_result);
                     }
-                    ("functionResponse" | "response" | "message", nested) => {
+                    ("response" | "message", nested) => {
                         abridge_value_in_place(nested, max_chars, block_is_tool_result);
                     }
                     _ => {}
@@ -188,6 +215,222 @@ fn abridge_value_in_place(value: &mut Value, max_chars: usize, is_tool_result: b
             }
         }
         _ => {}
+    }
+}
+
+fn is_gemini_inline_data_object(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    obj.contains_key("mimeType") || obj.contains_key("mime_type") || obj.contains_key("data")
+}
+
+fn is_gemini_file_data_object(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    obj.contains_key("mimeType")
+        || obj.contains_key("mime_type")
+        || obj.contains_key("fileUri")
+        || obj.contains_key("file_uri")
+        || obj.contains_key("data")
+}
+
+/// Classifies a Gemini `Part` carrying `inlineData`/`inline_data` or `fileData`/`file_data`.
+///
+/// Strictly requires:
+/// 1. No `"type"` key (so OpenAI/Anthropic typed blocks such as `{"type":"input_file","file_data":...}`
+///    are never misclassified as Gemini parts), AND
+/// 2. The `inlineData`/`inline_data`/`fileData`/`file_data` value is a JSON object containing
+///    Gemini media fields (`mimeType`/`mime_type`/`data`/`fileUri`/`file_uri`), so tool response
+///    payloads with arbitrary string/non-media `file_data` fields are left intact.
+fn classify_gemini_media_part_map(map: &serde_json::Map<String, Value>) -> Option<String> {
+    if map.contains_key("type") {
+        return None;
+    }
+
+    if let Some(inline) = map
+        .get("inlineData")
+        .or_else(|| map.get("inline_data"))
+        .filter(|v| is_gemini_inline_data_object(v))
+    {
+        let mime = inline
+            .get("mimeType")
+            .or_else(|| inline.get("mime_type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return Some(match mime {
+            Some(m) if !m.to_ascii_lowercase().starts_with("image/") => {
+                format!("[media omitted by compaction: {m}]")
+            }
+            _ => "[image omitted by compaction]".to_owned(),
+        });
+    }
+
+    if let Some(file_data) = map
+        .get("fileData")
+        .or_else(|| map.get("file_data"))
+        .filter(|v| is_gemini_file_data_object(v))
+    {
+        let mime = file_data
+            .get("mimeType")
+            .or_else(|| file_data.get("mime_type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return Some(match mime {
+            Some(m) => format!("[media omitted by compaction: {m}]"),
+            None => "[media omitted by compaction]".to_owned(),
+        });
+    }
+
+    None
+}
+
+/// Inspects a single Gemini `FunctionResponsePart` entry and returns `Some(label)` when it is a
+/// multimodal entry (`inlineData` / `inline_data` / `fileData` / `file_data` / image block) that
+/// should be pruned during compaction.
+fn classify_gemini_function_response_media_part(part: &Value) -> Option<String> {
+    let map = part.as_object()?;
+    if let Some(note) = classify_gemini_media_part_map(map) {
+        return Some(note);
+    }
+    if matches!(
+        map.get("type").and_then(Value::as_str),
+        Some("image" | "input_image")
+    ) {
+        return Some("[image omitted by compaction]".to_owned());
+    }
+    None
+}
+
+/// Abridges a Gemini `functionResponse` / `function_response` object in place while strictly
+/// preserving the Gemini API schema:
+/// - `FunctionResponse.parts[]` (`FunctionResponsePart`) ONLY allows `inlineData`/`inline_data`
+///   and `fileData`/`file_data` — NEVER `{"text": "..."}` or bare non-media entries. Multimodal
+///   entries pruned from `parts[]` are removed outright, any already-damaged non-media entries
+///   (such as `{"text": "..."}` from older compacted transcripts) are stripped and their non-empty
+///   text migrated into `response`, and the `parts` key is omitted if the array becomes empty.
+/// - `FunctionResponse.response` MUST remain a JSON object (`google.protobuf.Struct`). Any
+///   compaction placeholder note for removed multimodal parts is recorded inside `response`.
+fn abridge_gemini_function_response(fr: &mut Value, max_chars: usize) {
+    let Some(fr_obj) = fr.as_object_mut() else {
+        return;
+    };
+
+    // 1. Prune multimodal entries and repair any already-damaged entries (e.g. `{"text": ...}` or
+    //    objects lacking `inlineData`/`inline_data`/`fileData`/`file_data`) from `parts[]`.
+    let mut omitted_labels: Vec<String> = Vec::new();
+    let mut migrated_texts: Vec<String> = Vec::new();
+    let mut remove_empty_parts = false;
+    if let Some(Value::Array(parts)) = fr_obj.get_mut("parts") {
+        for part in std::mem::take(parts) {
+            if let Some(label) = classify_gemini_function_response_media_part(&part) {
+                omitted_labels.push(label);
+            } else if let Some(text) = part
+                .as_object()
+                .and_then(|m| m.get("text"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                migrated_texts.push(text.to_owned());
+            }
+            // Any other entry lacking `inlineData`/`inline_data`/`fileData`/`file_data` is invalid
+            // in Gemini `FunctionResponsePart` and is stripped.
+        }
+        remove_empty_parts = true;
+    }
+    if remove_empty_parts {
+        fr_obj.remove("parts");
+    }
+
+    // 2. Abridge existing `response` content while preserving the protobuf `Struct` (JSON object) invariant.
+    if let Some(resp) = fr_obj.get_mut("response") {
+        match resp {
+            Value::Object(_) => {
+                abridge_value_in_place(resp, max_chars, true);
+                if !resp.is_object() {
+                    let prev = std::mem::replace(resp, Value::Null);
+                    *resp = serde_json::json!({ "value": prev });
+                }
+            }
+            Value::String(s) => {
+                let truncated = truncate_tool_result_preserving_failures(s, max_chars);
+                *resp = serde_json::json!({ "output": truncated });
+            }
+            Value::Null => {
+                *resp = Value::Object(serde_json::Map::new());
+            }
+            other => {
+                let prev = std::mem::replace(other, Value::Null);
+                *other = serde_json::json!({ "value": prev });
+            }
+        }
+    }
+
+    // 3. Migrate any recovered text notes from damaged `parts[]` into `response`.
+    for text in migrated_texts {
+        record_note_in_gemini_response_object(fr_obj, &text);
+    }
+
+    // 4. Record a compaction placeholder note inside `response` when multimodal parts were removed.
+    if !omitted_labels.is_empty() {
+        let note = if omitted_labels.len() == 1 {
+            omitted_labels.into_iter().next().unwrap()
+        } else {
+            format!(
+                "[{} media parts omitted by compaction]",
+                omitted_labels.len()
+            )
+        };
+        record_note_in_gemini_response_object(fr_obj, &note);
+    }
+}
+
+fn record_note_in_gemini_response_object(fr_obj: &mut serde_json::Map<String, Value>, note: &str) {
+    let resp_entry = fr_obj
+        .entry("response".to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !resp_entry.is_object() {
+        let prev = std::mem::replace(resp_entry, Value::Null);
+        *resp_entry = match prev {
+            Value::Null => Value::Object(serde_json::Map::new()),
+            Value::String(s) => serde_json::json!({ "output": s }),
+            other => serde_json::json!({ "value": other }),
+        };
+    }
+
+    let Some(resp_map) = resp_entry.as_object_mut() else {
+        return;
+    };
+
+    for field in ["output", "result", "content", "text", "message"] {
+        if let Some(Value::String(existing)) = resp_map.get_mut(field) {
+            if !existing.contains(note) {
+                if existing.trim().is_empty() {
+                    *existing = note.to_owned();
+                } else {
+                    existing.push('\n');
+                    existing.push_str(note);
+                }
+            }
+            return;
+        }
+    }
+
+    if let Some(Value::String(existing)) = resp_map.get_mut("compaction_note") {
+        if !existing.contains(note) {
+            if existing.trim().is_empty() {
+                *existing = note.to_owned();
+            } else {
+                existing.push('\n');
+                existing.push_str(note);
+            }
+        }
+    } else {
+        resp_map.insert("compaction_note".to_owned(), Value::String(note.to_owned()));
     }
 }
 
@@ -246,17 +489,26 @@ fn replace_tool_result_body(msg: &Value, marker: &str) -> Value {
             }
             return cloned;
         }
-        // Gemini `parts[].functionResponse`
+        // Gemini `parts[].functionResponse` / `parts[].function_response`
         if let Some(Value::Array(parts)) = obj.get_mut("parts") {
             for part in parts {
-                if let Some(fr) = part
-                    .get_mut("functionResponse")
-                    .and_then(Value::as_object_mut)
-                {
-                    fr.insert(
-                        "response".to_owned(),
-                        serde_json::json!({ "compacted": marker }),
-                    );
+                if let Some(part_obj) = part.as_object_mut() {
+                    let fr_key = if part_obj.contains_key("functionResponse") {
+                        Some("functionResponse")
+                    } else if part_obj.contains_key("function_response") {
+                        Some("function_response")
+                    } else {
+                        None
+                    };
+                    if let Some(key) = fr_key
+                        && let Some(fr) = part_obj.get_mut(key).and_then(Value::as_object_mut)
+                    {
+                        fr.remove("parts");
+                        fr.insert(
+                            "response".to_owned(),
+                            serde_json::json!({ "compacted": marker }),
+                        );
+                    }
                 }
             }
             return cloned;
@@ -475,9 +727,11 @@ pub fn apply_profile_prescore_transform(
             preserved_tool_ids.extend(extract_tool_result_ids_any(msg));
         }
         if message_has_thought_signature(msg)
-            && has_idless_gemini_part(msg, "functionCall")
+            && (has_idless_gemini_part(msg, "functionCall")
+                || has_idless_gemini_part(msg, "function_call"))
             && let Some(next_msg) = messages.get(idx + 1)
-            && has_idless_gemini_part(next_msg, "functionResponse")
+            && (has_idless_gemini_part(next_msg, "functionResponse")
+                || has_idless_gemini_part(next_msg, "function_response"))
         {
             paired_idless_response_indices.insert(idx + 1);
         }
@@ -582,6 +836,7 @@ pub fn apply_profile_prescore_transform(
 
 fn gemini_part_has_error(part: &Value) -> bool {
     part.get("functionResponse")
+        .or_else(|| part.get("function_response"))
         .and_then(|fr| fr.get("response"))
         .and_then(Value::as_object)
         .is_some_and(|resp| {
@@ -613,7 +868,9 @@ fn has_non_tool_user_text(msg: &Value) -> bool {
     if let Some(parts) = msg.get("parts").and_then(Value::as_array)
         && parts.iter().any(|p| {
             p.get("functionCall").is_none()
+                && p.get("function_call").is_none()
                 && p.get("functionResponse").is_none()
+                && p.get("function_response").is_none()
                 && !is_thinking_block(p)
                 && p.get("text")
                     .and_then(Value::as_str)
@@ -643,7 +900,12 @@ fn tool_block_references_any_id(block: &Value, ids: &HashSet<String>) -> bool {
             return true;
         }
     }
-    for nested_key in ["functionCall", "functionResponse"] {
+    for nested_key in [
+        "functionCall",
+        "function_call",
+        "functionResponse",
+        "function_response",
+    ] {
         if let Some(id) = block
             .get(nested_key)
             .and_then(|v| v.get("id"))
@@ -827,7 +1089,11 @@ fn strip_inline_tool_trace_blocks(msg: &mut Value, preserved_tool_ids: &HashSet<
                 if has_thought_signature(p) {
                     return true;
                 }
-                if p.get("functionCall").is_none() && p.get("functionResponse").is_none() {
+                if p.get("functionCall").is_none()
+                    && p.get("function_call").is_none()
+                    && p.get("functionResponse").is_none()
+                    && p.get("function_response").is_none()
+                {
                     return true;
                 }
                 gemini_part_has_error(p) || tool_block_references_any_id(p, preserved_tool_ids)
@@ -1151,5 +1417,378 @@ mod tests {
         let folded = fold_short_narration(messages, &BTreeSet::new(), 1, 200);
         let encoded = serde_json::to_string(&folded).unwrap();
         assert!(encoded.contains("sig-keep-narration"));
+    }
+
+    fn assert_no_text_in_function_response_parts(value: &Value) {
+        match value {
+            Value::Object(map) => {
+                for key in ["function_response", "functionResponse"] {
+                    if let Some(fr) = map.get(key) {
+                        if let Some(resp) = fr.get("response") {
+                            assert!(
+                                resp.is_object(),
+                                "{key}.response must remain a JSON object (Struct), got: {resp}"
+                            );
+                        }
+                        if let Some(fr_parts) = fr.get("parts") {
+                            let arr = fr_parts.as_array().expect("function_response.parts array");
+                            assert!(
+                                !arr.is_empty(),
+                                "{key}.parts must be omitted when empty, got: {fr}"
+                            );
+                            for entry in arr {
+                                assert!(
+                                    entry.get("text").is_none(),
+                                    "{key}.parts[] must NEVER contain a 'text' key: {fr}"
+                                );
+                            }
+                        }
+                    }
+                }
+                for v in map.values() {
+                    assert_no_text_in_function_response_parts(v);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    assert_no_text_in_function_response_parts(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn abridge_gemini_snake_case_function_response_parts_omits_empty_parts_and_records_note() {
+        let msg = serde_json::json!({
+            "role": "user",
+            "parts": [
+                {
+                    "function_response": {
+                        "id": "call-img-1",
+                        "name": "read_file",
+                        "response": { "output": "Loaded screenshot.png" },
+                        "parts": [
+                            {
+                                "inline_data": {
+                                    "mime_type": "image/png",
+                                    "data": "A".repeat(4096)
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        let abridged = abridge_message(&msg, 300);
+        assert_no_text_in_function_response_parts(&abridged);
+
+        let fr = &abridged["parts"][0]["function_response"];
+        assert!(
+            fr.get("parts").is_none(),
+            "empty function_response.parts must be omitted completely: {fr}"
+        );
+        let resp = fr["response"].as_object().expect("response must be object");
+        let output = resp["output"].as_str().expect("output string");
+        assert!(output.contains("Loaded screenshot.png"));
+        assert!(output.contains("[image omitted by compaction]"));
+    }
+
+    #[test]
+    fn abridge_gemini_snake_case_function_response_file_data_and_mixed_parts() {
+        // Single file_data part -> parts key omitted, note added to response object without string output field.
+        let file_data_msg = serde_json::json!({
+            "role": "user",
+            "parts": [
+                {
+                    "function_response": {
+                        "id": "call-file-1",
+                        "name": "fetch_document",
+                        "response": { "ok": true, "bytes": 1024 },
+                        "parts": [
+                            {
+                                "file_data": {
+                                    "mime_type": "application/pdf",
+                                    "file_uri": "gs://bucket/doc.pdf"
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        });
+        let abridged_file = abridge_message(&file_data_msg, 300);
+        assert_no_text_in_function_response_parts(&abridged_file);
+        let fr = &abridged_file["parts"][0]["function_response"];
+        assert!(fr.get("parts").is_none());
+        assert_eq!(fr["response"]["ok"], serde_json::json!(true));
+        assert_eq!(fr["response"]["bytes"], serde_json::json!(1024));
+        assert_eq!(
+            fr["response"]["compaction_note"],
+            serde_json::json!("[media omitted by compaction: application/pdf]")
+        );
+
+        // Mixed parts containing a media entry and an invalid bare metadata entry (no
+        // inlineData/fileData) -> both stripped so `parts` is omitted and note recorded in response.
+        let mixed_msg = serde_json::json!({
+            "role": "user",
+            "parts": [
+                {
+                    "function_response": {
+                        "id": "call-mixed-1",
+                        "name": "inspect_artifact",
+                        "response": {},
+                        "parts": [
+                            {
+                                "inline_data": {
+                                    "mime_type": "image/jpeg",
+                                    "data": "B".repeat(2048)
+                                }
+                            },
+                            {
+                                "video_metadata": {
+                                    "fps": 1
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        });
+        let abridged_mixed = abridge_message(&mixed_msg, 300);
+        assert_no_text_in_function_response_parts(&abridged_mixed);
+        let fr_mixed = &abridged_mixed["parts"][0]["function_response"];
+        assert!(
+            fr_mixed.get("parts").is_none(),
+            "invalid non-media entries in function_response.parts must be stripped and empty parts omitted: {fr_mixed}"
+        );
+        assert_eq!(
+            fr_mixed["response"]["compaction_note"],
+            serde_json::json!("[image omitted by compaction]")
+        );
+    }
+
+    #[test]
+    fn abridge_gemini_function_response_repairs_already_damaged_text_parts() {
+        let damaged = serde_json::json!({
+            "role": "user",
+            "parts": [
+                {
+                    "function_response": {
+                        "id": "call-damaged-1",
+                        "name": "read_file",
+                        "response": { "output": "Loaded screenshot.png" },
+                        "parts": [
+                            { "text": "[image omitted by compaction]" },
+                            { "text": "legacy note from older transcript" }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        let repaired = abridge_message(&damaged, 300);
+        assert_no_text_in_function_response_parts(&repaired);
+
+        let fr = &repaired["parts"][0]["function_response"];
+        assert!(
+            fr.get("parts").is_none(),
+            "repaired function_response must omit parts: {fr}"
+        );
+        let output = fr["response"]["output"].as_str().expect("output string");
+        assert!(output.contains("Loaded screenshot.png"));
+        assert!(output.contains("[image omitted by compaction]"));
+        assert!(output.contains("legacy note from older transcript"));
+    }
+
+    #[test]
+    fn abridge_tool_response_with_plain_file_data_string_preserves_sibling_fields() {
+        let msg = serde_json::json!({
+            "role": "user",
+            "parts": [
+                {
+                    "function_response": {
+                        "id": "call-plain-fd",
+                        "name": "read_blob",
+                        "response": {
+                            "file_data": "abc",
+                            "path": "p",
+                            "output": "important"
+                        }
+                    }
+                }
+            ]
+        });
+
+        let abridged = abridge_message(&msg, 300);
+        let resp = &abridged["parts"][0]["function_response"]["response"];
+        assert_eq!(resp["file_data"], serde_json::json!("abc"));
+        assert_eq!(resp["path"], serde_json::json!("p"));
+        assert_eq!(resp["output"], serde_json::json!("important"));
+    }
+
+    #[test]
+    fn abridge_openai_responses_function_call_output_preserves_valid_typed_items() {
+        let msg = serde_json::json!({
+            "type": "function_call_output",
+            "call_id": "fc_media_1",
+            "output": [
+                { "type": "input_text", "text": "Attached report and screenshot" },
+                { "type": "input_file", "filename": "r.pdf", "file_data": "JVBERi0xLjQK..." },
+                { "type": "input_image", "image_url": "data:image/png;base64,AAAA" }
+            ]
+        });
+
+        let abridged = abridge_message(&msg, 300);
+        let items = abridged["output"].as_array().expect("output array");
+        assert_eq!(items.len(), 3);
+        for item in items {
+            assert_eq!(
+                item.get("type").and_then(Value::as_str),
+                Some("input_text"),
+                "every OpenAI Responses function_call_output item must retain a valid type: {item}"
+            );
+        }
+        assert_eq!(items[0]["text"], "Attached report and screenshot");
+        assert_eq!(items[1]["text"], "[file omitted by compaction: r.pdf]");
+        assert_eq!(items[2]["text"], "[image omitted by compaction]");
+    }
+
+    #[test]
+    fn abridge_gemini_camel_case_function_response_inline_and_file_data() {
+        let msg = serde_json::json!({
+            "role": "user",
+            "parts": [
+                {
+                    "functionResponse": {
+                        "id": "call-camel-1",
+                        "name": "capture_view",
+                        "response": { "result": "Captured 2 attachments" },
+                        "parts": [
+                            {
+                                "inlineData": {
+                                    "mimeType": "image/png",
+                                    "data": "C".repeat(4096)
+                                }
+                            },
+                            {
+                                "fileData": {
+                                    "mimeType": "video/mp4",
+                                    "fileUri": "https://generativelanguage.googleapis.com/v1beta/files/abc"
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        let abridged = abridge_message(&msg, 300);
+        assert_no_text_in_function_response_parts(&abridged);
+
+        let fr = &abridged["parts"][0]["functionResponse"];
+        assert!(
+            fr.get("parts").is_none(),
+            "empty functionResponse.parts must be omitted: {fr}"
+        );
+        let resp = fr["response"].as_object().expect("response must be object");
+        let result = resp["result"].as_str().expect("result string");
+        assert!(result.contains("Captured 2 attachments"));
+        assert!(result.contains("[2 media parts omitted by compaction]"));
+    }
+
+    #[test]
+    fn abridge_top_level_gemini_parts_inline_data_still_replaces_with_text_part() {
+        let model_msg = serde_json::json!({
+            "role": "model",
+            "parts": [
+                {
+                    "inlineData": {
+                        "mimeType": "image/png",
+                        "data": "D".repeat(4096)
+                    },
+                    "thoughtSignature": "sig-img-1"
+                },
+                {
+                    "inline_data": {
+                        "mime_type": "image/webp",
+                        "data": "E".repeat(4096)
+                    },
+                    "thought_signature": "sig-img-2"
+                }
+            ]
+        });
+
+        let abridged = abridge_message(&model_msg, 300);
+        assert_no_text_in_function_response_parts(&abridged);
+
+        let parts = abridged["parts"].as_array().expect("top-level parts");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["text"], "[image omitted by compaction]");
+        assert_eq!(parts[0]["thoughtSignature"], "sig-img-1");
+        assert!(parts[0].get("inlineData").is_none());
+
+        assert_eq!(parts[1]["text"], "[image omitted by compaction]");
+        assert_eq!(parts[1]["thought_signature"], "sig-img-2");
+        assert!(parts[1].get("inline_data").is_none());
+    }
+
+    #[test]
+    fn degrade_mutating_group_results_strips_function_response_parts_for_both_casings() {
+        let messages = vec![
+            serde_json::json!({
+                "role": "model",
+                "parts": [
+                    {
+                        "function_call": {
+                            "id": "mut-1",
+                            "name": "write_file",
+                            "args": { "path": "screenshot.png" }
+                        }
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "role": "user",
+                "parts": [
+                    {
+                        "function_response": {
+                            "id": "mut-1",
+                            "name": "write_file",
+                            "response": { "output": "wrote screenshot" },
+                            "parts": [
+                                {
+                                    "inline_data": {
+                                        "mime_type": "image/png",
+                                        "data": "F".repeat(4096)
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }),
+        ];
+
+        let degraded = degrade_mutating_group_results(&messages, &[0, 1]);
+        assert_eq!(degraded.len(), 2);
+        assert_no_text_in_function_response_parts(&degraded[1]);
+
+        let fr = &degraded[1]["parts"][0]["function_response"];
+        assert!(
+            fr.get("parts").is_none(),
+            "degraded function_response must omit parts: {fr}"
+        );
+        assert!(
+            fr["response"].is_object(),
+            "degraded function_response.response must remain a JSON object"
+        );
+        assert!(
+            fr["response"]["compacted"]
+                .as_str()
+                .unwrap()
+                .contains("write_file")
+        );
     }
 }

@@ -2559,7 +2559,8 @@ fn collect_content_value<'a>(value: &'a Value, out: &mut Vec<std::borrow::Cow<'a
                             && let Some(name) = map.get("name").and_then(Value::as_str)
                         {
                             out.push(std::borrow::Cow::Owned(format!("[tool_use:{name}]")));
-                        } else if let Some(fc) = map.get("functionCall")
+                        } else if let Some(fc) =
+                            map.get("functionCall").or_else(|| map.get("function_call"))
                             && let Some(name) = fc.get("name").and_then(Value::as_str)
                         {
                             out.push(std::borrow::Cow::Owned(format!("[functionCall:{name}]")));
