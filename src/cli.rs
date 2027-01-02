@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::File;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
@@ -853,17 +853,69 @@ fn run_context(args: ContextArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
     }
 }
 
+/// Maximum byte size accepted by `agent-compaction compact` from `--input` or stdin (`64 MiB`),
+/// matching `DEFAULT_MAX_COMPACT_BYTES` in the compaction proxy.
+pub const MAX_CLI_COMPACT_INPUT_BYTES: u64 = DEFAULT_MAX_COMPACT_BYTES as u64;
+
+/// Maximum byte size accepted by `agent-compaction reload set-state --file` (`4 MiB`).
+pub const MAX_CLI_STATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum byte size accepted from hook stdin by `reload --hook-stdin` and `reload track-stdin` (`4 MiB`).
+pub const MAX_CLI_HOOK_STDIN_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_file_utf8_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<String, String> {
+    let file = File::open(path)
+        .map_err(|e| format!("failed to read {label} '{}': {e}", path.display()))?;
+    if let Ok(meta) = file.metadata()
+        && meta.is_file()
+        && meta.len() > max_bytes
+    {
+        return Err(format!(
+            "{label} '{}' is {} bytes, exceeding maximum allowed size of {} bytes",
+            path.display(),
+            meta.len(),
+            max_bytes
+        ));
+    }
+    let mut raw = Vec::new();
+    let read_len = file
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("failed to read {label} '{}': {e}", path.display()))?;
+    if (read_len as u64) > max_bytes {
+        return Err(format!(
+            "{label} '{}' exceeds maximum allowed size of {} bytes",
+            path.display(),
+            max_bytes
+        ));
+    }
+    String::from_utf8(raw).map_err(|e| {
+        format!(
+            "failed to decode {label} '{}' as UTF-8: {e}",
+            path.display()
+        )
+    })
+}
+
+fn read_stdin_utf8_bounded(max_bytes: u64) -> Result<String, String> {
+    let mut raw = Vec::new();
+    let read_len = io::stdin()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("failed to read stdin: {e}"))?;
+    if (read_len as u64) > max_bytes {
+        return Err(format!(
+            "stdin input exceeds maximum allowed size of {} bytes",
+            max_bytes
+        ));
+    }
+    String::from_utf8(raw).map_err(|e| format!("failed to decode stdin as UTF-8: {e}"))
+}
+
 fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<String, String> {
     let raw_text = match &args.input {
-        Some(path) => fs::read_to_string(path)
-            .map_err(|e| format!("failed to read input '{}': {e}", path.display()))?,
-        None => {
-            let mut buf = String::new();
-            io::stdin()
-                .read_to_string(&mut buf)
-                .map_err(|e| format!("failed to read stdin: {e}"))?;
-            buf
-        }
+        Some(path) => read_file_utf8_bounded(path, MAX_CLI_COMPACT_INPUT_BYTES, "input")?,
+        None => read_stdin_utf8_bounded(MAX_CLI_COMPACT_INPUT_BYTES)?,
     };
 
     let raw_json: Value = match serde_json::from_str(&raw_text) {
@@ -879,6 +931,7 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
             }
         }
     };
+    drop(raw_text);
 
     let adapter = resolve_adapter(args.format, args.provider, &raw_json);
     let detected_format = adapter.format();
@@ -1115,9 +1168,9 @@ fn run_reload(args: ReloadArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<S
             ReloadAction::SetState { json, file } => {
                 let raw = match (json, file) {
                     (Some(inline), _) => inline,
-                    (None, Some(path)) => fs::read_to_string(&path).map_err(|e| {
-                        format!("failed to read state file '{}': {e}", path.display())
-                    })?,
+                    (None, Some(path)) => {
+                        read_file_utf8_bounded(&path, MAX_CLI_STATE_FILE_BYTES, "state file")?
+                    }
                     (None, None) => {
                         return Err("set-state requires either --json or --file".to_owned());
                     }
@@ -1142,10 +1195,9 @@ fn run_reload(args: ReloadArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<S
     // Default emit mode: merge optional hook stdin JSON, persisted session state,
     // legacy --store, and explicit --skill flags.
     let stdin_json: Option<Value> = if args.hook_stdin {
-        let mut buf = String::new();
-        if io::stdin().read_to_string(&mut buf).is_err() {
+        let Ok(buf) = read_stdin_utf8_bounded(MAX_CLI_HOOK_STDIN_BYTES) else {
             return Ok(empty_reload_output(args.format));
-        }
+        };
         let trimmed = buf.trim();
         if trimmed.is_empty() {
             None
@@ -1244,10 +1296,9 @@ fn run_reload_track_stdin(
     cli_session_id: &str,
     format: TrackStdinFormat,
 ) -> String {
-    let mut buf = String::new();
-    if io::stdin().read_to_string(&mut buf).is_err() {
+    let Ok(buf) = read_stdin_utf8_bounded(MAX_CLI_HOOK_STDIN_BYTES) else {
         return empty_track_stdin_output(format);
-    }
+    };
     let trimmed = buf.trim();
     if trimmed.is_empty() {
         return empty_track_stdin_output(format);
@@ -1726,5 +1777,18 @@ mod tests {
             }
             _ => panic!("expected pre-compact subcommand"),
         }
+    }
+
+    #[test]
+    fn read_file_utf8_bounded_rejects_oversized_files_without_reading_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized.json");
+        std::fs::write(&path, "a".repeat(256)).unwrap();
+
+        let ok = read_file_utf8_bounded(&path, 256, "input").unwrap();
+        assert_eq!(ok.len(), 256);
+
+        let err = read_file_utf8_bounded(&path, 255, "input").unwrap_err();
+        assert!(err.contains("exceeding maximum allowed size of 255 bytes"));
     }
 }

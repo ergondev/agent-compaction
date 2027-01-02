@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
@@ -16,6 +16,8 @@ use super::schema::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const MAX_HOOK_STDOUT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_HOOK_STDERR_BYTES: u64 = 1024 * 1024;
 
 /// Execution status for a single hook invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,15 +187,35 @@ impl HookRunner {
 
     /// Runs all `PreCompact` hooks in lexicographical order with fail-open semantics.
     pub fn run_pre_compact(&self, input: &PreCompactInput) -> PreCompactReport {
+        let payload = match serde_json::to_vec(input) {
+            Ok(bytes) => Arc::new(bytes),
+            Err(_) => return PreCompactReport::default(),
+        };
+        self.run_pre_compact_serialized(input.trigger, payload)
+    }
+
+    /// Runs all `PreCompact` hooks while dropping the owned `PreCompactInput` immediately after
+    /// JSON serialization so the input AST and serialized stdin payload are not held alive
+    /// simultaneously during subprocess execution.
+    pub(crate) fn run_pre_compact_owned(&self, input: PreCompactInput) -> PreCompactReport {
+        let trigger = input.trigger;
+        let payload = match serde_json::to_vec(&input) {
+            Ok(bytes) => Arc::new(bytes),
+            Err(_) => return PreCompactReport::default(),
+        };
+        drop(input);
+        self.run_pre_compact_serialized(trigger, payload)
+    }
+
+    fn run_pre_compact_serialized(
+        &self,
+        trigger: CompactionTrigger,
+        payload: Arc<Vec<u8>>,
+    ) -> PreCompactReport {
         let mut report = PreCompactReport::default();
         let mut protected_idx_set = BTreeSet::new();
         let mut seen_tool_ids = HashSet::new();
         let mut seen_pinned_skills = HashSet::new();
-
-        let payload = match serde_json::to_vec(input) {
-            Ok(bytes) => bytes,
-            Err(_) => return report,
-        };
 
         for hook in &self.hooks.pre_compact {
             let (status, stdout_opt, duration_ms) = run_hook_process(hook, &payload);
@@ -207,7 +229,7 @@ impl HookRunner {
                     match serde_json::from_str::<PreCompactOutput>(trimmed) {
                         Ok(output) => {
                             if output.decision == Some(HookDecision::Defer) {
-                                if input.trigger == CompactionTrigger::Overflow {
+                                if trigger == CompactionTrigger::Overflow {
                                     report.defer_ignored_on_overflow = true;
                                 } else {
                                     report.deferred = true;
@@ -272,7 +294,7 @@ impl HookRunner {
         let mut seen_pins = HashSet::new();
 
         let payload = match serde_json::to_vec(input) {
-            Ok(bytes) => bytes,
+            Ok(bytes) => Arc::new(bytes),
             Err(_) => return report,
         };
 
@@ -365,7 +387,7 @@ impl HookRunner {
                 .unwrap_or_default();
 
             let payload = match serde_json::to_vec(&hook_input) {
-                Ok(bytes) => bytes,
+                Ok(bytes) => Arc::new(bytes),
                 Err(_) => continue,
             };
 
@@ -496,7 +518,7 @@ fn spawn_hook_with_retry(
 
 fn run_hook_process(
     hook: &HookDefinition,
-    stdin_payload: &[u8],
+    stdin_payload: &Arc<Vec<u8>>,
 ) -> (HookStatus, Option<String>, u64) {
     let start = Instant::now();
     let timeout = Duration::from_millis(hook.timeout_ms.max(1));
@@ -515,7 +537,7 @@ fn run_hook_process(
     };
 
     if let Some(mut stdin) = child.stdin.take() {
-        let payload = stdin_payload.to_vec();
+        let payload = Arc::clone(stdin_payload);
         thread::spawn(move || {
             let _ = stdin.write_all(&payload);
             let _ = stdin.flush();
@@ -525,7 +547,13 @@ fn run_hook_process(
     let stdout_handle = child.stdout.take().map(|mut stdout| {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
+            let _ = stdout
+                .by_ref()
+                .take(MAX_HOOK_STDOUT_BYTES)
+                .read_to_end(&mut buf);
+            // Drain any remaining bytes so the child never hits SIGPIPE/EPIPE while keeping
+            // retained memory strictly bounded to MAX_HOOK_STDOUT_BYTES.
+            let _ = io::copy(&mut stdout, &mut io::sink());
             String::from_utf8_lossy(&buf).into_owned()
         })
     });
@@ -533,7 +561,13 @@ fn run_hook_process(
     let stderr_handle = child.stderr.take().map(|mut stderr| {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf);
+            let _ = stderr
+                .by_ref()
+                .take(MAX_HOOK_STDERR_BYTES)
+                .read_to_end(&mut buf);
+            // Drain any remaining bytes so noisy hooks writing >1 MiB to stderr never receive
+            // SIGPIPE/EPIPE before printing valid JSON to stdout.
+            let _ = io::copy(&mut stderr, &mut io::sink());
             String::from_utf8_lossy(&buf).into_owned()
         })
     });

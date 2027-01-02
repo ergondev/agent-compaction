@@ -1,14 +1,17 @@
 //! Linear-time secret redaction applied unconditionally before outbound HTTP scorer POSTs.
 
+use std::fmt;
+use std::io::{self, Cursor};
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
-use serde_json::{Map, Value};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value};
 
 use super::{ScoreCandidate, ScoreRequest};
 
 static PEM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)-----BEGIN [A-Z ]+-----.*?(?:-----END [A-Z ]+-----|$)")
+    Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|$)")
         .expect("valid PEM redaction regex")
 });
 
@@ -496,6 +499,931 @@ fn is_secret_cli_flag(arg: &str) -> bool {
 const MAX_JSON_REDACT_DEPTH: usize = 4;
 const MAX_FAILED_JSON_ATTEMPTS: usize = 256;
 const MAX_FAILED_JSON_PARSE_BYTES: usize = 128 * 1024;
+/// Maximum serialized output bytes produced by streaming JSON redaction before failing closed.
+const MAX_REDACT_JSON_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of JSON containers (objects + arrays) visited during streaming JSON redaction.
+/// Streaming writes redacted JSON directly without building a `serde_json::Value` AST, so normal
+/// ~150 KiB tool results with thousands of rows use O(output) heap (~150 KiB) while huge dense
+/// adversarial payloads (`{"a":[{"":0},...]}`) still abort promptly and fail closed.
+const MAX_REDACT_JSON_CONTAINERS: usize = 32_768;
+const REDACT_BUDGET_EXCEEDED_ERR: &str = "redact json stream budget exceeded";
+
+struct StreamingRedactState {
+    out: String,
+    depth: usize,
+    containers: usize,
+    max_containers: usize,
+    max_output_bytes: usize,
+}
+
+impl StreamingRedactState {
+    fn new(depth: usize, initial_cap: usize) -> Self {
+        Self {
+            out: String::with_capacity(initial_cap.min(MAX_REDACT_JSON_OUTPUT_BYTES)),
+            depth,
+            containers: 0,
+            max_containers: MAX_REDACT_JSON_CONTAINERS,
+            max_output_bytes: MAX_REDACT_JSON_OUTPUT_BYTES,
+        }
+    }
+
+    #[inline]
+    fn charge_container(&mut self) -> Result<(), &'static str> {
+        self.containers = self.containers.saturating_add(1);
+        if self.containers > self.max_containers {
+            return Err(REDACT_BUDGET_EXCEEDED_ERR);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn ensure_additional(&self, extra: usize) -> Result<(), &'static str> {
+        if self.out.len().saturating_add(extra) > self.max_output_bytes {
+            return Err(REDACT_BUDGET_EXCEEDED_ERR);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) -> Result<(), &'static str> {
+        self.ensure_additional(s.len())?;
+        self.out.push_str(s);
+        Ok(())
+    }
+
+    #[inline]
+    fn push_char(&mut self, c: char) -> Result<(), &'static str> {
+        self.ensure_additional(c.len_utf8())?;
+        self.out.push(c);
+        Ok(())
+    }
+
+    fn push_json_string(&mut self, s: &str) -> Result<(), &'static str> {
+        struct BoundedWriter<'a> {
+            state: &'a mut StreamingRedactState,
+        }
+
+        impl io::Write for BoundedWriter<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.state.out.len().saturating_add(buf.len()) > self.state.max_output_bytes {
+                    return Err(io::Error::other(REDACT_BUDGET_EXCEEDED_ERR));
+                }
+                // `serde_json::to_writer` always emits valid UTF-8 for `&str`.
+                let chunk = std::str::from_utf8(buf)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                self.state.out.push_str(chunk);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        serde_json::to_writer(BoundedWriter { state: self }, s)
+            .map_err(|_| REDACT_BUDGET_EXCEEDED_ERR)
+    }
+
+    fn push_f64(&mut self, v: f64) -> Result<(), &'static str> {
+        match Number::from_f64(v) {
+            Some(num) => self.push_str(&num.to_string()),
+            None => self.push_str("null"),
+        }
+    }
+}
+
+/// Skips any JSON value while still counting containers against `StreamingRedactState`,
+/// returning `true` if the value was JSON `null` and `false` otherwise.
+struct BudgetedSkipValueSeed<'a> {
+    state: &'a mut StreamingRedactState,
+}
+
+impl<'de> DeserializeSeed<'de> for BudgetedSkipValueSeed<'_> {
+    type Value = bool;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for BudgetedSkipValueSeed<'_> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value to skip within container budget")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(true)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(true)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        self.deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        self.state.charge_container().map_err(de::Error::custom)?;
+        while seq
+            .next_element_seed(BudgetedSkipValueSeed { state: self.state })?
+            .is_some()
+        {}
+        Ok(false)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        self.state.charge_container().map_err(de::Error::custom)?;
+        while map.next_key::<de::IgnoredAny>()?.is_some() {
+            map.next_value_seed(BudgetedSkipValueSeed { state: self.state })?;
+        }
+        Ok(false)
+    }
+}
+
+/// Validates a top-level JSON value within container budget without writing output, returning
+/// `true` if the root value is an object or array.
+struct BudgetedValidateContainerSeed<'a> {
+    state: &'a mut StreamingRedactState,
+}
+
+impl<'de> DeserializeSeed<'de> for BudgetedValidateContainerSeed<'_> {
+    type Value = bool;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for BudgetedValidateContainerSeed<'_> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON container within budget")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        self.deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        self.state.charge_container().map_err(de::Error::custom)?;
+        while seq
+            .next_element_seed(BudgetedSkipValueSeed { state: self.state })?
+            .is_some()
+        {}
+        Ok(true)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        self.state.charge_container().map_err(de::Error::custom)?;
+        while map.next_key::<de::IgnoredAny>()?.is_some() {
+            map.next_value_seed(BudgetedSkipValueSeed { state: self.state })?;
+        }
+        Ok(true)
+    }
+}
+
+/// Skips any JSON value while counting containers against `StreamingRedactState`, returning
+/// `(is_null, is_sensitive_env_name)` where `is_sensitive_env_name` is true only when
+/// `inspect_env_name` is enabled and the top-level value is a JSON string matching
+/// [`is_sensitive_json_key`].
+struct InspectOrSkipValueSeed<'a> {
+    state: &'a mut StreamingRedactState,
+    inspect_env_name: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for InspectOrSkipValueSeed<'_> {
+    type Value = (bool, bool);
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for InspectOrSkipValueSeed<'_> {
+    type Value = (bool, bool);
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value to redact within container budget")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok((false, false))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok((false, false))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok((false, false))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok((false, false))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok((false, self.inspect_env_name && is_sensitive_json_key(v)))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok((false, self.inspect_env_name && is_sensitive_json_key(&v)))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok((true, false))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok((true, false))
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        self.deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        self.state.charge_container().map_err(de::Error::custom)?;
+        while seq
+            .next_element_seed(BudgetedSkipValueSeed { state: self.state })?
+            .is_some()
+        {}
+        Ok((false, false))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        self.state.charge_container().map_err(de::Error::custom)?;
+        while map.next_key::<de::IgnoredAny>()?.is_some() {
+            map.next_value_seed(BudgetedSkipValueSeed { state: self.state })?;
+        }
+        Ok((false, false))
+    }
+}
+
+/// Redacts a JSON value whose key is known to be sensitive: preserves `null` and replaces any
+/// non-null value with `"[REDACTED]"` without allocating an AST. When `inspect_env_name` is
+/// `true` (e.g. for `"key"` in `{"key": "DB_PASSWORD", "value": "..."}`), returns whether the
+/// original string value matched [`is_sensitive_json_key`] so sibling `"value"` fields are
+/// redacted too.
+struct RedactNonNullSeed<'a> {
+    state: &'a mut StreamingRedactState,
+    inspect_env_name: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for RedactNonNullSeed<'_> {
+    type Value = bool;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        let (is_null, is_sensitive_env_name) = (InspectOrSkipValueSeed {
+            state: self.state,
+            inspect_env_name: self.inspect_env_name,
+        })
+        .deserialize(deserializer)?;
+        if is_null {
+            self.state.push_str("null").map_err(de::Error::custom)?;
+        } else {
+            self.state
+                .push_str("\"[REDACTED]\"")
+                .map_err(de::Error::custom)?;
+        }
+        Ok(is_sensitive_env_name)
+    }
+}
+
+/// Redacts a JSON value under a `*tokens` key: preserves `null` and numeric counts, and replaces
+/// strings/booleans/arrays/objects with `"[REDACTED]"`.
+struct RedactTokensKeySeed<'a> {
+    state: &'a mut StreamingRedactState,
+}
+
+impl<'de> DeserializeSeed<'de> for RedactTokensKeySeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RedactTokensKeySeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value for a tokens-suffixed key")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.state.push_str("\"[REDACTED]\"").map_err(E::custom)
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.state.push_str(&v.to_string()).map_err(E::custom)
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.state.push_str(&v.to_string()).map_err(E::custom)
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.state.push_f64(v).map_err(E::custom)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.state.push_str("\"[REDACTED]\"").map_err(E::custom)
+    }
+
+    fn visit_string<E>(self, _: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.state.push_str("\"[REDACTED]\"").map_err(E::custom)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.state.push_str("null").map_err(E::custom)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.state.push_str("null").map_err(E::custom)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        self.deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        self.state.charge_container().map_err(de::Error::custom)?;
+        while seq
+            .next_element_seed(BudgetedSkipValueSeed { state: self.state })?
+            .is_some()
+        {}
+        self.state
+            .push_str("\"[REDACTED]\"")
+            .map_err(de::Error::custom)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        self.state.charge_container().map_err(de::Error::custom)?;
+        while map.next_key::<de::IgnoredAny>()?.is_some() {
+            map.next_value_seed(BudgetedSkipValueSeed { state: self.state })?;
+        }
+        self.state
+            .push_str("\"[REDACTED]\"")
+            .map_err(de::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StreamedValueMeta {
+    is_container: bool,
+    is_null: bool,
+    is_sensitive_env_name: bool,
+    is_secret_flag_arg: bool,
+}
+
+/// Streams a JSON value directly into `state.out` with full key, env-var, CLI-argv, and nested
+/// string redaction in O(output + nesting_depth) memory.
+struct StreamingJsonValueSeed<'a> {
+    state: &'a mut StreamingRedactState,
+    need_leading_comma: bool,
+    redact_if_string: bool,
+}
+
+impl<'a> StreamingJsonValueSeed<'a> {
+    fn normal(state: &'a mut StreamingRedactState) -> Self {
+        Self {
+            state,
+            need_leading_comma: false,
+            redact_if_string: false,
+        }
+    }
+
+    #[inline]
+    fn write_comma_if_needed<E: de::Error>(&mut self) -> Result<(), E> {
+        if self.need_leading_comma {
+            self.state.push_char(',').map_err(E::custom)?;
+            self.need_leading_comma = false;
+        }
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for StreamingJsonValueSeed<'_> {
+    type Value = StreamedValueMeta;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StreamingJsonValueSeed<'_> {
+    type Value = StreamedValueMeta;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value for streaming redaction")
+    }
+
+    fn visit_bool<E>(mut self, v: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.write_comma_if_needed()?;
+        self.state
+            .push_str(if v { "true" } else { "false" })
+            .map_err(E::custom)?;
+        Ok(StreamedValueMeta {
+            is_container: false,
+            is_null: false,
+            is_sensitive_env_name: false,
+            is_secret_flag_arg: false,
+        })
+    }
+
+    fn visit_i64<E>(mut self, v: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.write_comma_if_needed()?;
+        self.state.push_str(&v.to_string()).map_err(E::custom)?;
+        Ok(StreamedValueMeta {
+            is_container: false,
+            is_null: false,
+            is_sensitive_env_name: false,
+            is_secret_flag_arg: false,
+        })
+    }
+
+    fn visit_u64<E>(mut self, v: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.write_comma_if_needed()?;
+        self.state.push_str(&v.to_string()).map_err(E::custom)?;
+        Ok(StreamedValueMeta {
+            is_container: false,
+            is_null: false,
+            is_sensitive_env_name: false,
+            is_secret_flag_arg: false,
+        })
+    }
+
+    fn visit_f64<E>(mut self, v: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.write_comma_if_needed()?;
+        self.state.push_f64(v).map_err(E::custom)?;
+        Ok(StreamedValueMeta {
+            is_container: false,
+            is_null: false,
+            is_sensitive_env_name: false,
+            is_secret_flag_arg: false,
+        })
+    }
+
+    fn visit_str<E>(mut self, v: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.write_comma_if_needed()?;
+        if self.redact_if_string {
+            self.state.push_str("\"[REDACTED]\"").map_err(E::custom)?;
+            return Ok(StreamedValueMeta {
+                is_container: false,
+                is_null: false,
+                is_sensitive_env_name: false,
+                is_secret_flag_arg: false,
+            });
+        }
+        let is_sensitive_env_name = is_sensitive_json_key(v);
+        let is_secret_flag_arg = is_secret_cli_flag(v);
+        let redacted = redact_secrets_with_depth(v, self.state.depth);
+        self.state.push_json_string(&redacted).map_err(E::custom)?;
+        Ok(StreamedValueMeta {
+            is_container: false,
+            is_null: false,
+            is_sensitive_env_name,
+            is_secret_flag_arg,
+        })
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.visit_str(&v)
+    }
+
+    fn visit_none<E>(mut self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.write_comma_if_needed()?;
+        self.state.push_str("null").map_err(E::custom)?;
+        Ok(StreamedValueMeta {
+            is_container: false,
+            is_null: true,
+            is_sensitive_env_name: false,
+            is_secret_flag_arg: false,
+        })
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.visit_none()
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        self.deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(mut self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        self.write_comma_if_needed()?;
+        self.state.charge_container().map_err(de::Error::custom)?;
+        self.state.push_char('[').map_err(de::Error::custom)?;
+        let mut first = true;
+        let mut redact_next_string = false;
+        while let Some(meta) = seq.next_element_seed(StreamingJsonValueSeed {
+            state: self.state,
+            need_leading_comma: !first,
+            redact_if_string: redact_next_string,
+        })? {
+            first = false;
+            redact_next_string = meta.is_secret_flag_arg;
+        }
+        self.state.push_char(']').map_err(de::Error::custom)?;
+        Ok(StreamedValueMeta {
+            is_container: true,
+            is_null: false,
+            is_sensitive_env_name: false,
+            is_secret_flag_arg: false,
+        })
+    }
+
+    fn visit_map<A>(mut self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        self.write_comma_if_needed()?;
+        self.state.charge_container().map_err(de::Error::custom)?;
+        self.state.push_char('{').map_err(de::Error::custom)?;
+
+        let mut first = true;
+        let mut sensitive_env_entry = false;
+        let mut deferred_value_spans: Vec<(usize, usize)> = Vec::new();
+
+        while let Some(key) = map.next_key::<String>()? {
+            if !first {
+                self.state.push_char(',').map_err(de::Error::custom)?;
+            }
+            first = false;
+
+            self.state
+                .push_json_string(&key)
+                .map_err(de::Error::custom)?;
+            self.state.push_char(':').map_err(de::Error::custom)?;
+
+            let compact = compact_json_key(&key);
+            let is_excluded = is_excluded_compact_json_key(&compact);
+            let always_sensitive =
+                !is_excluded && is_always_sensitive_compact_json_key(&compact, &key);
+            let tokens_key = !is_excluded && !always_sensitive && compact.ends_with("tokens");
+            let is_name_or_key =
+                key.eq_ignore_ascii_case("name") || key.eq_ignore_ascii_case("key");
+            let is_value_key = key.eq_ignore_ascii_case("value");
+
+            let triggered_sensitive_env_name = if always_sensitive {
+                map.next_value_seed(RedactNonNullSeed {
+                    state: self.state,
+                    inspect_env_name: is_name_or_key,
+                })?
+            } else if sensitive_env_entry && is_value_key {
+                map.next_value_seed(RedactNonNullSeed {
+                    state: self.state,
+                    inspect_env_name: false,
+                })?;
+                false
+            } else if tokens_key {
+                map.next_value_seed(RedactTokensKeySeed { state: self.state })?;
+                false
+            } else if is_name_or_key {
+                let meta = map.next_value_seed(StreamingJsonValueSeed::normal(self.state))?;
+                meta.is_sensitive_env_name
+            } else if is_value_key {
+                let val_start = self.state.out.len();
+                let meta = map.next_value_seed(StreamingJsonValueSeed::normal(self.state))?;
+                let val_end = self.state.out.len();
+                if !meta.is_null {
+                    deferred_value_spans.push((val_start, val_end));
+                }
+                false
+            } else {
+                map.next_value_seed(StreamingJsonValueSeed::normal(self.state))?;
+                false
+            };
+
+            if triggered_sensitive_env_name && !sensitive_env_entry {
+                sensitive_env_entry = true;
+                if !deferred_value_spans.is_empty() {
+                    const REDACTED_JSON_STR: &str = "\"[REDACTED]\"";
+                    let first_start = deferred_value_spans[0].0;
+                    let mut removed = 0usize;
+                    let mut added = 0usize;
+                    for &(start, end) in &deferred_value_spans {
+                        removed = removed.saturating_add(end - start);
+                        added = added.saturating_add(REDACTED_JSON_STR.len());
+                    }
+                    let new_total_len = self
+                        .state
+                        .out
+                        .len()
+                        .saturating_sub(removed)
+                        .saturating_add(added);
+                    if new_total_len > self.state.max_output_bytes {
+                        return Err(de::Error::custom(REDACT_BUDGET_EXCEEDED_ERR));
+                    }
+                    let mut rebuilt =
+                        String::with_capacity(new_total_len.saturating_sub(first_start));
+                    let mut cursor = first_start;
+                    for (start, end) in deferred_value_spans.drain(..) {
+                        rebuilt.push_str(&self.state.out[cursor..start]);
+                        rebuilt.push_str(REDACTED_JSON_STR);
+                        cursor = end;
+                    }
+                    rebuilt.push_str(&self.state.out[cursor..]);
+                    self.state.out.truncate(first_start);
+                    self.state.out.push_str(&rebuilt);
+                }
+            }
+        }
+
+        self.state.push_char('}').map_err(de::Error::custom)?;
+        Ok(StreamedValueMeta {
+            is_container: true,
+            is_null: false,
+            is_sensitive_env_name: false,
+            is_secret_flag_arg: false,
+        })
+    }
+}
+
+enum StreamedJsonRedact {
+    Redacted(String, usize),
+    NotContainer(usize),
+    OverBudget,
+    SyntaxError(serde_json::Error),
+}
+
+fn stream_redact_json_exact(
+    input: &str,
+    depth: usize,
+    fail_redact_only: bool,
+) -> StreamedJsonRedact {
+    // Phase 1: fast syntax-and-budget-only validation pass without allocating output or
+    // recursively redacting nested strings. Malformed candidates fail immediately in O(n).
+    let mut check_state = StreamingRedactState::new(depth, 0);
+    let mut check_de = serde_json::Deserializer::from_str(input);
+    match (BudgetedValidateContainerSeed {
+        state: &mut check_state,
+    })
+    .deserialize(&mut check_de)
+    {
+        Ok(true) => {
+            if let Err(err) = check_de.end() {
+                return StreamedJsonRedact::SyntaxError(err);
+            }
+            if fail_redact_only {
+                return StreamedJsonRedact::Redacted("[REDACTED]".to_owned(), input.len());
+            }
+        }
+        Ok(false) => {
+            return match check_de.end() {
+                Ok(()) => StreamedJsonRedact::NotContainer(input.len()),
+                Err(err) => StreamedJsonRedact::SyntaxError(err),
+            };
+        }
+        Err(err) => {
+            return if err.to_string().contains(REDACT_BUDGET_EXCEEDED_ERR) {
+                StreamedJsonRedact::OverBudget
+            } else {
+                StreamedJsonRedact::SyntaxError(err)
+            };
+        }
+    }
+
+    // Phase 2: syntax and container budget validated; stream-redact the verified JSON container.
+    let mut state = StreamingRedactState::new(depth, input.len());
+    let mut de = serde_json::Deserializer::from_str(input);
+    match StreamingJsonValueSeed::normal(&mut state).deserialize(&mut de) {
+        Ok(meta) => match de.end() {
+            Ok(()) if meta.is_container => StreamedJsonRedact::Redacted(state.out, input.len()),
+            Ok(()) => StreamedJsonRedact::NotContainer(input.len()),
+            Err(err) => StreamedJsonRedact::SyntaxError(err),
+        },
+        Err(err) => {
+            if err.to_string().contains(REDACT_BUDGET_EXCEEDED_ERR) {
+                StreamedJsonRedact::OverBudget
+            } else {
+                StreamedJsonRedact::SyntaxError(err)
+            }
+        }
+    }
+}
+
+fn stream_redact_json_prefix(
+    slice: &str,
+    depth: usize,
+    fail_redact_only: bool,
+) -> StreamedJsonRedact {
+    // Phase 1: fast syntax-and-budget-only validation pass without allocating output or
+    // recursively redacting nested strings. Malformed candidates fail immediately in O(n).
+    let mut check_state = StreamingRedactState::new(depth, 0);
+    let mut check_cursor = Cursor::new(slice.as_bytes());
+    let mut check_de = serde_json::Deserializer::from_reader(&mut check_cursor);
+    let consumed = match (BudgetedValidateContainerSeed {
+        state: &mut check_state,
+    })
+    .deserialize(&mut check_de)
+    {
+        Ok(true) => {
+            let consumed = check_cursor.position() as usize;
+            if fail_redact_only {
+                return StreamedJsonRedact::Redacted("\"[REDACTED]\"".to_owned(), consumed);
+            }
+            consumed
+        }
+        Ok(false) => {
+            return StreamedJsonRedact::NotContainer(check_cursor.position() as usize);
+        }
+        Err(err) => {
+            return if err.to_string().contains(REDACT_BUDGET_EXCEEDED_ERR) {
+                StreamedJsonRedact::OverBudget
+            } else {
+                StreamedJsonRedact::SyntaxError(err)
+            };
+        }
+    };
+
+    // Phase 2: syntax and container budget validated; stream-redact the verified JSON prefix.
+    let mut state = StreamingRedactState::new(depth, consumed);
+    let mut cursor = Cursor::new(slice.as_bytes());
+    let mut de = serde_json::Deserializer::from_reader(&mut cursor);
+    match StreamingJsonValueSeed::normal(&mut state).deserialize(&mut de) {
+        Ok(meta) if meta.is_container => {
+            StreamedJsonRedact::Redacted(state.out, cursor.position() as usize)
+        }
+        Ok(_) => StreamedJsonRedact::NotContainer(cursor.position() as usize),
+        Err(err) => {
+            if err.to_string().contains(REDACT_BUDGET_EXCEEDED_ERR) {
+                StreamedJsonRedact::OverBudget
+            } else {
+                StreamedJsonRedact::SyntaxError(err)
+            }
+        }
+    }
+}
 
 fn preceded_by_sensitive_label(prefix: &str) -> bool {
     let s = prefix.trim_end();
@@ -610,11 +1538,16 @@ fn classify_embedded_json_candidate(
     }
 }
 
-fn extract_escaped_json(slice: &str, max_bytes: usize) -> Result<(Value, usize), usize> {
+fn extract_escaped_json(
+    slice: &str,
+    max_bytes: usize,
+    depth: usize,
+    fail_redact_only: bool,
+) -> Result<(String, usize), usize> {
     let bytes = slice.as_bytes();
     let limit = bytes.len().min(max_bytes);
     let mut unescaped = String::new();
-    let mut depth: usize = 0;
+    let mut json_depth: usize = 0;
     let mut in_string = false;
     let mut i = 0;
 
@@ -673,20 +1606,25 @@ fn extract_escaped_json(slice: &str, max_bytes: usize) -> Result<(Value, usize),
                     i += 2;
                 }
                 b'{' | b'[' => {
-                    depth += 1;
+                    json_depth += 1;
                     unescaped.push(b as char);
                     i += 1;
                 }
                 b'}' | b']' => {
-                    if depth == 0 {
+                    if json_depth == 0 {
                         return Err(i + 1);
                     }
-                    depth -= 1;
+                    json_depth -= 1;
                     unescaped.push(b as char);
                     i += 1;
-                    if depth == 0 {
-                        return match serde_json::from_str::<Value>(&unescaped) {
-                            Ok(val @ (Value::Object(_) | Value::Array(_))) => Ok((val, i)),
+                    if json_depth == 0 {
+                        return match stream_redact_json_exact(
+                            &unescaped,
+                            depth + 1,
+                            fail_redact_only,
+                        ) {
+                            StreamedJsonRedact::Redacted(serialized, _) => Ok((serialized, i)),
+                            StreamedJsonRedact::OverBudget => Err(MAX_FAILED_JSON_PARSE_BYTES),
                             _ => Err(i),
                         };
                     }
@@ -864,42 +1802,35 @@ fn redact_embedded_json(input: &str, depth: usize) -> String {
         }
 
         let sensitive_prefix = preceded_by_sensitive_label(&input[..scan]);
+        let fail_redact_only = sensitive_prefix || depth >= MAX_JSON_REDACT_DEPTH;
         match candidate {
             EmbeddedJsonCandidate::None => unreachable!(),
             EmbeddedJsonCandidate::Plain => {
-                let mut de =
-                    serde_json::Deserializer::from_str(&input[scan..]).into_iter::<Value>();
-                match de.next() {
-                    Some(Ok(val @ (Value::Object(_) | Value::Array(_))))
-                        if de.byte_offset() > 0 =>
-                    {
-                        let consumed = de.byte_offset();
+                match stream_redact_json_prefix(&input[scan..], depth + 1, fail_redact_only) {
+                    StreamedJsonRedact::Redacted(serialized, consumed) if consumed > 0 => {
                         out.push_str(&input[cursor..scan]);
-                        if sensitive_prefix || depth >= MAX_JSON_REDACT_DEPTH {
-                            out.push_str("\"[REDACTED]\"");
-                        } else {
-                            let redacted_val = redact_json_value_with_depth(&val, depth + 1);
-                            if let Ok(serialized) = serde_json::to_string(&redacted_val) {
-                                out.push_str(&serialized);
-                            } else {
-                                out.push_str("\"[REDACTED]\"");
-                            }
-                        }
+                        out.push_str(&serialized);
                         cursor = scan + consumed;
                         scan = cursor;
                         first_failed_scan = None;
                         continue;
                     }
-                    Some(Err(err)) => {
+                    StreamedJsonRedact::OverBudget => {
+                        first_failed_scan.get_or_insert(scan);
+                        failed_attempts += 1;
+                        failed_bytes = MAX_FAILED_JSON_PARSE_BYTES;
+                    }
+                    StreamedJsonRedact::SyntaxError(err) => {
                         first_failed_scan.get_or_insert(scan);
                         failed_attempts += 1;
                         failed_bytes +=
                             json_error_byte_offset(&input[scan..], err.line(), err.column());
                     }
-                    _ => {
+                    StreamedJsonRedact::NotContainer(consumed)
+                    | StreamedJsonRedact::Redacted(_, consumed) => {
                         first_failed_scan.get_or_insert(scan);
                         failed_attempts += 1;
-                        failed_bytes += de.byte_offset().max(1);
+                        failed_bytes += consumed.max(1);
                     }
                 }
             }
@@ -907,21 +1838,22 @@ fn redact_embedded_json(input: &str, depth: usize) -> String {
                 let remaining_budget = MAX_FAILED_JSON_PARSE_BYTES
                     .saturating_sub(failed_bytes)
                     .max(1);
-                match extract_escaped_json(&input[scan..], remaining_budget) {
-                    Ok((val, consumed)) if consumed > 0 => {
+                match extract_escaped_json(
+                    &input[scan..],
+                    remaining_budget,
+                    depth,
+                    fail_redact_only,
+                ) {
+                    Ok((serialized, consumed)) if consumed > 0 => {
                         out.push_str(&input[cursor..scan]);
-                        if sensitive_prefix || depth >= MAX_JSON_REDACT_DEPTH {
+                        if fail_redact_only {
                             out.push_str("\\\"[REDACTED]\\\"");
+                        } else if let Ok(escaped) = serde_json::to_string(&serialized)
+                            && escaped.len() >= 2
+                        {
+                            out.push_str(&escaped[1..escaped.len() - 1]);
                         } else {
-                            let redacted_val = redact_json_value_with_depth(&val, depth + 1);
-                            if let Ok(serialized) = serde_json::to_string(&redacted_val)
-                                && let Ok(escaped) = serde_json::to_string(&serialized)
-                                && escaped.len() >= 2
-                            {
-                                out.push_str(&escaped[1..escaped.len() - 1]);
-                            } else {
-                                out.push_str("\\\"[REDACTED]\\\"");
-                            }
+                            out.push_str("\\\"[REDACTED]\\\"");
                         }
                         cursor = scan + consumed;
                         scan = cursor;
@@ -965,6 +1897,249 @@ fn redact_embedded_json(input: &str, depth: usize) -> String {
     out
 }
 
+fn is_pem_base64_line(raw_line: &str) -> bool {
+    let t = raw_line.trim_matches(|c| matches!(c, ' ' | '\t' | '\r'));
+    if t.is_empty() {
+        return false;
+    }
+    let without_pad = t.trim_end_matches('=');
+    let pad_len = t.len() - without_pad.len();
+    if pad_len > 2 || without_pad.is_empty() {
+        return false;
+    }
+    without_pad
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+}
+
+fn is_pem_header_line(raw_line: &str) -> bool {
+    let t = raw_line.trim_matches(|c| matches!(c, ' ' | '\t' | '\r'));
+    t.starts_with("Proc-Type:") || t.starts_with("DEK-Info:")
+}
+
+fn redact_orphan_pem_end_blocks(input: &str) -> std::borrow::Cow<'_, str> {
+    const END_PREFIX: &str = "-----END ";
+    const MARKER_SUFFIX: &str = "-----";
+    const TRUNC_MARKER: &str = "[truncated]";
+
+    if !input.contains(END_PREFIX) {
+        return std::borrow::Cow::Borrowed(input);
+    }
+
+    #[derive(Default)]
+    struct PemScanState {
+        has_trunc: bool,
+        seg_floor: usize,
+        first_non_ws_since_floor: Option<usize>,
+        header_start: Option<usize>,
+        header_blank_seen: bool,
+        body_start: usize,
+        body_lines: usize,
+        body_attached_header_start: Option<usize>,
+        total_b64_chars: usize,
+        has_pad: bool,
+        has_non_lowercase: bool,
+    }
+
+    impl PemScanState {
+        #[inline]
+        fn reset_pem_run(&mut self) {
+            self.header_start = None;
+            self.header_blank_seen = false;
+            self.body_start = 0;
+            self.body_lines = 0;
+            self.body_attached_header_start = None;
+            self.total_b64_chars = 0;
+            self.has_pad = false;
+            self.has_non_lowercase = false;
+        }
+
+        #[inline]
+        fn reset_body(&mut self) {
+            self.body_start = 0;
+            self.body_lines = 0;
+            self.body_attached_header_start = None;
+            self.total_b64_chars = 0;
+            self.has_pad = false;
+            self.has_non_lowercase = false;
+        }
+
+        #[inline]
+        fn mark_non_ws(&mut self, pos: usize) {
+            if self.first_non_ws_since_floor.is_none() {
+                self.first_non_ws_since_floor = Some(pos);
+            }
+        }
+    }
+
+    let len = input.len();
+    let mut state = PemScanState::default();
+    let mut next_trunc = input.find(TRUNC_MARKER);
+    let mut out: Option<String> = None;
+    let mut flushed = 0usize;
+    let mut pos = 0usize;
+
+    while pos < len {
+        // Find the end of the current physical line (excluding '\n').
+        let line_content_end = match input[pos..].find('\n') {
+            Some(rel) => pos + rel,
+            None => len,
+        };
+        let next_line_pos = if line_content_end < len {
+            line_content_end + 1
+        } else {
+            len
+        };
+
+        // Process the line in segments split at any `[truncated]` markers on this line.
+        let mut seg_start = pos;
+        while seg_start <= line_content_end {
+            let trunc_on_line = next_trunc.filter(|&t| t < line_content_end);
+            let seg_end = trunc_on_line.unwrap_or(line_content_end);
+            let raw_seg = &input[seg_start..seg_end];
+
+            if !raw_seg.is_empty() || trunc_on_line.is_none() {
+                let trimmed_start = raw_seg.trim_start();
+                let mut matched_end_marker = false;
+
+                if let Some(after_prefix) = trimmed_start.strip_prefix(END_PREFIX)
+                    && let Some(rel_close) = after_prefix.find(MARKER_SUFFIX)
+                {
+                    let label = &after_prefix[..rel_close];
+                    let valid_label = !label.is_empty()
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ');
+                    if valid_label {
+                        matched_end_marker = true;
+                        let end_pos = seg_start + (raw_seg.len() - trimmed_start.len());
+                        let marker_end =
+                            end_pos + END_PREFIX.len() + rel_close + MARKER_SUFFIX.len();
+                        let is_private_key = label.contains("PRIVATE KEY");
+
+                        if is_private_key || state.has_trunc {
+                            let block_start = if state.body_lines > 0 {
+                                state.body_attached_header_start.unwrap_or(state.body_start)
+                            } else {
+                                seg_start
+                            };
+                            let directly_after_truncation = state.has_trunc
+                                && state
+                                    .first_non_ws_since_floor
+                                    .is_none_or(|first| first >= block_start);
+                            let has_pem_body = state.body_lines > 0
+                                && (directly_after_truncation
+                                    || (state.has_non_lowercase
+                                        && (state.total_b64_chars >= 16
+                                            || (state.has_pad && state.total_b64_chars >= 4))));
+
+                            if has_pem_body || directly_after_truncation {
+                                let redact_start = if directly_after_truncation {
+                                    state.seg_floor
+                                } else {
+                                    block_start
+                                };
+                                let newlines = input[redact_start..marker_end]
+                                    .bytes()
+                                    .filter(|&b| b == b'\n')
+                                    .count();
+                                let buf = out.get_or_insert_with(|| String::with_capacity(len));
+                                buf.push_str(&input[flushed..redact_start]);
+                                buf.push_str("[REDACTED PEM]");
+                                for _ in 0..newlines {
+                                    buf.push('\n');
+                                }
+                                flushed = marker_end;
+                                state.mark_non_ws(redact_start);
+                            } else {
+                                state.mark_non_ws(seg_start);
+                            }
+                        } else {
+                            state.mark_non_ws(seg_start);
+                        }
+                        state.reset_pem_run();
+                    }
+                }
+
+                if !matched_end_marker {
+                    if raw_seg.trim().is_empty() {
+                        state.reset_body();
+                        if state.header_start.is_some() && !state.header_blank_seen {
+                            state.header_blank_seen = true;
+                        } else {
+                            state.header_start = None;
+                            state.header_blank_seen = false;
+                        }
+                    } else if is_pem_base64_line(raw_seg) {
+                        let trimmed = raw_seg.trim_matches(|c| matches!(c, ' ' | '\t' | '\r'));
+                        if state.body_lines == 0 {
+                            state.body_start = seg_start;
+                            state.body_attached_header_start = state.header_start;
+                            state.header_start = None;
+                            state.header_blank_seen = false;
+                        }
+                        state.body_lines += 1;
+                        state.total_b64_chars += trimmed.len();
+                        if trimmed.ends_with('=') {
+                            state.has_pad = true;
+                        }
+                        if trimmed.bytes().any(|b| {
+                            b.is_ascii_uppercase()
+                                || b.is_ascii_digit()
+                                || matches!(b, b'+' | b'/' | b'=')
+                        }) {
+                            state.has_non_lowercase = true;
+                        }
+                        state.mark_non_ws(seg_start);
+                    } else if is_pem_header_line(raw_seg) {
+                        state.reset_body();
+                        if state.header_start.is_none() || state.header_blank_seen {
+                            state.header_start = Some(seg_start);
+                            state.header_blank_seen = false;
+                        }
+                        state.mark_non_ws(seg_start);
+                    } else {
+                        state.reset_pem_run();
+                        state.mark_non_ws(seg_start);
+                    }
+                }
+            }
+
+            if let Some(trunc_pos) = trunc_on_line {
+                let after_trunc = trunc_pos + TRUNC_MARKER.len();
+                state.has_trunc = true;
+                state.reset_pem_run();
+                state.first_non_ws_since_floor = None;
+                next_trunc = input[after_trunc..]
+                    .find(TRUNC_MARKER)
+                    .map(|rel| after_trunc + rel);
+                if after_trunc == line_content_end && line_content_end < len {
+                    // `[truncated]` is immediately followed by `'\n'`: advance floor past `'\n'`.
+                    state.seg_floor = next_line_pos;
+                    break;
+                }
+                state.seg_floor = after_trunc;
+                seg_start = after_trunc;
+                if seg_start == line_content_end {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        pos = next_line_pos;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[flushed..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(input),
+    }
+}
+
 fn redact_secrets_regexes(input: &str) -> String {
     let s = PEM_RE.replace_all(input, |caps: &Captures<'_>| {
         let newlines = caps[0].bytes().filter(|&b| b == b'\n').count();
@@ -979,6 +2154,7 @@ fn redact_secrets_regexes(input: &str) -> String {
             out
         }
     });
+    let s = redact_orphan_pem_end_blocks(&s);
     let s = redact_yaml_block_scalars(&s);
     let s = ESCAPED_YAML_BLOCK_SCALAR_RE.replace_all(&s, "${1}  [REDACTED]");
     let s = YAML_ENV_VAR_RE.replace_all(&s, "${1}[REDACTED]");
@@ -1005,17 +2181,20 @@ fn redact_secrets_regexes(input: &str) -> String {
 
 fn redact_secrets_with_depth(input: &str, depth: usize) -> String {
     let trimmed = input.trim();
-    if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
-        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
-        && let Ok(parsed @ (Value::Object(_) | Value::Array(_))) =
-            serde_json::from_str::<Value>(trimmed)
+    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
     {
-        if depth >= MAX_JSON_REDACT_DEPTH {
-            return "[REDACTED]".to_owned();
-        }
-        let redacted_val = redact_json_value_with_depth(&parsed, depth + 1);
-        if let Ok(serialized) = serde_json::to_string(&redacted_val) {
-            return serialized;
+        let fail_redact_only = depth >= MAX_JSON_REDACT_DEPTH;
+        match stream_redact_json_exact(trimmed, depth + 1, fail_redact_only) {
+            StreamedJsonRedact::Redacted(serialized, _) => {
+                return serialized;
+            }
+            StreamedJsonRedact::OverBudget => {
+                // Fail closed when a dense standalone JSON payload exceeds the streaming
+                // container or output budget rather than allocating unbounded memory.
+                return "[REDACTED]".to_owned();
+            }
+            StreamedJsonRedact::NotContainer(_) | StreamedJsonRedact::SyntaxError(_) => {}
         }
     }
     let with_embedded_json = redact_embedded_json(input, depth);
@@ -1704,6 +2883,9 @@ mod tests {
     #[test]
     fn embedded_json_scanner_is_linear_on_hostile_braces() {
         let hostile = "{".repeat(10_000);
+        // Warm one-time LazyLock regex initialization before timing the parser path.
+        let _ = redact_secrets("warmup");
+
         let started = std::time::Instant::now();
         let out = redact_secrets(&hostile);
         let elapsed = started.elapsed();
@@ -2409,5 +3591,438 @@ mod tests {
             );
         }
         assert!(out_arr.contains("\"8080\""));
+    }
+
+    #[test]
+    fn dense_json_over_redact_stream_budget_fails_closed() {
+        // Dense adversarial payload exceeding `MAX_REDACT_JSON_CONTAINERS` (32,768 containers,
+        // ~238 KiB raw) must still abort mid-stream and fail closed to `[REDACTED]` with O(1) AST.
+        let dense = format!(
+            "{{\"a\":[{{\"\":0}}{}],\"secret\":\"XSEC_SHOULD_NEVER_LEAK\"}}",
+            ",{\"\":0}".repeat(MAX_REDACT_JSON_CONTAINERS + 500)
+        );
+        let redacted_standalone = redact_secrets(&dense);
+        assert_eq!(redacted_standalone, "[REDACTED]");
+
+        let embedded = format!("prefix {dense} suffix");
+        let redacted_embedded = redact_secrets(&embedded);
+        assert!(!redacted_embedded.contains("XSEC_SHOULD_NEVER_LEAK"));
+        assert!(redacted_embedded.contains("[REDACTED]"));
+        assert!(redacted_embedded.starts_with("prefix "));
+        assert!(redacted_embedded.ends_with(" suffix"));
+    }
+
+    #[test]
+    fn n3_normal_153kib_json_tool_result_with_3000_rows_preserves_data_and_redacts_secrets() {
+        // Realistic ~153 KiB JSON tool result containing 3,000 small row objects plus embedded
+        // secrets. Streaming JSON redaction must keep all non-secret rows intact instead of
+        // collapsing the entire payload to `[REDACTED]`, while redacting every secret value.
+        let mut json_buf = String::with_capacity(170 * 1024);
+        json_buf.push_str(r#"{"rows":["#);
+        for i in 0..3_000 {
+            if i > 0 {
+                json_buf.push(',');
+            }
+            if i == 1_500 {
+                json_buf.push_str(
+                    r#"{"id":1500,"host":"db-primary.internal","password":"XSEC_ROW1500_PASSWORD","note":"Bearer XSEC_ROW1500_BEARER"}"#,
+                );
+            } else if i == 2_999 {
+                json_buf.push_str(
+                    r#"{"id":2999,"name":"API_TOKEN","value":"XSEC_ROW2999_ENV_SECRET","status":"ok"}"#,
+                );
+            } else {
+                json_buf.push_str(&format!(
+                    r#"{{"id":{i},"svc":"worker-{i:04}","ok":true,"ms":42}}"#
+                ));
+            }
+        }
+        json_buf.push_str(r#"],"summary":"3000 rows fetched"}"#);
+        assert!(
+            json_buf.len() >= 145 * 1024 && json_buf.len() <= 170 * 1024,
+            "fixture size {} should be ~153 KiB",
+            json_buf.len()
+        );
+
+        let redacted = redact_secrets(&json_buf);
+        assert_ne!(
+            redacted, "[REDACTED]",
+            "normal 153 KiB JSON tool result must not fail closed to a single [REDACTED]"
+        );
+        assert!(!redacted.contains("XSEC_ROW1500_PASSWORD"));
+        assert!(!redacted.contains("XSEC_ROW1500_BEARER"));
+        assert!(!redacted.contains("XSEC_ROW2999_ENV_SECRET"));
+        assert!(redacted.contains(r#""svc":"worker-0000""#));
+        assert!(redacted.contains(r#""summary":"3000 rows fetched""#));
+
+        let parsed: Value =
+            serde_json::from_str(&redacted).expect("redacted 153 KiB JSON must stay valid JSON");
+        assert_eq!(parsed["rows"].as_array().map(Vec::len), Some(3_000));
+        assert_eq!(parsed["rows"][0]["svc"], "worker-0000");
+        assert_eq!(parsed["rows"][1_500]["host"], "db-primary.internal");
+        assert_eq!(parsed["rows"][1_500]["password"], "[REDACTED]");
+        assert_eq!(parsed["rows"][1_500]["note"], "Bearer [REDACTED]");
+        assert_eq!(parsed["rows"][2_999]["value"], "[REDACTED]");
+        assert_eq!(parsed["rows"][2_999]["status"], "ok");
+    }
+
+    #[test]
+    fn r4_b1_redacts_orphan_pem_private_key_end_block() {
+        let orphan = concat!(
+            "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7secretBodyLine1\n",
+            "xYz9876543210secretBodyLine2==\n",
+            "-----END RSA PRIVATE KEY-----\n",
+            "after pem footer"
+        );
+        let out = redact_secrets(orphan);
+        assert!(
+            !out.contains("secretBodyLine1"),
+            "leaked PEM body line 1: {out}"
+        );
+        assert!(
+            !out.contains("secretBodyLine2"),
+            "leaked PEM body line 2: {out}"
+        );
+        assert!(
+            !out.contains("-----END RSA PRIVATE KEY-----"),
+            "left orphan PEM footer: {out}"
+        );
+        assert!(out.contains("[REDACTED PEM]"));
+        assert!(out.contains("after pem footer"));
+
+        let after_trunc = concat!(
+            "safe head line\n[truncated]\n",
+            "MIIEpAIBAAKCAQEAorphanKeyBodyLine999\n",
+            "-----END PRIVATE KEY-----\n",
+            "kept trailing note"
+        );
+        let out_trunc = redact_secrets(after_trunc);
+        assert!(
+            out_trunc.contains("safe head line"),
+            "must preserve head before [truncated]"
+        );
+        assert!(
+            !out_trunc.contains("orphanKeyBodyLine999"),
+            "leaked PEM body after [truncated]: {out_trunc}"
+        );
+        assert!(out_trunc.contains("[REDACTED PEM]"));
+        assert!(out_trunc.contains("kept trailing note"));
+    }
+
+    #[test]
+    fn r5_b1_streaming_json_redacts_key_value_env_entries_matching_value_redactor() {
+        let cases = [
+            // Exact reproducer from R5-B1
+            (
+                r#"{"envs":[{"key":"DB_PASSWORD","type":"plain","value":"hunter2plainvalue"}]}"#,
+                vec!["DB_PASSWORD", "hunter2plainvalue"],
+            ),
+            // Forward key order across string, number, object, array, bool, null
+            (
+                r#"{"key":"DB_PASSWORD","value":"str_secret_val"}"#,
+                vec!["DB_PASSWORD", "str_secret_val"],
+            ),
+            (
+                r#"{"key":"DB_PASSWORD","value":987654321}"#,
+                vec!["DB_PASSWORD", "987654321"],
+            ),
+            (
+                r#"{"key":"DB_PASSWORD","value":{"nested":"obj_secret_val","n":1}}"#,
+                vec!["DB_PASSWORD", "obj_secret_val"],
+            ),
+            (
+                r#"{"key":"DB_PASSWORD","value":["arr_secret_1","arr_secret_2"]}"#,
+                vec!["DB_PASSWORD", "arr_secret_1", "arr_secret_2"],
+            ),
+            (r#"{"key":"DB_PASSWORD","value":null}"#, vec!["DB_PASSWORD"]),
+            // Reverse key order ("value" before "key") across string, number, object, array, null
+            (
+                r#"{"value":"rev_str_secret_val","key":"DB_PASSWORD"}"#,
+                vec!["DB_PASSWORD", "rev_str_secret_val"],
+            ),
+            (
+                r#"{"value":123456789,"key":"DB_PASSWORD"}"#,
+                vec!["DB_PASSWORD", "123456789"],
+            ),
+            (
+                r#"{"value":{"nested":"rev_obj_secret_val","ok":true},"key":"DB_PASSWORD"}"#,
+                vec!["DB_PASSWORD", "rev_obj_secret_val"],
+            ),
+            (
+                r#"{"value":["rev_arr_1","rev_arr_2"],"key":"DB_PASSWORD"}"#,
+                vec!["DB_PASSWORD", "rev_arr_1", "rev_arr_2"],
+            ),
+            (r#"{"value":null,"key":"DB_PASSWORD"}"#, vec!["DB_PASSWORD"]),
+            // Case-insensitive KEY/VALUE
+            (
+                r#"{"VALUE":"ci_secret_val","KEY":"API_TOKEN"}"#,
+                vec!["API_TOKEN", "ci_secret_val"],
+            ),
+            // Non-sensitive env key: "key" is still always-sensitive, "value" stays intact
+            (r#"{"key":"APP_ENV","value":"production"}"#, vec!["APP_ENV"]),
+            (r#"{"value":"production","key":"APP_ENV"}"#, vec!["APP_ENV"]),
+        ];
+
+        for (raw_json, forbidden) in cases {
+            let parsed_in: Value = serde_json::from_str(raw_json).expect("valid fixture json");
+            let expected = redact_json_value(&parsed_in);
+
+            // 1. Standalone JSON via streaming `redact_secrets`
+            let standalone = redact_secrets(raw_json);
+            for secret in &forbidden {
+                assert!(
+                    !standalone.contains(secret),
+                    "R5-B1 standalone leaked '{secret}' in {raw_json} -> {standalone}"
+                );
+            }
+            let standalone_val: Value =
+                serde_json::from_str(&standalone).expect("redacted standalone json must parse");
+            assert_eq!(
+                standalone_val, expected,
+                "R5-B1 standalone mismatch vs redact_json_value for {raw_json}"
+            );
+
+            // 2. Embedded JSON inside surrounding prose (verify exact parity of the streaming
+            // embedded-JSON pass AND end-to-end `redact_secrets` with regex pass).
+            let embedded_in = format!("prefix log {raw_json} trailing log");
+            let embedded_streamed = redact_embedded_json(&embedded_in, 0);
+            let embedded_json = embedded_streamed
+                .strip_prefix("prefix log ")
+                .and_then(|s| s.strip_suffix(" trailing log"))
+                .expect("prefix/suffix preserved");
+            let embedded_val: Value =
+                serde_json::from_str(embedded_json).expect("redacted embedded json must parse");
+            assert_eq!(
+                embedded_val, expected,
+                "R5-B1 embedded mismatch vs redact_json_value for {raw_json}"
+            );
+
+            let embedded = redact_secrets(&embedded_in);
+            for secret in &forbidden {
+                assert!(
+                    !embedded.contains(secret),
+                    "R5-B1 embedded leaked '{secret}' in {embedded_in} -> {embedded}"
+                );
+            }
+            assert!(embedded.starts_with("prefix log "));
+            assert!(embedded.ends_with(" trailing log"));
+            if raw_json.contains(r#""APP_ENV""#) {
+                assert!(
+                    embedded.contains(r#""value":"production""#),
+                    "non-sensitive APP_ENV value should stay intact in embedded output: {embedded}"
+                );
+            } else if raw_json.contains(r#""value":null"#) {
+                assert!(
+                    embedded.contains(r#""value":null"#),
+                    "null value should stay null in embedded output: {embedded}"
+                );
+            } else if raw_json.contains(r#""VALUE":"#) {
+                assert!(
+                    embedded.contains(r#""VALUE":"[REDACTED]""#),
+                    "case-insensitive VALUE must be redacted in embedded output: {embedded}"
+                );
+            } else {
+                assert!(
+                    embedded.contains(r#""value":"[REDACTED]""#),
+                    "sensitive env value must be redacted in embedded output: {embedded}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn r5_b2_malformed_nested_brackets_under_300_bytes_completes_without_backtracking() {
+        let mut s = "x".to_owned();
+        for _ in 0..4 {
+            let escaped = serde_json::to_string(&s).expect("json escape");
+            s = format!("{}{} x]", "[".repeat(60), escaped);
+        }
+        assert_eq!(
+            s.len(),
+            283,
+            "reproducer should be the exact 283-byte a=60, depth=4 payload"
+        );
+
+        // Warm one-time LazyLock regex initialization before timing the parser path.
+        let _ = redact_secrets("warmup");
+
+        let started = std::time::Instant::now();
+        let out = redact_secrets(&s);
+        let elapsed = started.elapsed();
+        assert_eq!(out, s);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "R5-B2 standalone malformed nested brackets took {elapsed:?} (limit 500ms)"
+        );
+
+        // Also check when embedded in prose and wrapped inside valid outer JSON.
+        let embedded = format!("log prefix {s} log suffix");
+        let started_emb = std::time::Instant::now();
+        let _ = redact_secrets(&embedded);
+        let elapsed_emb = started_emb.elapsed();
+        assert!(
+            elapsed_emb < std::time::Duration::from_millis(500),
+            "R5-B2 embedded malformed nested brackets took {elapsed_emb:?} (limit 500ms)"
+        );
+
+        let wrapped = serde_json::to_string(&json!({"msg": s})).expect("wrap json");
+        let started_wrap = std::time::Instant::now();
+        let _ = redact_secrets(&wrapped);
+        let elapsed_wrap = started_wrap.elapsed();
+        assert!(
+            elapsed_wrap < std::time::Duration::from_millis(500),
+            "R5-B2 JSON-wrapped malformed nested brackets took {elapsed_wrap:?} (limit 500ms)"
+        );
+        println!(
+            "[timing] R5-B2 a=60 depth=4 ({} bytes): standalone={elapsed:?}, embedded={elapsed_emb:?}, wrapped={elapsed_wrap:?}",
+            s.len()
+        );
+    }
+
+    #[test]
+    fn orphan_pem_preserves_prose_mentions_while_redacting_truncated_pem_blocks() {
+        let inline_prose =
+            "Please check the parser for -----END PRIVATE KEY----- and then fix issue 42";
+        assert_eq!(redact_secrets(inline_prose), inline_prose);
+
+        let multiline_prose = concat!(
+            "Please check the parser when it hits:\n",
+            "-----END PRIVATE KEY-----\n",
+            "and then fix issue 42"
+        );
+        assert_eq!(redact_secrets(multiline_prose), multiline_prose);
+
+        let prose_after_trunc = concat!(
+            "head line\n[truncated]\n",
+            "Please check the parser for -----END PRIVATE KEY----- and then fix issue 42"
+        );
+        assert_eq!(redact_secrets(prose_after_trunc), prose_after_trunc);
+
+        // Prose followed by a real orphan PEM body + footer preserves the prose and redacts the PEM.
+        let prose_then_pem = concat!(
+            "Here is the truncated key tail:\n",
+            "Proc-Type: 4,ENCRYPTED\n",
+            "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n",
+            "\n",
+            "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7secretBodyLine1\n",
+            "xYz9876543210secretBodyLine2==\n",
+            "-----END RSA PRIVATE KEY-----\n",
+            "and then fix issue 42"
+        );
+        let out = redact_secrets(prose_then_pem);
+        assert!(
+            out.starts_with("Here is the truncated key tail:\n[REDACTED PEM]"),
+            "must preserve leading prose and redact PEM header+body+footer: {out}"
+        );
+        assert!(!out.contains("0123456789ABCDEF"));
+        assert!(!out.contains("secretBodyLine1"));
+        assert!(!out.contains("secretBodyLine2"));
+        assert!(!out.contains("-----END RSA PRIVATE KEY-----"));
+        assert!(out.ends_with("and then fix issue 42"));
+
+        // CRLF and indented orphan PEM blocks are redacted identically.
+        let crlf_indented = concat!(
+            "  MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7secretCrlf1\r\n",
+            "  xYz9876543210secretCrlf2==\r\n",
+            "  -----END RSA PRIVATE KEY-----\r\n",
+            "tail"
+        );
+        let out_crlf = redact_secrets(crlf_indented);
+        assert!(!out_crlf.contains("secretCrlf1"));
+        assert!(!out_crlf.contains("secretCrlf2"));
+        assert!(!out_crlf.contains("-----END RSA PRIVATE KEY-----"));
+        assert!(out_crlf.contains("[REDACTED PEM]"));
+        assert!(out_crlf.ends_with("tail"));
+    }
+
+    #[test]
+    fn r6_b1_orphan_pem_end_scan_is_linear_on_2mib_multiline_and_1mib_single_line() {
+        // Warm one-time LazyLock regex initialization before timing.
+        let _ = redact_secrets("warmup");
+
+        let line = "-----END PRIVATE KEY-----\n";
+        let multiline_repeats = (2 * 1024 * 1024) / line.len();
+        let multiline = line.repeat(multiline_repeats);
+        assert!(multiline.len() >= 2 * 1024 * 1024 - line.len());
+
+        let started_orphan_multi = std::time::Instant::now();
+        let out_orphan_multi = redact_orphan_pem_end_blocks(&multiline);
+        let elapsed_orphan_multi = started_orphan_multi.elapsed();
+        assert_eq!(out_orphan_multi.as_ref(), multiline.as_str());
+        assert!(
+            elapsed_orphan_multi < std::time::Duration::from_millis(500),
+            "R6-B1 redact_orphan_pem_end_blocks 2 MiB multiline took {elapsed_orphan_multi:?} (limit 500ms)"
+        );
+
+        // Full `redact_secrets` runs ~20 regexes over 2 MiB; in unoptimized debug builds
+        // `regex-automata` is ~20x slower than release, so allow headroom in debug while
+        // enforcing the strict <500ms budget in release (expected <50ms).
+        let full_limit = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(5)
+        } else {
+            std::time::Duration::from_millis(500)
+        };
+
+        let started_multi = std::time::Instant::now();
+        let out_multi = redact_secrets(&multiline);
+        let elapsed_multi = started_multi.elapsed();
+        assert_eq!(out_multi, multiline);
+        assert!(
+            elapsed_multi < full_limit,
+            "R6-B1 2 MiB repeated orphan PEM END lines took {elapsed_multi:?} (limit {full_limit:?})"
+        );
+
+        let token = "-----END PRIVATE KEY-----";
+        let single_line_repeats = (1024 * 1024) / token.len();
+        let single_line = token.repeat(single_line_repeats);
+        assert!(single_line.len() >= 1024 * 1024 - token.len());
+
+        let started_orphan_single = std::time::Instant::now();
+        let out_orphan_single = redact_orphan_pem_end_blocks(&single_line);
+        let elapsed_orphan_single = started_orphan_single.elapsed();
+        assert_eq!(out_orphan_single.as_ref(), single_line.as_str());
+        assert!(
+            elapsed_orphan_single < std::time::Duration::from_millis(500),
+            "R6-B1 redact_orphan_pem_end_blocks 1 MiB single-line took {elapsed_orphan_single:?} (limit 500ms)"
+        );
+
+        let started_single = std::time::Instant::now();
+        let out_single = redact_secrets(&single_line);
+        let elapsed_single = started_single.elapsed();
+        assert_eq!(out_single, single_line);
+        assert!(
+            elapsed_single < full_limit,
+            "R6-B1 1 MiB single-line repeated orphan PEM END markers took {elapsed_single:?} (limit {full_limit:?})"
+        );
+
+        println!(
+            "[timing] R6-B1 orphan PEM END scaling: orphan_2MiB={elapsed_orphan_multi:?}, full_2MiB({} bytes)={elapsed_multi:?}, orphan_1MiB_single={elapsed_orphan_single:?}, full_1MiB_single({} bytes)={elapsed_single:?}",
+            multiline.len(),
+            single_line.len()
+        );
+    }
+
+    #[test]
+    fn deferred_value_spans_redaction_is_linear_for_many_value_keys_before_sensitive_key() {
+        let mut json_buf = String::from("{");
+        for i in 0..4_000 {
+            json_buf.push_str(&format!(r#""value":"secret_val_{i:04}","#));
+        }
+        json_buf.push_str(r#""key":"DB_PASSWORD"}"#);
+
+        let _ = redact_secrets("warmup");
+        let started = std::time::Instant::now();
+        let out = redact_secrets(&json_buf);
+        let elapsed = started.elapsed();
+
+        assert!(!out.contains("secret_val_0000"));
+        assert!(!out.contains("secret_val_3999"));
+        assert!(!out.contains("DB_PASSWORD"));
+        assert!(out.contains(r#""value":"[REDACTED]""#));
+        assert!(out.contains(r#""key":"[REDACTED]""#));
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "deferred_value_spans redaction for 4000 value keys took {elapsed:?} (limit 500ms)"
+        );
     }
 }
