@@ -318,3 +318,116 @@ fn base64_data_uri_check_handles_multibyte_utf8_past_byte_96() {
     let tokens = estimate_value_tokens(&json!(s));
     assert!(tokens > 0);
 }
+
+#[test]
+fn openai_responses_compaction_preserves_valid_types_in_function_call_output_array() {
+    use agent_compaction::engine::{
+        CompactionEngine, CompactionError, CompactionRequest, DeterministicOverflowFallback,
+    };
+    use agent_compaction::hooks::{HookDiscoveryConfig, HookRunner};
+    use agent_compaction::scoring::{SalienceScorer, ScoreRequest};
+    use std::collections::HashMap;
+
+    struct FixedAbridgeScorer;
+    impl SalienceScorer for FixedAbridgeScorer {
+        fn score(&self, request: &ScoreRequest) -> Result<HashMap<String, f64>, CompactionError> {
+            Ok(request
+                .candidates
+                .iter()
+                .map(|c| (c.id.clone(), 0.35))
+                .collect())
+        }
+    }
+
+    let payload = json!({
+        "model": "gpt-6.2-sol",
+        "instructions": "Be concise.",
+        "input": [
+            {"type": "message", "role": "user", "content": "Inspect the attached PDF report and screenshot."},
+            {
+                "type": "function_call",
+                "call_id": "fc_attach_1",
+                "name": "read_attachments",
+                "arguments": "{\"paths\":[\"r.pdf\",\"s.png\"]}"
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "fc_attach_1",
+                "output": [
+                    {"type": "input_text", "text": "Loaded report r.pdf and screenshot s.png"},
+                    {"type": "input_file", "filename": "r.pdf", "file_data": "A".repeat(4096)},
+                    {"type": "input_image", "image_url": format!("data:image/png;base64,{}", "B".repeat(4096))}
+                ]
+            },
+            {"type": "message", "role": "user", "content": "Summarize the key findings."}
+        ]
+    });
+
+    let adapter = OpenAiResponsesAdapter;
+    let decoded = adapter.decode_payload(payload).expect("decode responses");
+    let strategy = SalienceCompactionStrategy::new(
+        Box::new(FixedAbridgeScorer),
+        SalienceConfig {
+            preserve_recent: 1,
+            ..SalienceConfig::default()
+        },
+    );
+    let engine = CompactionEngine::new(
+        HookRunner::from_config(&HookDiscoveryConfig::disabled()),
+        Box::new(OpenAiResponsesAdapter),
+        Box::new(strategy),
+        Some(Box::new(DeterministicOverflowFallback)),
+    );
+
+    let res = engine.compact(CompactionRequest {
+        compaction_id: None,
+        session_id: "sess-openai-responses-input-file".to_owned(),
+        thread_id: None,
+        parent_thread_id: None,
+        run_id: None,
+        project: None,
+        provider: ProviderKind::Codex,
+        model: "gpt-6.2-sol".to_owned(),
+        trigger: CompactionTrigger::Auto,
+        tokens_before: None,
+        target_tokens: 100_000,
+        cwd: None,
+        transcript_path: None,
+        issue_ids: Vec::new(),
+        active_skills: Vec::new(),
+        rehydrate_budget_tokens: None,
+        profile: None,
+        pinned_context: Vec::new(),
+        messages: decoded.messages,
+    });
+
+    let encoded = adapter
+        .encode_payload(decoded.envelope, res.messages)
+        .expect("encode responses");
+    let input = encoded["input"].as_array().expect("input array");
+    let fc_out = input
+        .iter()
+        .find(|item| {
+            item.get("type").and_then(Value::as_str) == Some("function_call_output")
+                && item.get("call_id").and_then(Value::as_str) == Some("fc_attach_1")
+        })
+        .expect("expected abridged function_call_output");
+    let output_items = fc_out["output"]
+        .as_array()
+        .expect("function_call_output.output array");
+    assert_eq!(output_items.len(), 3);
+    for item in output_items {
+        let ty = item.get("type").and_then(Value::as_str);
+        assert!(
+            matches!(ty, Some("input_text" | "input_image" | "input_file")),
+            "function_call_output.output[] item must have a valid OpenAI Responses type, got: {item}"
+        );
+    }
+    assert_eq!(output_items[1]["type"], "input_text");
+    assert_eq!(
+        output_items[1]["text"],
+        "[file omitted by compaction: r.pdf]"
+    );
+    assert_eq!(output_items[2]["type"], "input_text");
+    assert_eq!(output_items[2]["text"], "[image omitted by compaction]");
+}
