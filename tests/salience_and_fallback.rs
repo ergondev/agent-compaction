@@ -10,12 +10,16 @@ use agent_compaction::engine::{
     CompactionError, CompactionPlan, CompactionStrategy, DeterministicOverflowFallback,
     OverflowFallback, TailKeepStrategy, message_matches_protected_tool_id,
 };
-use agent_compaction::hooks::{CompactionTrigger, HookStatus, PinnedContext, ProviderKind};
+use agent_compaction::hooks::{
+    CompactionTrigger, HookDiscoveryConfig, HookStatus, PinnedContext, ProviderKind,
+};
+use agent_compaction::pre_compact::{PreCompactOptions, PreCompactOutputFormat, run_pre_compact};
 use agent_compaction::scoring::{
-    FnScoreCache, HttpSalienceScorer, REASK_MARGIN, SalienceCompactionStrategy, SalienceConfig,
-    SalienceScorer, ScaleCalibrator, ScoreRequest, ScorerConfig, abridge_message,
-    build_atomic_groups, compact_deterministic_overflow, fnv1a_64, fold_short_narration,
-    is_mutating_tool_name, truncate_tool_result_preserving_failures,
+    ChainedSalienceScorer, FnScoreCache, GatewayScorerConfig, HeuristicScorer, HttpSalienceScorer,
+    REASK_MARGIN, SalienceCompactionStrategy, SalienceConfig, SalienceScorer, ScaleCalibrator,
+    ScoreRequest, ScorerConfig, abridge_message, build_atomic_groups,
+    compact_deterministic_overflow, fnv1a_64, fold_short_narration, is_mutating_tool_name,
+    truncate_tool_result_preserving_failures,
 };
 
 #[test]
@@ -812,7 +816,23 @@ fn spawn_systemone_mock(
             let questions_ok = parsed
                 .get("questions")
                 .and_then(|v| v.as_object())
-                .is_some();
+                .zip(
+                    parsed
+                        .get("state")
+                        .and_then(|s| s.get("blocks"))
+                        .and_then(|b| b.as_array()),
+                )
+                .is_some_and(|(questions, blocks)| {
+                    blocks.iter().all(|block| {
+                        block
+                            .get("id")
+                            .and_then(|id| id.as_str())
+                            .and_then(|id| questions.get(id))
+                            .and_then(|q| q.get("type"))
+                            .and_then(|t| t.as_str())
+                            == Some("noul")
+                    })
+                });
 
             if !has_model {
                 (
@@ -974,4 +994,389 @@ fn generic_http_scorer_redacts_secrets_before_post() {
     assert!(!raw_body.contains("sk-1234567890abcdefghij"));
     assert!(raw_body.contains("[REDACTED]"));
     assert_eq!(scores.get("g0"), Some(&0.66));
+}
+
+fn read_single_http_request(stream: &mut std::net::TcpStream) -> (String, String, String) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut req_buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                req_buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                    let content_len: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if req_buf.len() >= pos + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let headers_end = req_buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(req_buf.len());
+    let headers = String::from_utf8_lossy(&req_buf[..headers_end]).into_owned();
+    let raw_body = if headers_end + 4 <= req_buf.len() {
+        String::from_utf8_lossy(&req_buf[headers_end + 4..]).into_owned()
+    } else {
+        String::new()
+    };
+    let request_line = headers.lines().next().unwrap_or("").to_owned();
+    (request_line, headers, raw_body)
+}
+
+fn spawn_capture_server<F>(
+    responder: F,
+) -> (
+    std::net::SocketAddr,
+    thread::JoinHandle<(String, String, String)>,
+)
+where
+    F: FnOnce(&str, &str, &str) -> (&'static str, String) + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let (request_line, headers, raw_body) = read_single_http_request(&mut stream);
+        let (status, body) = responder(&request_line, &headers, &raw_body);
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).expect("write response");
+        let _ = stream.flush();
+        (request_line, headers, raw_body)
+    });
+    (addr, handle)
+}
+
+#[test]
+fn salience_strategy_wire_redacts_secrets_across_systemone_generic_and_gateway() {
+    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+    let secrets = [
+        "wire-json-pw-991",
+        "wire-client-secret-992",
+        "sk-wire1234567890abcdefghij",
+        "ghp_wire1234567890abcdefghij123456",
+        "AKIAIOSFODNN7EXAMPLE",
+        "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        "wire-x-auth-bearer-993",
+        "wire-redis-empty-user-994",
+        "wire-url-token-only-995",
+        "wire-auth-token-996",
+        "wire-cli-token-997",
+        "wire-walrus-998",
+        "wire-yaml-block-999",
+        "xoxa-wire1234567890",
+        "wire-goal-secret-000",
+    ];
+
+    let tool_output = format!(
+        "{{\"password\": \"wire-json-pw-991\", \"client_secret\": \"wire-client-secret-992\"}}\n\
+         sk-wire1234567890abcdefghij\n\
+         ghp_wire1234567890abcdefghij123456\n\
+         AKIAIOSFODNN7EXAMPLE\n\
+         {jwt}\n\
+         X-Auth-Token: Bearer wire-x-auth-bearer-993\n\
+         redis://:wire-redis-empty-user-994@redis.example.com:6379\n\
+         https://wire-url-token-only-995@git.example.com/repo\n\
+         Authorization: token wire-auth-token-996\n\
+         app --token wire-cli-token-997\n\
+         password := \"wire-walrus-998\"\n\
+         password: |\n  wire-yaml-block-999\n\
+         xoxa-wire1234567890"
+    );
+
+    let messages = vec![
+        json!({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t_read", "name": "read_file", "input": {"path": ".env", "api_key": "wire-json-pw-991"}}]
+        }),
+        json!({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t_read", "content": tool_output}]
+        }),
+        json!({
+            "role": "assistant",
+            "content": "older summary step"
+        }),
+        json!({
+            "role": "user",
+            "content": "fix auth PASSWORD=wire-goal-secret-000"
+        }),
+    ];
+
+    let protect_indices = BTreeSet::new();
+    let protect_ids = HashSet::new();
+    let plan = CompactionPlan {
+        provider: ProviderKind::Claude,
+        model: "claude-sonnet",
+        trigger: CompactionTrigger::Auto,
+        target_tokens: 40,
+        messages: &messages,
+        protect_indices: &protect_indices,
+        protect_tool_use_ids: &protect_ids,
+        pinned_context: &[],
+    };
+
+    // 1. HttpSalienceScorer targeting /v1/systemone
+    let (sys1_addr, sys1_handle) = spawn_capture_server(|_req_line, _headers, raw_body| {
+        let parsed: serde_json::Value = serde_json::from_str(raw_body).expect("json");
+        let blocks = parsed["state"]["blocks"].as_array().expect("blocks");
+        let questions = parsed["questions"].as_object().expect("questions");
+        let mut answers = serde_json::Map::new();
+        for b in blocks {
+            let id = b["id"].as_str().expect("id");
+            assert_eq!(questions[id]["type"], "noul");
+            answers.insert(id.to_owned(), json!({"noul": 0.75}));
+        }
+        (
+            "200 OK",
+            json!({"model": "subq-snap-latest", "answers": answers}).to_string(),
+        )
+    });
+    let sys1_strategy = SalienceCompactionStrategy::new(
+        Box::new(
+            HttpSalienceScorer::new(format!("http://{sys1_addr}/v1/systemone"))
+                .with_api_key("sys1-k"),
+        ),
+        SalienceConfig {
+            preserve_recent: 1,
+            ..SalienceConfig::default()
+        },
+    );
+    sys1_strategy.compact(&plan).expect("systemone compact");
+    let (_, _, sys1_wire) = sys1_handle.join().expect("sys1 server");
+    for s in secrets {
+        assert!(
+            !sys1_wire.contains(s),
+            "/v1/systemone wire leaked secret '{s}': {sys1_wire}"
+        );
+    }
+
+    // 2. HttpSalienceScorer targeting generic /score
+    let (gen_addr, gen_handle) = spawn_capture_server(|_req_line, _headers, raw_body| {
+        let parsed: serde_json::Value = serde_json::from_str(raw_body).expect("json");
+        let cands = parsed["candidates"].as_array().expect("candidates");
+        let mut scores = serde_json::Map::new();
+        for c in cands {
+            let id = c["id"].as_str().expect("id");
+            scores.insert(id.to_owned(), json!(0.75));
+        }
+        ("200 OK", json!({"scores": scores}).to_string())
+    });
+    let gen_strategy = SalienceCompactionStrategy::new(
+        Box::new(HttpSalienceScorer::new(format!("http://{gen_addr}/score"))),
+        SalienceConfig {
+            preserve_recent: 1,
+            ..SalienceConfig::default()
+        },
+    );
+    gen_strategy.compact(&plan).expect("generic compact");
+    let (_, _, gen_wire) = gen_handle.join().expect("generic server");
+    for s in secrets {
+        assert!(
+            !gen_wire.contains(s),
+            "/score wire leaked secret '{s}': {gen_wire}"
+        );
+    }
+
+    // 3. GatewayScorer targeting /v1/chat/completions
+    let (gw_addr, gw_handle) = spawn_capture_server(|_req_line, _headers, raw_body| {
+        let parsed: serde_json::Value = serde_json::from_str(raw_body).expect("json");
+        let user_content = parsed["messages"][1]["content"].as_str().expect("content");
+        let inner: serde_json::Value = serde_json::from_str(user_content).expect("inner json");
+        let cands = inner["candidates"].as_array().expect("candidates");
+        let mut scores = serde_json::Map::new();
+        for c in cands {
+            let id = c["id"].as_str().expect("id");
+            scores.insert(id.to_owned(), json!(0.75));
+        }
+        let resp = json!({
+            "choices": [{
+                "message": {
+                    "content": json!({"scores": scores}).to_string()
+                }
+            }]
+        });
+        ("200 OK", resp.to_string())
+    });
+    let gw_scorer = GatewayScorerConfig::new(format!("http://{gw_addr}"), "test-model")
+        .with_fallback_to_heuristic(false)
+        .build();
+    let gw_strategy = SalienceCompactionStrategy::new(
+        Box::new(gw_scorer),
+        SalienceConfig {
+            preserve_recent: 1,
+            ..SalienceConfig::default()
+        },
+    );
+    gw_strategy.compact(&plan).expect("gateway compact");
+    let (_, _, gw_wire) = gw_handle.join().expect("gateway server");
+    for s in secrets {
+        assert!(
+            !gw_wire.contains(s),
+            "/v1/chat/completions wire leaked secret '{s}': {gw_wire}"
+        );
+    }
+}
+
+#[test]
+fn run_pre_compact_wire_redacts_secrets_for_systemone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transcript_path = dir.path().join("session.jsonl");
+    let key_path = dir.path().join("scorer.key");
+    std::fs::write(&key_path, "precompact-bearer-key\n").expect("write key");
+
+    let transcript = concat!(
+        r#"{"role":"user","content":"Deploy service with PASSWORD=precompact-secret-pw1 and redis://:precompact-redis-pw2@cache.example.com"}"#,
+        "\n",
+        r#"{"role":"assistant","content":"Found token sk-precompact1234567890abcd and X-Auth-Token: Bearer precompact-bearer-val3"}"#,
+        "\n",
+    );
+    std::fs::write(&transcript_path, transcript).expect("write transcript");
+
+    let (addr, handle) = spawn_capture_server(|req_line, headers, raw_body| {
+        assert!(req_line.starts_with("POST /v1/systemone HTTP/1.1"));
+        assert!(
+            headers
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Bearer precompact-bearer-key"))
+        );
+        let parsed: serde_json::Value = serde_json::from_str(raw_body).expect("json");
+        let blocks = parsed["state"]["blocks"].as_array().expect("blocks");
+        let questions = parsed["questions"].as_object().expect("questions");
+        let mut answers = serde_json::Map::new();
+        for b in blocks {
+            let id = b["id"].as_str().expect("id");
+            assert_eq!(questions[id]["type"], "noul");
+            answers.insert(id.to_owned(), json!({"noul": 0.9}));
+        }
+        (
+            "200 OK",
+            json!({"model": "subq-snap-latest", "answers": answers}).to_string(),
+        )
+    });
+
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(transcript_path),
+        session_id: Some("pre-wire-test".to_owned()),
+        scorer_url: Some(format!("http://{addr}/v1/systemone")),
+        scorer_api_key_file: Some(key_path),
+        state_dir: Some(dir.path().join("state")),
+        ..PreCompactOptions::default()
+    };
+    let discovery = HookDiscoveryConfig::default();
+    let out = run_pre_compact(opts, &discovery, None).expect("run_pre_compact");
+    let (_, _, wire_body) = handle.join().expect("server");
+
+    for secret in [
+        "precompact-secret-pw1",
+        "precompact-redis-pw2",
+        "sk-precompact1234567890abcd",
+        "precompact-bearer-val3",
+    ] {
+        assert!(
+            !wire_body.contains(secret),
+            "run_pre_compact wire leaked '{secret}': {wire_body}"
+        );
+    }
+    assert!(wire_body.contains("[REDACTED]"));
+    assert!(out.contains("\"kept_count\": 2"));
+}
+
+#[test]
+fn systemone_rejects_401_422_and_incomplete_answers_with_clean_fallback() {
+    let sample_req = || ScoreRequest {
+        goal: "check fallback".to_owned(),
+        candidates: vec![
+            agent_compaction::ScoreCandidate {
+                id: "g0".to_owned(),
+                content_key: 1,
+                preview: "block zero".to_owned(),
+                tokens: 10,
+                role: "assistant".to_owned(),
+                is_mutating: true,
+                has_error: false,
+                position_ratio: 0.2,
+            },
+            agent_compaction::ScoreCandidate {
+                id: "g1".to_owned(),
+                content_key: 2,
+                preview: "block one".to_owned(),
+                tokens: 10,
+                role: "user".to_owned(),
+                is_mutating: false,
+                has_error: true,
+                position_ratio: 0.8,
+            },
+        ],
+    };
+
+    // 1. HTTP 401 (bad/missing bearer token)
+    let (addr_401, h_401) = spawn_systemone_mock("expected-token");
+    let scorer_401 = HttpSalienceScorer::new(format!("http://{addr_401}/v1/systemone"))
+        .with_api_key("wrong-token");
+    let err_401 = scorer_401.score(&sample_req()).unwrap_err();
+    h_401.join().expect("401 mock");
+    assert!(err_401.to_string().contains("401"));
+
+    // 2. HTTP 422
+    let (addr_422, h_422) = spawn_capture_server(|_, _, _| {
+        (
+            "422 Unprocessable Entity",
+            r#"{"error":"invalid schema"}"#.to_owned(),
+        )
+    });
+    let scorer_422 = HttpSalienceScorer::new(format!("http://{addr_422}/v1/systemone"));
+    let err_422 = scorer_422.score(&sample_req()).unwrap_err();
+    h_422.join().expect("422 mock");
+    assert!(err_422.to_string().contains("422"));
+
+    // 3. Incomplete answers: empty {}, null noul, and missing candidate ID -> Err + fallback to HeuristicScorer
+    for bad_body in [
+        r#"{"answers":{}}"#,
+        r#"{"answers":{"g0":{"noul":null},"g1":{"noul":0.5}}}"#,
+        r#"{"answers":{"g0":{"noul":0.8}}}"#,
+    ] {
+        let body_owned = bad_body.to_owned();
+        let (addr_inc, h_inc) = spawn_capture_server(move |_, _, _| ("200 OK", body_owned));
+        let scorer_inc = HttpSalienceScorer::new(format!("http://{addr_inc}/v1/systemone"));
+        let err = scorer_inc.score(&sample_req()).unwrap_err();
+        h_inc.join().expect("incomplete mock");
+        assert!(
+            err.to_string().contains("systemone"),
+            "expected systemone error for {bad_body}, got: {err}"
+        );
+
+        let body_owned_2 = bad_body.to_owned();
+        let (addr_fb, h_fb) = spawn_capture_server(move |_, _, _| ("200 OK", body_owned_2));
+        let chained = ChainedSalienceScorer::new(vec![
+            Box::new(HttpSalienceScorer::new(format!(
+                "http://{addr_fb}/v1/systemone"
+            ))),
+            Box::new(HeuristicScorer),
+        ]);
+        let fallback_scores = chained.score(&sample_req()).expect("fallback to heuristic");
+        h_fb.join().expect("fallback mock");
+        assert!(fallback_scores.contains_key("g0"));
+        assert!(fallback_scores.contains_key("g1"));
+    }
 }

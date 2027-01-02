@@ -407,22 +407,41 @@ fn build_systemone_payload(redacted: &ScoreRequest, model: Option<&str>) -> Valu
     })
 }
 
-fn parse_systemone_scores(parsed: &Value) -> Result<HashMap<String, f64>, CompactionError> {
+fn parse_systemone_scores(
+    parsed: &Value,
+    request: &ScoreRequest,
+) -> Result<HashMap<String, f64>, CompactionError> {
     let Some(answers) = parsed.get("answers").and_then(Value::as_object) else {
         return Err(CompactionError::StrategyFailed(
             "systemone scorer response missing 'answers' object".to_owned(),
         ));
     };
 
-    let mut scores = HashMap::with_capacity(answers.len());
-    for (id, val) in answers {
-        let maybe_score = val
+    if !request.candidates.is_empty() && answers.is_empty() {
+        return Err(CompactionError::StrategyFailed(
+            "systemone scorer returned empty 'answers' object for non-empty request".to_owned(),
+        ));
+    }
+
+    let mut scores = HashMap::with_capacity(request.candidates.len());
+    for cand in &request.candidates {
+        let Some(val) = answers.get(&cand.id) else {
+            return Err(CompactionError::StrategyFailed(format!(
+                "systemone scorer response missing answer for candidate '{}'",
+                cand.id
+            )));
+        };
+        let Some(score) = val
             .get("noul")
             .and_then(Value::as_f64)
-            .or_else(|| val.as_f64());
-        if let Some(score) = maybe_score {
-            scores.insert(id.clone(), score.clamp(0.0, 1.0));
-        }
+            .filter(|s| s.is_finite())
+        else {
+            return Err(CompactionError::StrategyFailed(format!(
+                "systemone scorer response missing finite numeric 'noul' score for candidate '{}'",
+                cand.id
+            )));
+        };
+        scores.insert(cand.id.clone(), score.clamp(0.0, 1.0));
     }
     Ok(scores)
 }
@@ -498,7 +517,7 @@ impl SalienceScorer for HttpSalienceScorer {
         })?;
 
         if use_systemone {
-            return parse_systemone_scores(&parsed);
+            return parse_systemone_scores(&parsed, &redacted);
         }
 
         let map_val = parsed.get("scores").unwrap_or(&parsed);
@@ -1250,22 +1269,55 @@ mod tests {
     }
 
     #[test]
-    fn parse_systemone_scores_clamps_and_requires_answers_object() {
+    fn parse_systemone_scores_clamps_and_requires_complete_finite_noul_answers() {
+        let req = ScoreRequest {
+            goal: "test".to_owned(),
+            candidates: vec![
+                ScoreCandidate {
+                    id: "g0".to_owned(),
+                    content_key: 1,
+                    preview: "a".to_owned(),
+                    tokens: 5,
+                    role: "assistant".to_owned(),
+                    is_mutating: false,
+                    has_error: false,
+                    position_ratio: 0.2,
+                },
+                ScoreCandidate {
+                    id: "g1".to_owned(),
+                    content_key: 2,
+                    preview: "b".to_owned(),
+                    tokens: 5,
+                    role: "user".to_owned(),
+                    is_mutating: false,
+                    has_error: false,
+                    position_ratio: 0.8,
+                },
+            ],
+        };
+
         let ok = serde_json::json!({
             "model": "subq-snap-latest",
             "answers": {
                 "g0": {"noul": 1.25},
-                "g1": {"noul": -0.1},
-                "g2": 0.42
+                "g1": {"noul": -0.1}
             }
         });
-        let scores = parse_systemone_scores(&ok).expect("parse answers");
+        let scores = parse_systemone_scores(&ok, &req).expect("parse answers");
         assert_eq!(scores.get("g0"), Some(&1.0));
         assert_eq!(scores.get("g1"), Some(&0.0));
-        assert_eq!(scores.get("g2"), Some(&0.42));
 
         let missing = serde_json::json!({"scores": {"g0": 0.5}});
-        let err = parse_systemone_scores(&missing).expect_err("missing answers must fail");
+        let err = parse_systemone_scores(&missing, &req).expect_err("missing answers must fail");
         assert!(err.to_string().contains("answers"));
+
+        let empty = serde_json::json!({"answers": {}});
+        assert!(parse_systemone_scores(&empty, &req).is_err());
+
+        let partial = serde_json::json!({"answers": {"g0": {"noul": 0.5}}});
+        assert!(parse_systemone_scores(&partial, &req).is_err());
+
+        let null_noul = serde_json::json!({"answers": {"g0": {"noul": null}, "g1": {"noul": 0.5}}});
+        assert!(parse_systemone_scores(&null_noul, &req).is_err());
     }
 }

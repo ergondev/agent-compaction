@@ -12,26 +12,56 @@ static PEM_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid PEM redaction regex")
 });
 
+static YAML_BLOCK_SCALAR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^(\s*[\w.-]*(?:key|token|secret|password|passwd|pwd)[\w.-]*\s*:\s*[|>][-+]?\s*\n)([ \t]+[^\n]+(?:\n[ \t]+[^\n]+)*)",
+    )
+    .expect("valid YAML block scalar regex")
+});
+
 static HIGH_ENTROPY_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?im)^(\s*[\w.-]+:\s*)[A-Za-z0-9+/=]{41,}\s*$")
+    Regex::new(r"(?im)((?:^|\\n)\s*[\w.-]+:\s*)[A-Za-z0-9+/=]{41,}[ \t]*")
         .expect("valid high-entropy header regex")
 });
 
-static URL_CREDENTIALS_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(://[^/\s:@]+:)[^@\s]+@").expect("valid URL credentials regex"));
+static URL_USERPASS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(://[^/\s:@]*:)[^@\s]+@").expect("valid URL user:pass regex"));
 
-static AUTH_BASIC_DIGEST_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(Authorization:\s*(?:Basic|Digest)\s+)\S+")
-        .expect("valid basic/digest auth regex")
+static URL_USERONLY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]+@").expect("valid URL token@host regex")
+});
+
+static AUTH_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)"#,
+        r#"(?P<p1>(?:\\?["'])?Authorization(?:\\?["'])?\s*:\s*\\"(?:Basic|Digest|Bearer|Token|ApiKey|OAuth)\s+)(?:[^\\\r\n]|\\[^"\r\n])*"#,
+        r#"|(?P<p2>(?:\\?["'])?Authorization(?:\\?["'])?\s*:\s*"(?:Basic|Digest|Bearer|Token|ApiKey|OAuth)\s+)(?:\\"|[^"\r\n])*"#,
+        r#"|(?P<p3>(?:\\?["'])?Authorization(?:\\?["'])?\s*:\s*'(?:Basic|Digest|Bearer|Token|ApiKey|OAuth)\s+)(?:\\'|[^'\r\n])*"#,
+        r#"|(?P<p4>\bAuthorization\s*:\s*(?:Basic|Digest|Bearer|Token|ApiKey|OAuth)\s+)\S+"#,
+    ))
+    .expect("valid auth header regex")
+});
+
+static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+").expect("valid bearer token regex")
 });
 
 static COOKIE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b((?:Set-)?Cookie:\s*)[^\r\n]*").expect("valid cookie header regex")
+    Regex::new(concat!(
+        r#"(?i)"#,
+        r#"(?P<p1>(?:\\?["'])?(?:Set-)?Cookie(?:\\?["'])?\s*:\s*\\")(?:[^\\\r\n]|\\[^"\r\n])*"#,
+        r#"|(?P<p2>(?:\\?["'])?(?:Set-)?Cookie(?:\\?["'])?\s*:\s*")(?:\\"|[^"\r\n])*"#,
+        r#"|(?P<p3>(?:\\?["'])?(?:Set-)?Cookie(?:\\?["'])?\s*:\s*')(?:\\'|[^'\r\n])*"#,
+        r#"|(?P<p4>\b(?:Set-)?Cookie\s*:\s*)[^\r\n]*"#,
+    ))
+    .expect("valid cookie header regex")
 });
 
 static CLI_PASSWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(--password(?:=|\s+))(?:"[^"]*"|'[^']*'|\S+)"#)
-        .expect("valid CLI --password regex")
+    Regex::new(
+        r#"(?im)(--(?:password|passwd|pass|token|api-key|apikey|secret|auth-token|auth)(?:=|\s+))(?:\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)|"(?:\\"|[^"\r\n])*(?:"|$)|'(?:\\'|[^'\r\n])*(?:'|$)|\S+)"#,
+    )
+    .expect("valid CLI secret flag regex")
 });
 
 static DB_CLI_PASS_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -45,37 +75,106 @@ static CURL_USER_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static PROVIDER_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\b(?:sk_live_|sk_test_|rk_|xox[bp]-|glpat-|npm_|hf_)[A-Za-z0-9_-]{8,}|\bAIza[A-Za-z0-9_-]{30,}",
+        r"(^|[^A-Za-z0-9_]|\\[ntr])(?:(?:sk_live_|sk_test_|rk_|xox[a-zA-Z]-|glpat-|npm_|hf_)[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{30,})",
     )
     .expect("valid provider prefix regex")
 });
 
 static GENERIC_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)\b([A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD)[A-Z0-9_.-]*\s*[=:]\s*)(?:"[^"]*"|'[^']*'|\S+)"#,
-    )
+    Regex::new(concat!(
+        r#"(?im)"#,
+        r#"(\b[A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD)[A-Z0-9_.-]*(?:\\?["'])?"#,
+        r#"(?:(?:\s*:\s*[A-Za-z0-9_<>\[\]|& ]+)?\s*(?::=|=>|=)\s*|\s*:\s*))"#,
+        r#"(?:\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)"#,
+        r#"|"(?:\\"|[^"\r\n])*(?:"|$)"#,
+        r#"|'(?:\\'|[^'\r\n])*(?:'|$)"#,
+        r#"|(?:(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)\s+)?\S+)"#,
+    ))
     .expect("valid generic secret assignment regex")
 });
 
-static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+").expect("valid bearer token regex")
-});
-
 static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*")
+    Regex::new(r"(^|[^A-Za-z0-9_]|\\[ntr])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*")
         .expect("valid JWT regex")
 });
 
-static SK_KEY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}").expect("valid sk- key regex"));
-
-static GITHUB_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:ghp_|gho_|ghs_|ghu_|ghr_)[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}")
-        .expect("valid GitHub token regex")
+static SK_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(^|[^A-Za-z0-9_]|\\[ntr])sk-[A-Za-z0-9_-]{16,}").expect("valid sk- key regex")
 });
 
-static AWS_KEY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b").expect("valid AWS key regex"));
+static GITHUB_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(^|[^A-Za-z0-9_]|\\[ntr])(?:(?:ghp_|gho_|ghs_|ghu_|ghr_)[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})",
+    )
+    .expect("valid GitHub token regex")
+});
+
+static AWS_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(^|[^A-Za-z0-9_]|\\[ntr])(?:AKIA|ASIA)[A-Z0-9]{16}\b")
+        .expect("valid AWS key regex")
+});
+
+fn replace_named_prefix(caps: &Captures<'_>) -> String {
+    let prefix = caps
+        .name("p1")
+        .or_else(|| caps.name("p2"))
+        .or_else(|| caps.name("p3"))
+        .or_else(|| caps.name("p4"))
+        .map(|m| m.as_str())
+        .unwrap_or("");
+    format!("{prefix}[REDACTED]")
+}
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if matches!(lower.as_str(), "token" | "pass" | "key") {
+        return true;
+    }
+    if lower.ends_with("_key")
+        || lower.ends_with("-key")
+        || lower.ends_with("_token")
+        || lower.ends_with("-token")
+        || lower.ends_with("_secret")
+        || lower.ends_with("-secret")
+        || lower.ends_with("_password")
+        || lower.ends_with("-password")
+        || lower.ends_with("_passwd")
+        || lower.ends_with("-passwd")
+        || lower.ends_with("_pwd")
+        || lower.ends_with("-pwd")
+    {
+        return true;
+    }
+    const SENSITIVE_SUBSTRINGS: &[&str] = &[
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "api_key",
+        "apikey",
+        "api-key",
+        "access_key",
+        "access-key",
+        "private_key",
+        "private-key",
+        "client_secret",
+        "client-secret",
+        "refresh_token",
+        "access_token",
+        "auth_token",
+        "id_token",
+        "bearer",
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x-auth-token",
+        "credential",
+    ];
+    SENSITIVE_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
 
 /// Redacts secrets, tokens, passwords, private keys, and credentials from `input`.
 ///
@@ -95,24 +194,27 @@ pub fn redact_secrets(input: &str) -> String {
             out
         }
     });
+    let s = YAML_BLOCK_SCALAR_RE.replace_all(&s, "${1}  [REDACTED]");
     let s = HIGH_ENTROPY_HEADER_RE.replace_all(&s, "${1}[REDACTED]");
-    let s = URL_CREDENTIALS_RE.replace_all(&s, "${1}[REDACTED]@");
-    let s = AUTH_BASIC_DIGEST_RE.replace_all(&s, "${1}[REDACTED]");
-    let s = COOKIE_RE.replace_all(&s, "${1}[REDACTED]");
+    let s = URL_USERPASS_RE.replace_all(&s, "${1}[REDACTED]@");
+    let s = URL_USERONLY_RE.replace_all(&s, "${1}[REDACTED]@");
+    let s = AUTH_HEADER_RE.replace_all(&s, replace_named_prefix);
+    let s = BEARER_RE.replace_all(&s, "Bearer [REDACTED]");
+    let s = COOKIE_RE.replace_all(&s, replace_named_prefix);
     let s = CLI_PASSWORD_RE.replace_all(&s, "${1}[REDACTED]");
     let s = DB_CLI_PASS_RE.replace_all(&s, "${1}[REDACTED]");
     let s = CURL_USER_RE.replace_all(&s, "${1}[REDACTED]");
-    let s = PROVIDER_PREFIX_RE.replace_all(&s, "[REDACTED]");
+    let s = PROVIDER_PREFIX_RE.replace_all(&s, "${1}[REDACTED]");
     let s = GENERIC_ASSIGN_RE.replace_all(&s, "${1}[REDACTED]");
-    let s = BEARER_RE.replace_all(&s, "Bearer [REDACTED]");
-    let s = JWT_RE.replace_all(&s, "[REDACTED JWT]");
-    let s = SK_KEY_RE.replace_all(&s, "[REDACTED]");
-    let s = GITHUB_TOKEN_RE.replace_all(&s, "[REDACTED]");
-    let s = AWS_KEY_RE.replace_all(&s, "[REDACTED]");
+    let s = JWT_RE.replace_all(&s, "${1}[REDACTED JWT]");
+    let s = SK_KEY_RE.replace_all(&s, "${1}[REDACTED]");
+    let s = GITHUB_TOKEN_RE.replace_all(&s, "${1}[REDACTED]");
+    let s = AWS_KEY_RE.replace_all(&s, "${1}[REDACTED]");
     s.into_owned()
 }
 
-/// Recursively redacts all string values within a `serde_json::Value`.
+/// Recursively redacts secrets from a `serde_json::Value`, redacting string values under
+/// sensitive keys directly and running [`redact_secrets`] on all other string values.
 pub fn redact_json_value(v: &Value) -> Value {
     match v {
         Value::String(s) => Value::String(redact_secrets(s)),
@@ -120,7 +222,15 @@ pub fn redact_json_value(v: &Value) -> Value {
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
             for (k, val) in map {
-                out.insert(k.clone(), redact_json_value(val));
+                let redacted_val = if is_sensitive_json_key(k) {
+                    match val {
+                        Value::String(_) => Value::String("[REDACTED]".to_owned()),
+                        _ => redact_json_value(val),
+                    }
+                } else {
+                    redact_json_value(val)
+                };
+                out.insert(k.clone(), redacted_val);
             }
             Value::Object(out)
         }
@@ -128,22 +238,26 @@ pub fn redact_json_value(v: &Value) -> Value {
     }
 }
 
-/// Returns a copy of `req` with secrets redacted from `goal` and every `candidate.preview`.
+/// Returns a copy of `req` with secrets redacted from `goal`, every `candidate.preview`, and
+/// `candidate.role`, recomputing `content_key` from the redacted preview.
 pub fn redact_score_request(req: &ScoreRequest) -> ScoreRequest {
     ScoreRequest {
         goal: redact_secrets(&req.goal),
         candidates: req
             .candidates
             .iter()
-            .map(|c| ScoreCandidate {
-                id: c.id.clone(),
-                content_key: c.content_key,
-                preview: redact_secrets(&c.preview),
-                tokens: c.tokens,
-                role: c.role.clone(),
-                is_mutating: c.is_mutating,
-                has_error: c.has_error,
-                position_ratio: c.position_ratio,
+            .map(|c| {
+                let preview = redact_secrets(&c.preview);
+                ScoreCandidate {
+                    id: c.id.clone(),
+                    content_key: super::fnv1a_64(&preview),
+                    preview,
+                    tokens: c.tokens,
+                    role: redact_secrets(&c.role),
+                    is_mutating: c.is_mutating,
+                    has_error: c.has_error,
+                    position_ratio: c.position_ratio,
+                }
             })
             .collect(),
     }
@@ -275,7 +389,7 @@ mod tests {
                 preview: "used sk-1234567890abcdefghij and ghp_1234567890abcdefghij123456"
                     .to_owned(),
                 tokens: 100,
-                role: "assistant".to_owned(),
+                role: "assistant PASSWORD=role-secret".to_owned(),
                 is_mutating: true,
                 has_error: false,
                 position_ratio: 0.5,
@@ -295,22 +409,153 @@ mod tests {
                 .contains("ghp_1234567890abcdefghij123456")
         );
         assert!(redacted.candidates[0].preview.contains("[REDACTED]"));
+        assert!(!redacted.candidates[0].role.contains("role-secret"));
+        assert!(redacted.candidates[0].role.contains("PASSWORD=[REDACTED]"));
         assert_eq!(redacted.candidates[0].id, "g0");
-        assert_eq!(redacted.candidates[0].content_key, 42);
+        assert_ne!(redacted.candidates[0].content_key, 42);
+        assert_eq!(
+            redacted.candidates[0].content_key,
+            crate::scoring::fnv1a_64(&redacted.candidates[0].preview)
+        );
     }
 
     #[test]
-    fn redacts_nested_json_values() {
+    fn redacts_nested_json_values_and_sensitive_keys() {
         let val = json!({
             "goal": "Bearer tok_1234567890abcdef",
             "blocks": [{"text": "AWS=AKIAIOSFODNN7EXAMPLE"}],
+            "password": "plain-json-password",
+            "client_secret": "plain-client-secret",
+            "api_key": "plain-api-key",
+            "Authorization": "Basic dXNlcjpwYXNz",
+            "Cookie": "sid=cookie-secret",
+            "x-api-key": "header-key-secret",
+            "token": "plain-token-val",
+            "pass": "plain-pass-val",
+            "key": "plain-key-val",
+            "custom_secret": "nested-custom-secret",
+            "nested_credentials": {
+                "refresh_token": "nested-refresh-secret",
+                "safe_note": "ok"
+            },
+            "session_id": "sess-12345",
+            "tokens": 420,
             "count": 3,
             "ok": true
         });
         let out = redact_json_value(&val);
         assert_eq!(out["goal"], "Bearer [REDACTED]");
         assert_eq!(out["blocks"][0]["text"], "AWS=[REDACTED]");
+        assert_eq!(out["password"], "[REDACTED]");
+        assert_eq!(out["client_secret"], "[REDACTED]");
+        assert_eq!(out["api_key"], "[REDACTED]");
+        assert_eq!(out["Authorization"], "[REDACTED]");
+        assert_eq!(out["Cookie"], "[REDACTED]");
+        assert_eq!(out["x-api-key"], "[REDACTED]");
+        assert_eq!(out["token"], "[REDACTED]");
+        assert_eq!(out["pass"], "[REDACTED]");
+        assert_eq!(out["key"], "[REDACTED]");
+        assert_eq!(out["custom_secret"], "[REDACTED]");
+        assert_eq!(out["nested_credentials"]["refresh_token"], "[REDACTED]");
+        assert_eq!(out["nested_credentials"]["safe_note"], "ok");
+        // Must NOT redact session_id or tokens count.
+        assert_eq!(out["session_id"], "sess-12345");
+        assert_eq!(out["tokens"], 420);
         assert_eq!(out["count"], 3);
         assert_eq!(out["ok"], true);
+    }
+
+    #[test]
+    fn redacts_json_shaped_and_escaped_json_strings() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let input = format!(
+            r#"{{"password": "json-pw-1", "Authorization":"Basic dXNlcjpwYXNz", "Cookie":"sid=cook1"}} \
+\"client_secret\": \"esc-secret-1\" \
+\"Authorization\": \"Basic ZXNjOnBhc3M=\" \
+\"Cookie\": \"sid=esc-cook\" \
+\nsk-1234567890abcdefghij \
+\nghp_1234567890abcdefghij123456 \
+\nAKIAIOSFODNN7EXAMPLE \
+\n{jwt} \
+\nX-Custom-Auth: QWxhZGRpbjpvcGVuIHNlc2FtZSBhYmNkZWZnaGlqa2xtbm9wcXJzdA=="#
+        );
+        let out = redact_secrets(&input);
+        for leaked in [
+            "json-pw-1",
+            "dXNlcjpwYXNz",
+            "sid=cook1",
+            "esc-secret-1",
+            "ZXNjOnBhc3M=",
+            "sid=esc-cook",
+            "sk-1234567890abcdefghij",
+            "ghp_1234567890abcdefghij123456",
+            "AKIAIOSFODNN7EXAMPLE",
+            "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            "QWxhZGRpbjpvcGVuIHNlc2FtZSBhYmNkZWZnaGlqa2xtbm9wcXJzdA==",
+        ] {
+            assert!(
+                !out.contains(leaked),
+                "expected '{leaked}' to be redacted, got: {out}"
+            );
+        }
+        assert!(out.contains(r"\n[REDACTED]"));
+        assert!(out.contains(r"\n[REDACTED JWT]"));
+    }
+
+    #[test]
+    fn redacts_all_plaintext_secret_shapes() {
+        let input = concat!(
+            "X-Auth-Token: Bearer x_auth_bearer_secret\n",
+            "redis://:redis_empty_user_pass@redis.example.com:6379/0\n",
+            "https://url_token_only@git.example.com/org/repo\n",
+            "postgres://pg_token_only@db.example.com/app\n",
+            "mongodb://mongo_token_only@db.example.com/app\n",
+            "amqp://amqp_token_only@mq.example.com/vhost\n",
+            "Authorization: token auth_tok_secret\n",
+            "Authorization: ApiKey auth_apikey_secret\n",
+            "Authorization: OAuth auth_oauth_secret\n",
+            "cli --token cli_tok_secret --api-key cli_apikey_secret --secret cli_sec_val --auth cli_auth_val --auth-token cli_authtok_val\n",
+            "password := \"go_walrus_secret\"\n",
+            "password => 'php_arrow_secret'\n",
+            "const password: string = \"ts_typed_secret\"\n",
+            "PASSWORD=\"ab\\\"escaped_inner_secret\"\n",
+            "PASSWORD=\"first truncated_unclosed_secret\n",
+            "password: |\n  yaml_block_secret_line1\n  yaml_block_secret_line2\n",
+            "xoxa-1234567890 xoxr-1234567890 xoxe-1234567890\n",
+        );
+        let out = redact_secrets(input);
+        for leaked in [
+            "x_auth_bearer_secret",
+            "redis_empty_user_pass",
+            "url_token_only",
+            "pg_token_only",
+            "mongo_token_only",
+            "amqp_token_only",
+            "auth_tok_secret",
+            "auth_apikey_secret",
+            "auth_oauth_secret",
+            "cli_tok_secret",
+            "cli_apikey_secret",
+            "cli_sec_val",
+            "cli_auth_val",
+            "cli_authtok_val",
+            "go_walrus_secret",
+            "php_arrow_secret",
+            "ts_typed_secret",
+            "escaped_inner_secret",
+            "truncated_unclosed_secret",
+            "yaml_block_secret_line1",
+            "yaml_block_secret_line2",
+            "xoxa-1234567890",
+            "xoxr-1234567890",
+            "xoxe-1234567890",
+        ] {
+            assert!(
+                !out.contains(leaked),
+                "expected '{leaked}' to be redacted, got:\n{out}"
+            );
+        }
+        assert!(out.contains("redis://:[REDACTED]@redis.example.com:6379/0"));
+        assert!(out.contains("https://[REDACTED]@git.example.com/org/repo"));
     }
 }

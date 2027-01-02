@@ -10,6 +10,7 @@ use super::compress::{abridge_message, degrade_mutating_group_results, fold_shor
 use super::groups::{AtomicGroup, build_atomic_groups};
 use super::{
     FnScoreCache, HeuristicScorer, SalienceScorer, ScoreCandidate, ScoreRequest, fnv1a_64,
+    redact_json_value,
 };
 
 /// Configuration parameters for `SalienceCompactionStrategy`.
@@ -584,7 +585,8 @@ fn build_group_preview(messages: &[Value], group: &AtomicGroup) -> String {
         if !combined.is_empty() {
             combined.push('\n');
         }
-        combined.push_str(&messages[idx].to_string());
+        let redacted = redact_json_value(&messages[idx]);
+        combined.push_str(&redacted.to_string());
         if combined.len() >= MAX_PREVIEW_BYTES {
             break;
         }
@@ -602,7 +604,7 @@ fn build_group_preview(messages: &[Value], group: &AtomicGroup) -> String {
 fn extract_goal_preview(messages: &[Value]) -> String {
     for msg in messages.iter().rev() {
         if msg.get("role").and_then(Value::as_str) == Some("user") {
-            let s = msg.to_string();
+            let s = redact_json_value(msg).to_string();
             let mut end = s.len().min(600);
             while end > 0 && !s.is_char_boundary(end) {
                 end -= 1;
@@ -613,7 +615,7 @@ fn extract_goal_preview(messages: &[Value]) -> String {
     messages
         .last()
         .map(|m| {
-            let s = m.to_string();
+            let s = redact_json_value(m).to_string();
             let mut end = s.len().min(600);
             while end > 0 && !s.is_char_boundary(end) {
                 end -= 1;
