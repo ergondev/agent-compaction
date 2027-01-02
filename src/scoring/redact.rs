@@ -13,26 +13,33 @@ static PEM_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static YAML_BLOCK_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?im)^(?P<lineno>[ \t]*\d+(?:\t|:[ \t]|[ \t]*\|[ \t]))?(?P<indent>[ \t]*)(?:-[ \t]+)?(?:\\?["'])?[\w.-]*(?:key|token|secret|password|passwd|pwd|credentials?)[\w.-]*(?:\\?["'])?[ \t]*:[ \t]*[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n"#,
-    )
+    Regex::new(concat!(
+        r#"(?im)^(?:"#,
+        r#"(?P<lineno>[ \t]*\d+(?:\t|→|:|[ \t]*\|))(?P<i_lineno>[ \t]*)(?:-[ \t]+)?"#,
+        r#"|(?P<diff_plus>\+)(?P<i_plus>[ \t]*)(?:-[ \t]+)?"#,
+        r#"|(?P<diff_minus>-)(?:(?P<i_minus>[ \t]{2,})(?:-[ \t]+)?|(?:-[ \t]+)?)"#,
+        r#"|(?P<i_plain>[ \t]*)(?:-[ \t]+)?"#,
+        r#")"#,
+        r#"(?:\\?["'])?[\w.-]*(?:key|token|secret|password|passwd|pwd|credentials?)[\w.-]*(?:\\?["'])?"#,
+        r#"[ \t]*:[ \t]*(?:[|>](?:[+-][1-9]?|[1-9][+-]?)?)?[ \t]*(?:#[^\r\n]*)?\r?\n"#,
+    ))
     .expect("valid YAML block scalar header regex")
 });
 
 static LINE_NUMBER_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[ \t]*\d+(?:\t|:[ \t]?|[ \t]*\|[ \t]?)").expect("valid line-number prefix regex")
+    Regex::new(r"^[ \t]*\d+(?:\t|→|:|[ \t]*\|)").expect("valid line-number prefix regex")
 });
 
 static ESCAPED_YAML_BLOCK_SCALAR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?i)((?:^|\\n|[ \t"'])"#,
-        r#"(?:[ \t]*\d+(?:\\t|\t|:[ \t]|[ \t]*\|[ \t]))?"#,
-        r#"(?:-[ \t]+)?(?:\\?["'])?[\w.-]*(?:key|token|secret|password|passwd|pwd|credentials?)[\w.-]*(?:\\?["'])?"#,
-        r#"[ \t]*:[ \t]*[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#(?:[^"\\\r\n]|\\[^"n\r\n])*)?\\n)"#,
-        r#"((?:[ \t]*(?:\d+(?:\\t|\t|:[ \t]?|[ \t]*\|[ \t]?))?[ \t]*\\n)*"#,
-        r#"(?:[ \t]*\d+(?:\\t|\t|:[ \t]|[ \t]*\|[ \t]))?[ \t]+(?:[^"\\\r\n]|\\[^"n\r\n])+"#,
-        r#"(?:\\n(?:[ \t]*(?:\d+(?:\\t|\t|:[ \t]?|[ \t]*\|[ \t]?))?[ \t]*\\n)*"#,
-        r#"(?:[ \t]*\d+(?:\\t|\t|:[ \t]|[ \t]*\|[ \t]))?[ \t]+(?:[^"\\\r\n]|\\[^"n\r\n])+)*)"#,
+        r#"(?:[+-]|[ \t]*\d+(?:\\t|\t|→|:|[ \t]*\|))?"#,
+        r#"[ \t]*(?:-[ \t]+)?(?:\\?["'])?[\w.-]*(?:key|token|secret|password|passwd|pwd|credentials?)[\w.-]*(?:\\?["'])?"#,
+        r#"[ \t]*:[ \t]*(?:[|>](?:[+-][1-9]?|[1-9][+-]?)?)?[ \t]*(?:#(?:[^"\\\r\n]|\\[^"n\r\n])*)?\\n)"#,
+        r#"((?:(?:[+-]|[ \t]*\d+(?:\\t|\t|→|:|[ \t]*\|))?[ \t]*\\n)*"#,
+        r#"(?:[+-]|[ \t]*\d+(?:\\t|\t|→|:|[ \t]*\|))?[ \t]+(?:[^"\\\r\n]|\\[^"n\r\n])+"#,
+        r#"(?:\\n(?:(?:[+-]|[ \t]*\d+(?:\\t|\t|→|:|[ \t]*\|))?[ \t]*\\n)*"#,
+        r#"(?:[+-]|[ \t]*\d+(?:\\t|\t|→|:|[ \t]*\|))?[ \t]+(?:[^"\\\r\n]|\\[^"n\r\n])+)*)"#,
     ))
     .expect("valid escaped YAML block scalar regex")
 });
@@ -40,11 +47,11 @@ static ESCAPED_YAML_BLOCK_SCALAR_RE: LazyLock<Regex> = LazyLock::new(|| {
 static YAML_ENV_VAR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?im)"#,
-        r#"((?:^[ \t]*(?:\d+(?:\t|:[ \t]|[ \t]*\|[ \t]))?[ \t]*(?:-[ \t]+)?)?"#,
+        r#"((?:^(?:[+-]|[ \t]*\d+(?:\t|→|:|[ \t]*\|))?[ \t]*(?:-[ \t]+)?)?"#,
         r#"(?:\\?["'])?(?:name|key)(?:\\?["'])?[ \t]*:[ \t]*(?:\\?["'])?"#,
         r#"[\w.-]*(?:key|token|secret|password|passwd|pass|pwd|authorization|credentials?)[\w.-]*"#,
         r#"(?:\\?["'])?[ \t]*(?:\r?\n|\\n)"#,
-        r#"[ \t]*(?:\d+(?:\\t|\t|:[ \t]|[ \t]*\|[ \t]))?[ \t]*"#,
+        r#"(?:[+-]|[ \t]*\d+(?:\\t|\t|→|:|[ \t]*\|))?[ \t]*"#,
         r#"(?:\\?["'])?value(?:\\?["'])?[ \t]*:[ \t]*)"#,
         r#"(?:\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)"#,
         r#"|"(?:\\"|[^"\r\n])*(?:"|$)"#,
@@ -52,6 +59,20 @@ static YAML_ENV_VAR_RE: LazyLock<Regex> = LazyLock::new(|| {
         r#"|(?:[^"\\\r\n]|\\[^"n\r\n])+)"#,
     ))
     .expect("valid YAML env var regex")
+});
+
+static JSON_ENV_VAR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)"#,
+        r#"((?:\\?["'])(?:name|key)(?:\\?["'])[ \t]*:[ \t]*(?:\\?["'])"#,
+        r#"[\w.-]*(?:key|token|secret|password|passwd|pass|pwd|authorization|credentials?)[\w.-]*"#,
+        r#"(?:\\?["'])[ \t]*,[ \t]*(?:\\?["'])value(?:\\?["'])[ \t]*:[ \t]*)"#,
+        r#"(?:\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)"#,
+        r#"|"(?:\\"|[^"\r\n])*(?:"|$)"#,
+        r#"|'(?:\\'|[^'\r\n])*(?:'|$)"#,
+        r#"|[^\r\n,}\]]+)"#,
+    ))
+    .expect("valid JSON env var regex")
 });
 
 static SETDEFAULT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -138,18 +159,35 @@ static PROVIDER_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 static GENERIC_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?im)"#,
-        r#"(?P<p1>\b[A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|AUTHORIZATION|CREDENTIALS?)[A-Z0-9_.-]*(?:\\?["'])?(?:[ \t]*\])?"#,
-        r#"(?:[ \t]*:[ \t]*[A-Za-z0-9_<>\[\]|&' ]+|[ \t]+[A-Za-z0-9_*\[\].]+)?[ \t]*(?::=|=>|==|=)[ \t]*)"#,
+        // Typed declarations gated strictly on an explicit declaration keyword.
+        r#"(?P<p0>\b(?:const|let|var|static|final|val)[ \t]+(?:mut[ \t]+)?[A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|AUTHORIZATION|CREDENTIALS?)[A-Z0-9_.-]*(?:[ \t]*:[ \t]*[A-Za-z0-9_<>\[\]|&',.?* ]+|[ \t]+[A-Za-z0-9_*\[\].]+)[ \t]*=[ \t]*)"#,
         r#"(?:\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)"#,
         r#"|"(?:\\"|[^"\r\n])*(?:"|$)"#,
         r#"|'(?:\\'|[^'\r\n])*(?:'|$)"#,
+        r#"|(?:(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)[ \t]+)?[^\s=;][^\s;]*)"#,
+        // Assignment and equality operators (:=, =>, ===, ==, =): no untagged type-annotation span.
+        r#"|(?P<p1>\b[A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|AUTHORIZATION|CREDENTIALS?)[A-Z0-9_.-]*(?:\\?["'])?(?:[ \t]*\])?[ \t]*(?::=|=>|===|==|=)[ \t]*)"#,
+        r#"(?:(?:(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)[ \t]+)?\[REDACTED\]"#,
+        r#"|[\[{][^\r\n]*"#,
+        r#"|\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)"#,
+        r#"|"(?:\\"|[^"\r\n])*(?:"|$)"#,
+        r#"|'(?:\\'|[^'\r\n])*(?:'|$)"#,
         r#"|(?:(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)[ \t]+)?\S+)"#,
-        r#"|(?P<p2>\b[A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)[A-Z0-9_.-]*(?:\\?["'])?(?:[ \t]*\])?[ \t]*:[ \t]*)"#,
+        // Quoted key + colon ("key": ..., 'key': ..., \"key\": ...): JSON/dict delimiter stops.
+        r#"|(?P<p2>(?:\\"[A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)[A-Z0-9_.-]*\\"|"[A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)[A-Z0-9_.-]*"|'[A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)[A-Z0-9_.-]*')[ \t]*:[ \t]*)"#,
         r#"(?:\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)"#,
         r#"|"(?:\\"|[^"\r\n])*(?:"|$)"#,
         r#"|'(?:\\'|[^'\r\n])*(?:'|$)"#,
         r#"|(?:(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)[ \t]+)?\[REDACTED\]"#,
+        r#"|[\[{][^\r\n]*"#,
         r#"|(?:[^\r\n"',}\];|&\\]|\\[^"n\r\n])+)"#,
+        // Unquoted key + colon (plain text / YAML / logs): redact unquoted values through EOL.
+        r#"|(?P<p3>\b[A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)[A-Z0-9_.-]*[ \t]*:[ \t]*)"#,
+        r#"(?:\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)"#,
+        r#"|"(?:\\"|[^"\r\n])*(?:"|$)"#,
+        r#"|'(?:\\'|[^'\r\n])*(?:'|$)"#,
+        r#"|(?:(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)[ \t]+)?\[REDACTED\]"#,
+        r#"|[^\r\n]+)"#,
     ))
     .expect("valid generic secret assignment regex")
 });
@@ -176,7 +214,7 @@ static AWS_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn replace_named_prefix(caps: &Captures<'_>) -> String {
-    let prefix = ["p1", "p2", "p3", "p4", "p5", "p6", "p7"]
+    let prefix = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"]
         .into_iter()
         .find_map(|name| caps.name(name))
         .map(|m| m.as_str())
@@ -191,8 +229,12 @@ fn is_sensitive_json_key(key: &str) -> bool {
     }
     if lower.ends_with("_key")
         || lower.ends_with("-key")
+        || lower.ends_with("_keys")
+        || lower.ends_with("-keys")
         || lower.ends_with("_token")
         || lower.ends_with("-token")
+        || lower.ends_with("_tokens")
+        || lower.ends_with("-tokens")
         || lower.ends_with("_secret")
         || lower.ends_with("-secret")
         || lower.ends_with("_password")
@@ -236,7 +278,217 @@ fn is_sensitive_json_key(key: &str) -> bool {
 }
 
 const MAX_JSON_REDACT_DEPTH: usize = 4;
-const MAX_EMBEDDED_JSON_ATTEMPTS: usize = 64;
+const MAX_FAILED_JSON_ATTEMPTS: usize = 256;
+const MAX_FAILED_JSON_PARSE_BYTES: usize = 128 * 1024;
+
+fn preceded_by_sensitive_label(prefix: &str) -> bool {
+    let s = prefix.trim_end();
+    let s = if let Some(rest) = s.strip_suffix(":=") {
+        rest
+    } else if let Some(rest) = s.strip_suffix("=>") {
+        rest
+    } else if let Some(rest) = s.strip_suffix("===") {
+        rest
+    } else if let Some(rest) = s.strip_suffix("==") {
+        rest
+    } else if let Some(rest) = s.strip_suffix(':') {
+        rest
+    } else if let Some(rest) = s.strip_suffix('=') {
+        rest
+    } else {
+        return false;
+    };
+    let mut s = s.trim_end_matches([' ', '\t']);
+    if let Some(rest) = s.strip_suffix(']') {
+        s = rest.trim_end_matches([' ', '\t']);
+    }
+    if let Some(rest) = s.strip_suffix("\\\"") {
+        s = rest;
+    } else if let Some(rest) = s.strip_suffix('"') {
+        s = rest;
+    } else if let Some(rest) = s.strip_suffix('\'') {
+        s = rest;
+    }
+    let bytes = s.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-') {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    if start == bytes.len() {
+        return false;
+    }
+    is_sensitive_json_key(&s[start..])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmbeddedJsonCandidate {
+    None,
+    Plain,
+    Escaped,
+}
+
+fn next_non_ws_index(bytes: &[u8], start: usize) -> Option<usize> {
+    bytes[start..]
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|rel| start + rel)
+}
+
+fn classify_embedded_json_candidate(
+    input: &str,
+    scan: usize,
+    last_close_brace: Option<usize>,
+    last_close_bracket: Option<usize>,
+) -> EmbeddedJsonCandidate {
+    let bytes = input.as_bytes();
+    match bytes[scan] {
+        b'{' => {
+            if last_close_brace.is_none_or(|last| last <= scan) {
+                return EmbeddedJsonCandidate::None;
+            }
+            let Some(idx) = next_non_ws_index(bytes, scan + 1) else {
+                return EmbeddedJsonCandidate::None;
+            };
+            if bytes[idx] == b'"' {
+                EmbeddedJsonCandidate::Plain
+            } else if bytes[idx] == b'\\' && idx + 1 < bytes.len() && bytes[idx + 1] == b'"' {
+                EmbeddedJsonCandidate::Escaped
+            } else {
+                EmbeddedJsonCandidate::None
+            }
+        }
+        b'[' => {
+            if last_close_bracket.is_none_or(|last| last <= scan) {
+                return EmbeddedJsonCandidate::None;
+            }
+            let Some(idx) = next_non_ws_index(bytes, scan + 1) else {
+                return EmbeddedJsonCandidate::None;
+            };
+            if bytes[idx] == b'\\' && idx + 1 < bytes.len() && bytes[idx + 1] == b'"' {
+                EmbeddedJsonCandidate::Escaped
+            } else if bytes[idx] == b'{' {
+                if let Some(inner_idx) = next_non_ws_index(bytes, idx + 1)
+                    && bytes[inner_idx] == b'\\'
+                    && inner_idx + 1 < bytes.len()
+                    && bytes[inner_idx + 1] == b'"'
+                {
+                    EmbeddedJsonCandidate::Escaped
+                } else {
+                    EmbeddedJsonCandidate::Plain
+                }
+            } else if matches!(bytes[idx], b'[' | b'"')
+                || (preceded_by_sensitive_label(&input[..scan])
+                    && matches!(bytes[idx], b']' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9'))
+            {
+                EmbeddedJsonCandidate::Plain
+            } else {
+                EmbeddedJsonCandidate::None
+            }
+        }
+        _ => EmbeddedJsonCandidate::None,
+    }
+}
+
+fn extract_escaped_json(slice: &str, max_bytes: usize) -> Result<(Value, usize), usize> {
+    let bytes = slice.as_bytes();
+    let limit = bytes.len().min(max_bytes);
+    let mut unescaped = String::new();
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut i = 0;
+
+    while i < limit {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' {
+                if i + 1 >= limit {
+                    return Err(i + 1);
+                }
+                match bytes[i + 1] {
+                    b'"' => {
+                        unescaped.push('"');
+                        in_string = false;
+                        i += 2;
+                    }
+                    b'\\' => {
+                        if i + 3 < limit && bytes[i + 2] == b'\\' && bytes[i + 3] == b'"' {
+                            unescaped.push_str("\\\"");
+                            i += 4;
+                        } else if i + 2 < limit && bytes[i + 2] == b'"' {
+                            unescaped.push_str("\\\"");
+                            i += 3;
+                        } else if i + 2 < limit
+                            && matches!(
+                                bytes[i + 2],
+                                b'n' | b'r' | b't' | b'b' | b'f' | b'/' | b'u'
+                            )
+                        {
+                            unescaped.push('\\');
+                            i += 2;
+                        } else {
+                            unescaped.push_str("\\\\");
+                            i += 2;
+                        }
+                    }
+                    _ => {
+                        let ch = slice[i + 1..].chars().next().unwrap();
+                        unescaped.push('\\');
+                        unescaped.push(ch);
+                        i += 1 + ch.len_utf8();
+                    }
+                }
+            } else if b == b'"' || b == b'\n' || b == b'\r' {
+                return Err(i + 1);
+            } else {
+                let ch = slice[i..].chars().next().unwrap();
+                unescaped.push(ch);
+                i += ch.len_utf8();
+            }
+        } else {
+            match b {
+                b'\\' if i + 1 < limit && bytes[i + 1] == b'"' => {
+                    unescaped.push('"');
+                    in_string = true;
+                    i += 2;
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    unescaped.push(b as char);
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    if depth == 0 {
+                        return Err(i + 1);
+                    }
+                    depth -= 1;
+                    unescaped.push(b as char);
+                    i += 1;
+                    if depth == 0 {
+                        return match serde_json::from_str::<Value>(&unescaped) {
+                            Ok(val @ (Value::Object(_) | Value::Array(_))) => Ok((val, i)),
+                            _ => Err(i),
+                        };
+                    }
+                }
+                b'"' => {
+                    return Err(i + 1);
+                }
+                _ => {
+                    let ch = slice[i..].chars().next().unwrap();
+                    unescaped.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+    }
+
+    Err(i.max(1))
+}
 
 fn redact_yaml_block_scalars(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -249,8 +501,12 @@ fn redact_yaml_block_scalars(input: &str) -> String {
             break;
         };
         let header = caps.get(0).expect("full match");
-        let has_lineno = caps.name("lineno").is_some();
-        let base_indent = caps.name("indent").map_or(0, |m| m.as_str().len());
+        let is_lineno = caps.name("lineno").is_some();
+        let is_diff = caps.name("diff_plus").is_some() || caps.name("diff_minus").is_some();
+        let base_indent = ["i_lineno", "i_plus", "i_minus", "i_plain"]
+            .into_iter()
+            .find_map(|name| caps.name(name))
+            .map_or(0, |m| m.as_str().len());
 
         out.push_str(&input[pos..header.end()]);
 
@@ -268,12 +524,14 @@ fn redact_yaml_block_scalars(input: &str) -> String {
                 input.len()
             };
             let raw_line = input[cursor..line_end].trim_end_matches('\r');
-            let line = if has_lineno {
+            let line = if is_lineno {
                 if let Some(m) = LINE_NUMBER_PREFIX_RE.find(raw_line) {
                     &raw_line[m.end()..]
                 } else {
                     raw_line
                 }
+            } else if is_diff {
+                raw_line.strip_prefix(['+', '-', ' ']).unwrap_or(raw_line)
             } else {
                 raw_line
             };
@@ -304,6 +562,24 @@ fn redact_yaml_block_scalars(input: &str) -> String {
     out
 }
 
+fn json_error_byte_offset(slice: &str, line: usize, col: usize) -> usize {
+    if line <= 1 {
+        return col.max(1).min(slice.len());
+    }
+    let mut current_line = 1usize;
+    let mut offset = 0usize;
+    for (idx, &b) in slice.as_bytes().iter().enumerate() {
+        if b == b'\n' {
+            current_line += 1;
+            offset = idx + 1;
+            if current_line == line {
+                break;
+            }
+        }
+    }
+    offset.saturating_add(col).max(1).min(slice.len())
+}
+
 fn redact_embedded_json(input: &str, depth: usize) -> String {
     let bytes = input.as_bytes();
     let last_close_brace = bytes.iter().rposition(|&b| b == b'}');
@@ -311,68 +587,118 @@ fn redact_embedded_json(input: &str, depth: usize) -> String {
     if last_close_brace.is_none() && last_close_bracket.is_none() {
         return input.to_owned();
     }
+    let tail_close_end = last_close_brace
+        .into_iter()
+        .chain(last_close_bracket)
+        .max()
+        .map(|i| i + 1);
 
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
     let mut scan = 0;
-    let mut attempts = 0;
+    let mut failed_attempts = 0;
+    let mut failed_bytes = 0;
+    let mut first_failed_scan: Option<usize> = None;
 
-    while scan < bytes.len() && attempts < MAX_EMBEDDED_JSON_ATTEMPTS {
-        let b = bytes[scan];
-        let is_candidate = match b {
-            b'{' => {
-                if last_close_brace.is_none_or(|last| last <= scan) {
-                    false
-                } else {
-                    let next_non_ws = bytes[scan + 1..]
-                        .iter()
-                        .copied()
-                        .find(|c| !c.is_ascii_whitespace());
-                    matches!(next_non_ws, Some(b'"' | b'}'))
-                }
-            }
-            b'[' => {
-                if last_close_bracket.is_none_or(|last| last <= scan) {
-                    false
-                } else {
-                    let next_non_ws = bytes[scan + 1..]
-                        .iter()
-                        .copied()
-                        .find(|c| !c.is_ascii_whitespace());
-                    matches!(
-                        next_non_ws,
-                        Some(b'{' | b'[' | b'"' | b']' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9')
-                    )
-                }
-            }
-            _ => false,
-        };
-
-        if !is_candidate {
+    while scan < bytes.len() {
+        let candidate =
+            classify_embedded_json_candidate(input, scan, last_close_brace, last_close_bracket);
+        if candidate == EmbeddedJsonCandidate::None {
             scan += 1;
             continue;
         }
 
-        attempts += 1;
-        let mut de = serde_json::Deserializer::from_str(&input[scan..]).into_iter::<Value>();
-        if let Some(Ok(val @ (Value::Object(_) | Value::Array(_)))) = de.next() {
-            let consumed = de.byte_offset();
-            if consumed > 0 {
-                out.push_str(&input[cursor..scan]);
-                if depth >= MAX_JSON_REDACT_DEPTH {
-                    out.push_str("[REDACTED]");
-                } else {
-                    let redacted_val = redact_json_value_with_depth(&val, depth + 1);
-                    if let Ok(serialized) = serde_json::to_string(&redacted_val) {
-                        out.push_str(&serialized);
-                    } else {
-                        out.push_str("[REDACTED]");
+        let sensitive_prefix = preceded_by_sensitive_label(&input[..scan]);
+        match candidate {
+            EmbeddedJsonCandidate::None => unreachable!(),
+            EmbeddedJsonCandidate::Plain => {
+                let mut de =
+                    serde_json::Deserializer::from_str(&input[scan..]).into_iter::<Value>();
+                match de.next() {
+                    Some(Ok(val @ (Value::Object(_) | Value::Array(_))))
+                        if de.byte_offset() > 0 =>
+                    {
+                        let consumed = de.byte_offset();
+                        out.push_str(&input[cursor..scan]);
+                        if sensitive_prefix || depth >= MAX_JSON_REDACT_DEPTH {
+                            out.push_str("\"[REDACTED]\"");
+                        } else {
+                            let redacted_val = redact_json_value_with_depth(&val, depth + 1);
+                            if let Ok(serialized) = serde_json::to_string(&redacted_val) {
+                                out.push_str(&serialized);
+                            } else {
+                                out.push_str("\"[REDACTED]\"");
+                            }
+                        }
+                        cursor = scan + consumed;
+                        scan = cursor;
+                        first_failed_scan = None;
+                        continue;
+                    }
+                    Some(Err(err)) => {
+                        first_failed_scan.get_or_insert(scan);
+                        failed_attempts += 1;
+                        failed_bytes +=
+                            json_error_byte_offset(&input[scan..], err.line(), err.column());
+                    }
+                    _ => {
+                        first_failed_scan.get_or_insert(scan);
+                        failed_attempts += 1;
+                        failed_bytes += de.byte_offset().max(1);
                     }
                 }
-                cursor = scan + consumed;
-                scan = cursor;
-                continue;
             }
+            EmbeddedJsonCandidate::Escaped => {
+                let remaining_budget = MAX_FAILED_JSON_PARSE_BYTES
+                    .saturating_sub(failed_bytes)
+                    .max(1);
+                match extract_escaped_json(&input[scan..], remaining_budget) {
+                    Ok((val, consumed)) if consumed > 0 => {
+                        out.push_str(&input[cursor..scan]);
+                        if sensitive_prefix || depth >= MAX_JSON_REDACT_DEPTH {
+                            out.push_str("\\\"[REDACTED]\\\"");
+                        } else {
+                            let redacted_val = redact_json_value_with_depth(&val, depth + 1);
+                            if let Ok(serialized) = serde_json::to_string(&redacted_val)
+                                && let Ok(escaped) = serde_json::to_string(&serialized)
+                                && escaped.len() >= 2
+                            {
+                                out.push_str(&escaped[1..escaped.len() - 1]);
+                            } else {
+                                out.push_str("\\\"[REDACTED]\\\"");
+                            }
+                        }
+                        cursor = scan + consumed;
+                        scan = cursor;
+                        first_failed_scan = None;
+                        continue;
+                    }
+                    Ok(_) => {
+                        first_failed_scan.get_or_insert(scan);
+                        failed_attempts += 1;
+                        failed_bytes += 1;
+                    }
+                    Err(bytes_scanned) => {
+                        first_failed_scan.get_or_insert(scan);
+                        failed_attempts += 1;
+                        failed_bytes += bytes_scanned.max(1);
+                    }
+                }
+            }
+        }
+
+        if failed_attempts >= MAX_FAILED_JSON_ATTEMPTS
+            || failed_bytes >= MAX_FAILED_JSON_PARSE_BYTES
+        {
+            let fail_start = first_failed_scan.unwrap_or(scan);
+            if let Some(end) = tail_close_end
+                && end > fail_start
+            {
+                out.push_str(&input[cursor..fail_start]);
+                out.push_str("[REDACTED]");
+                cursor = end;
+            }
+            break;
         }
         scan += 1;
     }
@@ -401,6 +727,7 @@ fn redact_secrets_regexes(input: &str) -> String {
     let s = redact_yaml_block_scalars(&s);
     let s = ESCAPED_YAML_BLOCK_SCALAR_RE.replace_all(&s, "${1}  [REDACTED]");
     let s = YAML_ENV_VAR_RE.replace_all(&s, "${1}[REDACTED]");
+    let s = JSON_ENV_VAR_RE.replace_all(&s, "${1}[REDACTED]");
     let s = SETDEFAULT_RE.replace_all(&s, "${1}[REDACTED]");
     let s = HIGH_ENTROPY_HEADER_RE.replace_all(&s, "${1}[REDACTED]");
     let s = URL_USERPASS_RE.replace_all(&s, "${1}[REDACTED]@");
@@ -1127,5 +1454,230 @@ mod tests {
             elapsed2 < std::time::Duration::from_secs(1),
             "hostile paired braces took {elapsed2:?}"
         );
+    }
+
+    #[test]
+    fn r4_1_redacts_unquoted_values_with_punctuation_and_backslashes() {
+        let cases = [
+            ("password: abc,X_COMMA_SECRET", "X_COMMA_SECRET"),
+            ("password: abc&X_AMP_SECRET", "X_AMP_SECRET"),
+            ("password: abc;X_SEMI_SECRET", "X_SEMI_SECRET"),
+            ("password: abc}X_BRACE_SECRET", "X_BRACE_SECRET"),
+            ("password: abc|X_PIPE_SECRET", "X_PIPE_SECRET"),
+            (r"password: abc\nX_BSLASH_SECRET", "X_BSLASH_SECRET"),
+            ("api_keys: [\"k1\",\"X_ARRAY_SECRET\"]", "X_ARRAY_SECRET"),
+            ("api_keys: [\"k1\",\"X_UNCLOSED_ARR", "X_UNCLOSED_ARR"),
+            ("password=abc,X_EQ_COMMA", "X_EQ_COMMA"),
+            ("password=abc&X_EQ_AMP", "X_EQ_AMP"),
+            ("password=abc;X_EQ_SEMI", "X_EQ_SEMI"),
+            ("secrets={\"db\":\"one two X_UNCLOSED_OBJ", "X_UNCLOSED_OBJ"),
+        ];
+        for (input, secret) in cases {
+            let out = redact_secrets(input);
+            assert!(
+                !out.contains(secret),
+                "R4-1 leaked '{secret}' from '{input}', got: {out}"
+            );
+            assert!(
+                out.contains("[REDACTED]"),
+                "expected [REDACTED] for '{input}', got: {out}"
+            );
+        }
+        let arr_out = redact_secrets("api_keys: [\"k1\",\"X_ARRAY_SECRET\"]");
+        assert!(
+            !arr_out.contains("k1"),
+            "leaked k1 from api_keys: {arr_out}"
+        );
+    }
+
+    #[test]
+    fn r4_2_redacts_next_line_indented_secret_values_without_eating_siblings() {
+        let direct = redact_secrets("password:\n  NEXTLINE_SECRET_VAL");
+        assert!(
+            !direct.contains("NEXTLINE_SECRET_VAL"),
+            "R4-2 leaked next-line secret: {direct}"
+        );
+        assert!(direct.contains("[REDACTED]"));
+
+        let with_sibling = redact_secrets(
+            "password:\n  NEXTLINE_SECRET_1\n  NEXTLINE_SECRET_2\nhost: safe.example.com\n",
+        );
+        assert!(!with_sibling.contains("NEXTLINE_SECRET_1"));
+        assert!(!with_sibling.contains("NEXTLINE_SECRET_2"));
+        assert!(
+            with_sibling.contains("host: safe.example.com"),
+            "ate sibling key: {with_sibling}"
+        );
+
+        let empty_val_sibling = redact_secrets("password:\nhost: safe.example.com\n");
+        assert!(
+            empty_val_sibling.contains("host: safe.example.com"),
+            "ate same-indent sibling after empty password: {empty_val_sibling}"
+        );
+
+        let req = ScoreRequest {
+            goal: "debug:\npassword:\n  GOAL_NEXTLINE_SECRET".to_owned(),
+            candidates: Vec::new(),
+        };
+        let redacted_req = redact_score_request(&req);
+        assert!(
+            !redacted_req.goal.contains("GOAL_NEXTLINE_SECRET"),
+            "R4-2 leaked in ScoreRequest.goal: {}",
+            redacted_req.goal
+        );
+    }
+
+    #[test]
+    fn r4_3_redacts_entire_inline_json_after_sensitive_label() {
+        let c1 = redact_secrets(r#"credentials: {"user":"alice_cred","value":"CRED_JSON_SECRET"}"#);
+        assert!(
+            !c1.contains("alice_cred"),
+            "leaked user in credentials: {c1}"
+        );
+        assert!(
+            !c1.contains("CRED_JSON_SECRET"),
+            "leaked value in credentials: {c1}"
+        );
+        assert!(c1.contains("credentials: [REDACTED]"), "got: {c1}");
+
+        let c2 = redact_secrets(r#"secrets={"db":"one two DB_SECRETS_VAL"}"#);
+        assert!(!c2.contains("one two"), "leaked db prefix in secrets: {c2}");
+        assert!(
+            !c2.contains("DB_SECRETS_VAL"),
+            "leaked db secret in secrets: {c2}"
+        );
+        assert!(c2.contains("secrets=[REDACTED]"), "got: {c2}");
+
+        let c3 = redact_secrets(r#"api_keys: ["k1_secret","k2_secret"]"#);
+        assert!(!c3.contains("k1_secret"), "leaked k1_secret: {c3}");
+        assert!(!c3.contains("k2_secret"), "leaked k2_secret: {c3}");
+        assert!(c3.contains("api_keys: [REDACTED]"), "got: {c3}");
+    }
+
+    #[test]
+    fn r4_4_embedded_json_does_not_fail_open_after_many_valid_or_non_json_brackets() {
+        let trailing = r#"{"name":"API_KEY","value":"TRAILING_JSON_SECRET"}"#;
+
+        let jsonl = format!("{}{trailing}", "{\"a\":1}\n".repeat(70));
+        let out_jsonl = redact_secrets(&jsonl);
+        assert!(
+            !out_jsonl.contains("TRAILING_JSON_SECRET"),
+            "leaked after 70 JSONL lines"
+        );
+        assert!(out_jsonl.contains("{\"a\":1}"));
+
+        let refs = format!("{}{trailing}", "see footnote [1]\n".repeat(70));
+        let out_refs = redact_secrets(&refs);
+        assert!(
+            !out_refs.contains("TRAILING_JSON_SECRET"),
+            "leaked after 70 [1] refs"
+        );
+
+        let idx_lines = format!("{}{trailing}", "let x = a[0];\n".repeat(70));
+        let out_idx = redact_secrets(&idx_lines);
+        assert!(
+            !out_idx.contains("TRAILING_JSON_SECRET"),
+            "leaked after 70 a[0] lines"
+        );
+
+        let log_lines = format!(
+            "{}{trailing}",
+            "[2027-01-02T00:00:00Z] INFO ok\n".repeat(70)
+        );
+        let out_logs = redact_secrets(&log_lines);
+        assert!(
+            !out_logs.contains("TRAILING_JSON_SECRET"),
+            "leaked after 70 timestamp log lines"
+        );
+
+        // Even when the failed-parse budget is intentionally exhausted by 300 malformed JSON
+        // fragments, redaction must fail closed instead of leaking the trailing JSON secret.
+        let hostile_budget = format!("{}{trailing}", "{\"broken\": ".repeat(300));
+        let out_hostile = redact_secrets(&hostile_budget);
+        assert!(
+            !out_hostile.contains("TRAILING_JSON_SECRET"),
+            "failed open after exhausting failed-parse budget"
+        );
+        assert!(out_hostile.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn r4_5_no_secret_kept_in_prefix_for_base64_and_plain_lines_while_typed_decls_work() {
+        let b64 = redact_secrets("password: dG9wLXNlY3JldA==");
+        assert!(
+            !b64.contains("dG9wLXNlY3JldA"),
+            "R4-5 leaked base64 secret in prefix: {b64}"
+        );
+        assert_eq!(b64, "password: [REDACTED]");
+
+        let login = redact_secrets("login password: LOGIN_PASS_SECRET host=db1");
+        assert!(
+            !login.contains("LOGIN_PASS_SECRET"),
+            "R4-5 leaked login password in prefix: {login}"
+        );
+        assert_eq!(login, "login password: [REDACTED]");
+
+        let typed = concat!(
+            "const password: string = \"TS_TYPED_R4_SECRET\"\n",
+            "var password string = \"GO_TYPED_R4_SECRET\"\n",
+            "const API_KEY: &'static str = \"RUST_TYPED_R4_SECRET\";\n",
+        );
+        let out_typed = redact_secrets(typed);
+        for secret in [
+            "TS_TYPED_R4_SECRET",
+            "GO_TYPED_R4_SECRET",
+            "RUST_TYPED_R4_SECRET",
+        ] {
+            assert!(
+                !out_typed.contains(secret),
+                "leaked typed decl secret '{secret}': {out_typed}"
+            );
+        }
+        assert!(out_typed.contains("const password: string = [REDACTED]"));
+        assert!(out_typed.contains("var password string = [REDACTED]"));
+        assert!(out_typed.contains("const API_KEY: &'static str = [REDACTED];"));
+    }
+
+    #[test]
+    fn should_fix_diff_grep_arrow_prefixes_and_escaped_json_log_line() {
+        let prefixed = concat!(
+            "+password: |\n+  DIFF_YAML_SECRET\n host: diff_ctx.example.com\n",
+            "-password: |\n-  DIFF_DEL_YAML_SECRET\n-host: del.example.com\n",
+            "- password: |\n  LIST_YAML_SECRET\nhost: list_sibling.example.com\n",
+            "12:password: |\n13:  GREP_YAML_SECRET\n14:host: grep.example.com\n",
+            "1→password: |\n2→  ARROW_YAML_SECRET\n3→host: arrow.example.com\n",
+            "+- name: API_KEY\n+  value: DIFF_K8S_SECRET\n",
+            "12:- name: API_KEY\n13:  value: GREP_K8S_SECRET\n",
+            "1→- name: API_KEY\n2→  value: ARROW_K8S_SECRET\n",
+        );
+        let out_prefixed = redact_secrets(prefixed);
+        for secret in [
+            "DIFF_YAML_SECRET",
+            "DIFF_DEL_YAML_SECRET",
+            "LIST_YAML_SECRET",
+            "GREP_YAML_SECRET",
+            "ARROW_YAML_SECRET",
+            "DIFF_K8S_SECRET",
+            "GREP_K8S_SECRET",
+            "ARROW_K8S_SECRET",
+        ] {
+            assert!(
+                !out_prefixed.contains(secret),
+                "leaked prefixed secret '{secret}':\n{out_prefixed}"
+            );
+        }
+        assert!(out_prefixed.contains("host: diff_ctx.example.com"));
+        assert!(out_prefixed.contains("host: del.example.com"));
+        assert!(out_prefixed.contains("host: list_sibling.example.com"));
+        assert!(out_prefixed.contains("host: grep.example.com"));
+        assert!(out_prefixed.contains("host: arrow.example.com"));
+
+        let escaped_log = r#"log: {\"credentials\":{\"value\":\"ESCAPED_JSON_LOG_SECRET\"}}"#;
+        let out_esc = redact_secrets(escaped_log);
+        assert!(
+            !out_esc.contains("ESCAPED_JSON_LOG_SECRET"),
+            "leaked escaped JSON log secret: {out_esc}"
+        );
+        assert!(out_esc.contains("[REDACTED]"));
     }
 }
