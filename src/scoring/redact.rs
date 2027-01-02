@@ -14,16 +14,56 @@ static PEM_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static YAML_BLOCK_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?im)^(?P<indent>[ \t]*)(?:-[ \t]+)?[\w.-]*(?:key|token|secret|password|passwd|pwd)[\w.-]*[ \t]*:[ \t]*[|>][-+]?[ \t]*\r?\n",
+        r#"(?im)^(?P<lineno>[ \t]*\d+(?:\t|:[ \t]|[ \t]*\|[ \t]))?(?P<indent>[ \t]*)(?:-[ \t]+)?(?:\\?["'])?[\w.-]*(?:key|token|secret|password|passwd|pwd|credentials?)[\w.-]*(?:\\?["'])?[ \t]*:[ \t]*[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n"#,
     )
     .expect("valid YAML block scalar header regex")
 });
 
+static LINE_NUMBER_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[ \t]*\d+(?:\t|:[ \t]?|[ \t]*\|[ \t]?)").expect("valid line-number prefix regex")
+});
+
 static ESCAPED_YAML_BLOCK_SCALAR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)((?:^|\\n|[ \t"'])(?:-[ \t]+)?[\w.-]*(?:key|token|secret|password|passwd|pwd)[\w.-]*[ \t]*:[ \t]*[|>][-+]?[ \t]*\\n)((?:[ \t]*\\n)*[ \t]+(?:[^"\\\r\n]|\\[^"n\r\n])+(?:\\n(?:[ \t]*\\n)*[ \t]+(?:[^"\\\r\n]|\\[^"n\r\n])+)*)"#,
-    )
+    Regex::new(concat!(
+        r#"(?i)((?:^|\\n|[ \t"'])"#,
+        r#"(?:[ \t]*\d+(?:\\t|\t|:[ \t]|[ \t]*\|[ \t]))?"#,
+        r#"(?:-[ \t]+)?(?:\\?["'])?[\w.-]*(?:key|token|secret|password|passwd|pwd|credentials?)[\w.-]*(?:\\?["'])?"#,
+        r#"[ \t]*:[ \t]*[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#(?:[^"\\\r\n]|\\[^"n\r\n])*)?\\n)"#,
+        r#"((?:[ \t]*(?:\d+(?:\\t|\t|:[ \t]?|[ \t]*\|[ \t]?))?[ \t]*\\n)*"#,
+        r#"(?:[ \t]*\d+(?:\\t|\t|:[ \t]|[ \t]*\|[ \t]))?[ \t]+(?:[^"\\\r\n]|\\[^"n\r\n])+"#,
+        r#"(?:\\n(?:[ \t]*(?:\d+(?:\\t|\t|:[ \t]?|[ \t]*\|[ \t]?))?[ \t]*\\n)*"#,
+        r#"(?:[ \t]*\d+(?:\\t|\t|:[ \t]|[ \t]*\|[ \t]))?[ \t]+(?:[^"\\\r\n]|\\[^"n\r\n])+)*)"#,
+    ))
     .expect("valid escaped YAML block scalar regex")
+});
+
+static YAML_ENV_VAR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?im)"#,
+        r#"((?:^[ \t]*(?:\d+(?:\t|:[ \t]|[ \t]*\|[ \t]))?[ \t]*(?:-[ \t]+)?)?"#,
+        r#"(?:\\?["'])?(?:name|key)(?:\\?["'])?[ \t]*:[ \t]*(?:\\?["'])?"#,
+        r#"[\w.-]*(?:key|token|secret|password|passwd|pass|pwd|authorization|credentials?)[\w.-]*"#,
+        r#"(?:\\?["'])?[ \t]*(?:\r?\n|\\n)"#,
+        r#"[ \t]*(?:\d+(?:\\t|\t|:[ \t]|[ \t]*\|[ \t]))?[ \t]*"#,
+        r#"(?:\\?["'])?value(?:\\?["'])?[ \t]*:[ \t]*)"#,
+        r#"(?:\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)"#,
+        r#"|"(?:\\"|[^"\r\n])*(?:"|$)"#,
+        r#"|'(?:\\'|[^'\r\n])*(?:'|$)"#,
+        r#"|(?:[^"\\\r\n]|\\[^"n\r\n])+)"#,
+    ))
+    .expect("valid YAML env var regex")
+});
+
+static SETDEFAULT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)"#,
+        r#"(\bsetdefault[ \t]*\([ \t]*(?:\\?["'])[\w.-]*(?:key|token|secret|password|passwd|pass|pwd|authorization|credentials?)[\w.-]*(?:\\?["'])[ \t]*,[ \t]*)"#,
+        r#"(?:\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)"#,
+        r#"|"(?:\\"|[^"\r\n])*(?:"|$)"#,
+        r#"|'(?:\\'|[^'\r\n])*(?:'|$)"#,
+        r#"|[^)\r\n]+)"#,
+    ))
+    .expect("valid setdefault redaction regex")
 });
 
 static HIGH_ENTROPY_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -98,12 +138,18 @@ static PROVIDER_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 static GENERIC_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?im)"#,
-        r#"(\b[A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD)[A-Z0-9_.-]*(?:\\?["'])?(?:[ \t]*\])?"#,
-        r#"(?:(?:\s*:\s*[A-Za-z0-9_<>\[\]|& ]+|[ \t]+[A-Za-z0-9_*\[\].]+)?\s*(?::=|=>|==|=)\s*|\s*:\s*))"#,
+        r#"(?P<p1>\b[A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|AUTHORIZATION|CREDENTIALS?)[A-Z0-9_.-]*(?:\\?["'])?(?:[ \t]*\])?"#,
+        r#"(?:[ \t]*:[ \t]*[A-Za-z0-9_<>\[\]|&' ]+|[ \t]+[A-Za-z0-9_*\[\].]+)?[ \t]*(?::=|=>|==|=)[ \t]*)"#,
         r#"(?:\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)"#,
         r#"|"(?:\\"|[^"\r\n])*(?:"|$)"#,
         r#"|'(?:\\'|[^'\r\n])*(?:'|$)"#,
-        r#"|(?:(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)\s+)?\S+)"#,
+        r#"|(?:(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)[ \t]+)?\S+)"#,
+        r#"|(?P<p2>\b[A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)[A-Z0-9_.-]*(?:\\?["'])?(?:[ \t]*\])?[ \t]*:[ \t]*)"#,
+        r#"(?:\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)"#,
+        r#"|"(?:\\"|[^"\r\n])*(?:"|$)"#,
+        r#"|'(?:\\'|[^'\r\n])*(?:'|$)"#,
+        r#"|(?:(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)[ \t]+)?\[REDACTED\]"#,
+        r#"|(?:[^\r\n"',}\];|&\\]|\\[^"n\r\n])+)"#,
     ))
     .expect("valid generic secret assignment regex")
 });
@@ -190,6 +236,7 @@ fn is_sensitive_json_key(key: &str) -> bool {
 }
 
 const MAX_JSON_REDACT_DEPTH: usize = 4;
+const MAX_EMBEDDED_JSON_ATTEMPTS: usize = 64;
 
 fn redact_yaml_block_scalars(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -202,6 +249,7 @@ fn redact_yaml_block_scalars(input: &str) -> String {
             break;
         };
         let header = caps.get(0).expect("full match");
+        let has_lineno = caps.name("lineno").is_some();
         let base_indent = caps.name("indent").map_or(0, |m| m.as_str().len());
 
         out.push_str(&input[pos..header.end()]);
@@ -219,7 +267,16 @@ fn redact_yaml_block_scalars(input: &str) -> String {
             } else {
                 input.len()
             };
-            let line = input[cursor..line_end].trim_end_matches('\r');
+            let raw_line = input[cursor..line_end].trim_end_matches('\r');
+            let line = if has_lineno {
+                if let Some(m) = LINE_NUMBER_PREFIX_RE.find(raw_line) {
+                    &raw_line[m.end()..]
+                } else {
+                    raw_line
+                }
+            } else {
+                raw_line
+            };
             if line.trim().is_empty() {
                 cursor = next_cursor;
                 continue;
@@ -247,6 +304,86 @@ fn redact_yaml_block_scalars(input: &str) -> String {
     out
 }
 
+fn redact_embedded_json(input: &str, depth: usize) -> String {
+    let bytes = input.as_bytes();
+    let last_close_brace = bytes.iter().rposition(|&b| b == b'}');
+    let last_close_bracket = bytes.iter().rposition(|&b| b == b']');
+    if last_close_brace.is_none() && last_close_bracket.is_none() {
+        return input.to_owned();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    let mut scan = 0;
+    let mut attempts = 0;
+
+    while scan < bytes.len() && attempts < MAX_EMBEDDED_JSON_ATTEMPTS {
+        let b = bytes[scan];
+        let is_candidate = match b {
+            b'{' => {
+                if last_close_brace.is_none_or(|last| last <= scan) {
+                    false
+                } else {
+                    let next_non_ws = bytes[scan + 1..]
+                        .iter()
+                        .copied()
+                        .find(|c| !c.is_ascii_whitespace());
+                    matches!(next_non_ws, Some(b'"' | b'}'))
+                }
+            }
+            b'[' => {
+                if last_close_bracket.is_none_or(|last| last <= scan) {
+                    false
+                } else {
+                    let next_non_ws = bytes[scan + 1..]
+                        .iter()
+                        .copied()
+                        .find(|c| !c.is_ascii_whitespace());
+                    matches!(
+                        next_non_ws,
+                        Some(b'{' | b'[' | b'"' | b']' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9')
+                    )
+                }
+            }
+            _ => false,
+        };
+
+        if !is_candidate {
+            scan += 1;
+            continue;
+        }
+
+        attempts += 1;
+        let mut de = serde_json::Deserializer::from_str(&input[scan..]).into_iter::<Value>();
+        if let Some(Ok(val @ (Value::Object(_) | Value::Array(_)))) = de.next() {
+            let consumed = de.byte_offset();
+            if consumed > 0 {
+                out.push_str(&input[cursor..scan]);
+                if depth >= MAX_JSON_REDACT_DEPTH {
+                    out.push_str("[REDACTED]");
+                } else {
+                    let redacted_val = redact_json_value_with_depth(&val, depth + 1);
+                    if let Ok(serialized) = serde_json::to_string(&redacted_val) {
+                        out.push_str(&serialized);
+                    } else {
+                        out.push_str("[REDACTED]");
+                    }
+                }
+                cursor = scan + consumed;
+                scan = cursor;
+                continue;
+            }
+        }
+        scan += 1;
+    }
+
+    if cursor == 0 {
+        return input.to_owned();
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
 fn redact_secrets_regexes(input: &str) -> String {
     let s = PEM_RE.replace_all(input, |caps: &Captures<'_>| {
         let newlines = caps[0].bytes().filter(|&b| b == b'\n').count();
@@ -263,6 +400,8 @@ fn redact_secrets_regexes(input: &str) -> String {
     });
     let s = redact_yaml_block_scalars(&s);
     let s = ESCAPED_YAML_BLOCK_SCALAR_RE.replace_all(&s, "${1}  [REDACTED]");
+    let s = YAML_ENV_VAR_RE.replace_all(&s, "${1}[REDACTED]");
+    let s = SETDEFAULT_RE.replace_all(&s, "${1}[REDACTED]");
     let s = HIGH_ENTROPY_HEADER_RE.replace_all(&s, "${1}[REDACTED]");
     let s = URL_USERPASS_RE.replace_all(&s, "${1}[REDACTED]@");
     let s = URL_USERONLY_RE.replace_all(&s, "${1}[REDACTED]@");
@@ -274,7 +413,7 @@ fn redact_secrets_regexes(input: &str) -> String {
     let s = DB_CLI_PASS_RE.replace_all(&s, "${1}[REDACTED]");
     let s = CURL_USER_RE.replace_all(&s, "${1}[REDACTED]");
     let s = PROVIDER_PREFIX_RE.replace_all(&s, "${1}[REDACTED]");
-    let s = GENERIC_ASSIGN_RE.replace_all(&s, "${1}[REDACTED]");
+    let s = GENERIC_ASSIGN_RE.replace_all(&s, replace_named_prefix);
     let s = JWT_RE.replace_all(&s, "${1}[REDACTED JWT]");
     let s = SK_KEY_RE.replace_all(&s, "${1}[REDACTED]");
     let s = GITHUB_TOKEN_RE.replace_all(&s, "${1}[REDACTED]");
@@ -283,20 +422,22 @@ fn redact_secrets_regexes(input: &str) -> String {
 }
 
 fn redact_secrets_with_depth(input: &str, depth: usize) -> String {
-    if depth < MAX_JSON_REDACT_DEPTH {
-        let trimmed = input.trim();
-        if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
-            || (trimmed.starts_with('[') && trimmed.ends_with(']')))
-            && let Ok(parsed @ (Value::Object(_) | Value::Array(_))) =
-                serde_json::from_str::<Value>(trimmed)
-        {
-            let redacted_val = redact_json_value_with_depth(&parsed, depth + 1);
-            if let Ok(serialized) = serde_json::to_string(&redacted_val) {
-                return serialized;
-            }
+    let trimmed = input.trim();
+    if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+        && let Ok(parsed @ (Value::Object(_) | Value::Array(_))) =
+            serde_json::from_str::<Value>(trimmed)
+    {
+        if depth >= MAX_JSON_REDACT_DEPTH {
+            return "[REDACTED]".to_owned();
+        }
+        let redacted_val = redact_json_value_with_depth(&parsed, depth + 1);
+        if let Ok(serialized) = serde_json::to_string(&redacted_val) {
+            return serialized;
         }
     }
-    redact_secrets_regexes(input)
+    let with_embedded_json = redact_embedded_json(input, depth);
+    redact_secrets_regexes(&with_embedded_json)
 }
 
 /// Redacts secrets, tokens, passwords, private keys, and credentials from `input`.
@@ -808,5 +949,183 @@ mod tests {
         assert!(out.contains("config['password'] = [REDACTED]"));
         assert!(out.contains("var password string = [REDACTED]"));
         assert!(out.contains("if token == [REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_embedded_json_in_command_output_jsonl_and_logs() {
+        let cmd_out =
+            "$ cat c.json\n{\"credentials\":{\"user\":\"a\",\"value\":\"cmd_secret_val\"}}";
+        let out = redact_secrets(cmd_out);
+        assert!(
+            !out.contains("cmd_secret_val"),
+            "leaked cmd_secret_val: {out}"
+        );
+        assert!(out.contains("$ cat c.json\n"));
+        assert!(out.contains("[REDACTED]"));
+
+        let jsonl = "{\"a\":1}\n{\"name\":\"API_KEY\",\"value\":\"jsonl_api_secret\"}";
+        let out_jsonl = redact_secrets(jsonl);
+        assert!(
+            !out_jsonl.contains("jsonl_api_secret"),
+            "leaked jsonl_api_secret: {out_jsonl}"
+        );
+        assert!(out_jsonl.contains("{\"a\":1}"));
+        assert!(out_jsonl.contains("[REDACTED]"));
+
+        let log_arr = "out: {\"password\":[\"one two\",\"arr_pw_secret\"]}";
+        let out_arr = redact_secrets(log_arr);
+        assert!(
+            !out_arr.contains("arr_pw_secret"),
+            "leaked arr_pw_secret: {out_arr}"
+        );
+        assert!(!out_arr.contains("one two"), "leaked one two: {out_arr}");
+        assert!(out_arr.contains("out: "));
+
+        let log_obj = "out: {\"secrets\":{\"db\":\"one two db_obj_secret\"}}";
+        let out_obj = redact_secrets(log_obj);
+        assert!(
+            !out_obj.contains("db_obj_secret"),
+            "leaked db_obj_secret: {out_obj}"
+        );
+        assert!(!out_obj.contains("one two"), "leaked one two: {out_obj}");
+
+        // 6-layer nested JSON encoding must redact at depth limit instead of leaking.
+        let mut layered = json!({"credentials": {"value": "six_layer_secret"}}).to_string();
+        for _ in 0..6 {
+            layered = json!({"wrap": layered}).to_string();
+        }
+        let out_layered = redact_secrets(&layered);
+        assert!(
+            !out_layered.contains("six_layer_secret"),
+            "leaked six_layer_secret in 6-layer JSON: {out_layered}"
+        );
+        assert!(out_layered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_line_numbered_annotated_quoted_and_credential_yaml_block_scalars() {
+        let input = concat!(
+            "     1\tpassword: |\n     2\t  tab_lineno_secret_1\n     3\t  tab_lineno_secret_2\n     4\thost: ok.example.com\n",
+            "12: password: |\n13:   colon_lineno_secret\n14: host: ok2.example.com\n",
+            "  1 | password: |\n  2 |   pipe_lineno_secret\n  3 | host: ok3.example.com\n",
+            "password: |2\n  indent_ind_secret_1\n",
+            "password: |-2\n  indent_ind_secret_2\n",
+            "password: |+2\n  indent_ind_secret_3\n",
+            "password: >2-\n  indent_ind_secret_4\n",
+            "password: | # trailing comment\n  comment_block_secret\n",
+            "\"password\": |\n  dq_key_block_secret\n",
+            "'password': |\n  sq_key_block_secret\n",
+            "credentials: |\n  creds_block_secret\n",
+            "credential: >-\n  cred_singular_secret\n",
+        );
+        let out = redact_secrets(input);
+        for leaked in [
+            "tab_lineno_secret_1",
+            "tab_lineno_secret_2",
+            "colon_lineno_secret",
+            "pipe_lineno_secret",
+            "indent_ind_secret_1",
+            "indent_ind_secret_2",
+            "indent_ind_secret_3",
+            "indent_ind_secret_4",
+            "comment_block_secret",
+            "dq_key_block_secret",
+            "sq_key_block_secret",
+            "creds_block_secret",
+            "cred_singular_secret",
+        ] {
+            assert!(
+                !out.contains(leaked),
+                "expected '{leaked}' to be redacted, got:\n{out}"
+            );
+        }
+        assert!(out.contains("host: ok.example.com"));
+        assert!(out.contains("host: ok2.example.com"));
+        assert!(out.contains("host: ok3.example.com"));
+
+        // Escaped \n variants
+        let escaped = concat!(
+            r#"log: 1\tpassword: |\n2\t  esc_lineno_secret"#,
+            "\n",
+            r#"log: password: |2\n  esc_indent_secret"#,
+            "\n",
+            r#"log: password: |-2\n  esc_chomp_indent_secret"#,
+            "\n",
+            r#"log: password: | # note\n  esc_comment_secret"#,
+            "\n",
+            r#"log: \"password\": |\n  esc_quoted_key_secret"#,
+            "\n",
+            r#"log: credentials: |\n  esc_creds_secret"#,
+        );
+        let out_esc = redact_secrets(escaped);
+        for leaked in [
+            "esc_lineno_secret",
+            "esc_indent_secret",
+            "esc_chomp_indent_secret",
+            "esc_comment_secret",
+            "esc_quoted_key_secret",
+            "esc_creds_secret",
+        ] {
+            assert!(
+                !out_esc.contains(leaked),
+                "expected escaped '{leaked}' to be redacted, got:\n{out_esc}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_should_fix_shapes_auth_k8s_env_multiword_rust_lifetime_and_setdefault() {
+        let input = concat!(
+            "headers[\"Authorization\"] = \"header_auth_subscript_secret\"\n",
+            "Authorization=raw_auth_eq_secret\n",
+            "- name: API_KEY\n  value: k8s_env_secret_1\n",
+            "  1\t- name: \"DB_PASSWORD\"\n  2\t  value: \"k8s_env_secret_2\"\n",
+            "password: one two multiword_secret_val\n",
+            "const API_KEY: &'static str = \"rust_lifetime_secret\";\n",
+            "os.environ.setdefault(\"API_KEY\", \"py_setdefault_secret\")\n",
+        );
+        let out = redact_secrets(input);
+        for leaked in [
+            "header_auth_subscript_secret",
+            "raw_auth_eq_secret",
+            "k8s_env_secret_1",
+            "k8s_env_secret_2",
+            "multiword_secret_val",
+            "rust_lifetime_secret",
+            "py_setdefault_secret",
+        ] {
+            assert!(
+                !out.contains(leaked),
+                "expected '{leaked}' to be redacted, got:\n{out}"
+            );
+        }
+        assert!(out.contains("headers[\"Authorization\"] = [REDACTED]"));
+        assert!(out.contains("Authorization=[REDACTED]"));
+        assert!(out.contains("value: [REDACTED]"));
+        assert!(out.contains("password: [REDACTED]"));
+        assert!(out.contains("const API_KEY: &'static str = [REDACTED];"));
+        assert!(out.contains("os.environ.setdefault(\"API_KEY\", [REDACTED])"));
+    }
+
+    #[test]
+    fn embedded_json_scanner_is_linear_on_hostile_braces() {
+        let hostile = "{".repeat(10_000);
+        let started = std::time::Instant::now();
+        let out = redact_secrets(&hostile);
+        let elapsed = started.elapsed();
+        assert_eq!(out.len(), hostile.len());
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "hostile braces took {elapsed:?}"
+        );
+
+        let hostile_paired = format!("{}{}", "{\"a\":".repeat(5_000), "}".repeat(5_000));
+        let started2 = std::time::Instant::now();
+        let _ = redact_secrets(&hostile_paired);
+        let elapsed2 = started2.elapsed();
+        assert!(
+            elapsed2 < std::time::Duration::from_secs(1),
+            "hostile paired braces took {elapsed2:?}"
+        );
     }
 }

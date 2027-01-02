@@ -1487,3 +1487,75 @@ fn gateway_scorer_direct_score_redacts_secrets_in_score_request() {
     assert!(wire_body.contains("[REDACTED]"));
     assert_eq!(scores.get("g0"), Some(&0.82));
 }
+
+#[test]
+fn run_pre_compact_systemone_redacts_embedded_json_and_line_numbered_yaml_in_mixed_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transcript_path = dir.path().join("mixed_turn.jsonl");
+
+    let mixed_goal = "Inspect config:\n{\"credentials\":{\"user\":\"a\",\"value\":\"mixed-goal-json-secret\"}}\n     1\tpassword: |\n     2\t  mixed-goal-yaml-secret";
+    let mixed_content = concat!(
+        "$ cat c.json\n",
+        "{\"credentials\":{\"user\":\"a\",\"value\":\"mixed-block-json-secret\"}}\n",
+        "     1\tpassword: |\n",
+        "     2\t  mixed-block-yaml-secret\n",
+        "     3\thost: safe.example.com"
+    );
+
+    let line1 = json!({"role": "user", "content": mixed_goal});
+    let line2 = json!({"role": "assistant", "content": mixed_content});
+    std::fs::write(&transcript_path, format!("{line1}\n{line2}\n")).expect("write transcript");
+
+    let (addr, handle) = spawn_capture_server(|req_line, _headers, raw_body| {
+        assert!(req_line.starts_with("POST /v1/systemone HTTP/1.1"));
+        let parsed: serde_json::Value = serde_json::from_str(raw_body).expect("json");
+        let blocks = parsed["state"]["blocks"].as_array().expect("blocks");
+        let questions = parsed["questions"].as_object().expect("questions");
+        let mut answers = serde_json::Map::new();
+        for b in blocks {
+            let id = b["id"].as_str().expect("id");
+            assert_eq!(questions[id]["type"], "noul");
+            answers.insert(id.to_owned(), json!({"noul": 0.85}));
+        }
+        (
+            "200 OK",
+            json!({"model": "subq-snap-latest", "answers": answers}).to_string(),
+        )
+    });
+
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(transcript_path),
+        session_id: Some("pre-mixed-turn-test".to_owned()),
+        scorer_url: Some(format!("http://{addr}/v1/systemone")),
+        state_dir: Some(dir.path().join("state")),
+        ..PreCompactOptions::default()
+    };
+    let discovery = HookDiscoveryConfig::default();
+    let _ = run_pre_compact(opts, &discovery, None).expect("run_pre_compact");
+    let (_, _, wire_body) = handle.join().expect("server");
+
+    let parsed: serde_json::Value = serde_json::from_str(&wire_body).expect("parse wire json");
+    let goal = parsed["state"]["goal"].as_str().expect("state.goal");
+    let blocks = parsed["state"]["blocks"].as_array().expect("state.blocks");
+
+    for secret in [
+        "mixed-goal-json-secret",
+        "mixed-goal-yaml-secret",
+        "mixed-block-json-secret",
+        "mixed-block-yaml-secret",
+    ] {
+        assert!(
+            !goal.contains(secret),
+            "state.goal leaked '{secret}': {goal}"
+        );
+        for b in blocks {
+            let text = b["text"].as_str().unwrap_or("");
+            assert!(
+                !text.contains(secret),
+                "state.blocks[].text leaked '{secret}': {text}"
+            );
+        }
+    }
+    assert!(wire_body.contains("[REDACTED]"));
+}
