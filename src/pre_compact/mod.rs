@@ -1,4 +1,6 @@
-use std::collections::{HashSet, VecDeque};
+mod budgeted_json;
+
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom};
@@ -9,14 +11,16 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use self::budgeted_json::{
+    BoundedMessageRing, ParsedHookStdin, StreamedDocumentOutcome, parse_hook_stdin_reader_budgeted,
+    parse_value_budgeted, stream_single_json_transcript,
+};
 use crate::config::BudgetTier;
 use crate::hooks::{
     CompactionTrigger, HOOK_SCHEMA_VERSION_V1, HookDiscoveryConfig, HookEvent, HookRunner,
     PreCompactInput, ProviderKind, SkillRef,
 };
-use crate::reload::{
-    StateStore, TranscriptWatermark, extract_session_id_from_json, truncate_utf8_prefix,
-};
+use crate::reload::{StateStore, TranscriptWatermark, truncate_utf8_prefix};
 use crate::scoring::groups::message_has_mutating_tool;
 use crate::scoring::{
     HeuristicScorer, SalienceScorer, ScoreCandidate, ScoreRequest, ScorerConfig, fnv1a_64,
@@ -57,23 +61,26 @@ pub const MAX_TURN_PREVIEW_BYTES: usize = 320;
 /// bounded ring buffer.
 pub const MAX_TRANSCRIPT_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Maximum byte length of an individual JSONL transcript line parsed in bounded mode (`512 KiB`).
+/// Maximum byte length of an individual JSONL transcript line parsed in bounded mode (`4 MiB`).
 ///
-/// Oversized lines (for example, multi-megabyte embedded base64/binary payloads) are discarded
-/// while streaming without allocating unbounded buffers.
-pub const MAX_TRANSCRIPT_LINE_BYTES: usize = 512 * 1024;
+/// Large legitimate user messages (for example multi-hundred-KiB pastes or base64 attachments)
+/// are preserved whenever their parsed AST fits within `MAX_RETAINED_TAIL_AST_BYTES`, while
+/// multi-megabyte oversized lines are discarded at the byte level without unbounded buffering.
+pub const MAX_TRANSCRIPT_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum number of parsed JSONL records retained in the bounded tail ring buffer.
 pub const MAX_RETAINED_TAIL_RECORDS: usize = 1_024;
 
 /// Maximum estimated heap AST bytes retained across parsed records in the bounded tail ring
-/// buffer (`8 MiB`), preventing adversarial JSON structures from exhausting pod memory.
-pub const MAX_RETAINED_TAIL_AST_BYTES: usize = 8 * 1024 * 1024;
+/// buffer (`4 MiB` under the conservative BTreeMap/Vec/String cost model), keeping real peak RSS
+/// strictly bounded across all adversarial JSON inputs and hook invocations.
+pub const MAX_RETAINED_TAIL_AST_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum byte size accepted from hook stdin in `run_pre_compact` (`8 MiB`).
 pub const MAX_PRE_COMPACT_STDIN_BYTES: u64 = 8 * 1024 * 1024;
 
 const TAIL_READER_BUF_BYTES: usize = 64 * 1024;
+const LINE_BUF_SHRINK_THRESHOLD_BYTES: usize = 256 * 1024;
 
 /// Output format for `agent-compaction pre-compact` / `salience`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -221,11 +228,13 @@ pub struct PreCompactTelemetryEvent {
 struct ExtractedTurn {
     index: usize,
     role: String,
-    text: String,
     preview: String,
+    redacted_preview: String,
+    goal_text: String,
+    tokens: u64,
     is_mutating: bool,
     has_error: bool,
-    raw: Value,
+    raw: Option<Value>,
 }
 
 /// Executes `agent-compaction pre-compact` / `salience` with full fail-open guarantees.
@@ -239,39 +248,18 @@ pub fn run_pre_compact(
     let start = Instant::now();
     let format = options.format;
 
-    // 1. Read optional stdin JSON when `--transcript` is omitted (or when stdin_override is given).
-    let stdin_raw: Option<String> = if let Some(override_text) = stdin_override {
-        Some(override_text.to_owned())
-    } else if options.transcript.is_none() && !io::stdin().is_terminal() {
-        let mut raw = Vec::new();
-        match io::stdin()
-            .take(MAX_PRE_COMPACT_STDIN_BYTES.saturating_add(1))
-            .read_to_end(&mut raw)
-        {
-            Ok(n) if (n as u64) <= MAX_PRE_COMPACT_STDIN_BYTES => match String::from_utf8(raw) {
-                Ok(text) => Some(text),
-                Err(_) => {
-                    return Ok(empty_output_for_format(
-                        format, "default", &options, false, start,
-                    ));
-                }
-            },
-            _ => {
-                return Ok(empty_output_for_format(
-                    format, "default", &options, false, start,
-                ));
-            }
-        }
-    } else {
-        None
-    };
-
-    let stdin_json: Option<Value> = match stdin_raw.as_deref().map(str::trim) {
-        Some("") | None => None,
-        Some(raw) => match serde_json::from_str::<Value>(raw) {
-            Ok(val) => Some(val),
+    // 1. Stream optional stdin JSON with strict raw-byte and AST memory bounds.
+    let parse_inline_messages = options.transcript.is_none();
+    let mut parsed_stdin: Option<ParsedHookStdin> = if let Some(override_text) = stdin_override {
+        match parse_hook_stdin_reader_budgeted(
+            override_text.as_bytes(),
+            MAX_PRE_COMPACT_STDIN_BYTES,
+            MAX_RETAINED_TAIL_RECORDS,
+            MAX_RETAINED_TAIL_AST_BYTES,
+            parse_inline_messages,
+        ) {
+            Ok(parsed) => parsed,
             Err(_) => {
-                // Fail open cleanly on malformed hook stdin.
                 let fallback_sid = options
                     .session_id
                     .clone()
@@ -284,29 +272,51 @@ pub fn run_pre_compact(
                     start,
                 ));
             }
-        },
+        }
+    } else if options.transcript.is_none() && !io::stdin().is_terminal() {
+        match parse_hook_stdin_reader_budgeted(
+            io::stdin(),
+            MAX_PRE_COMPACT_STDIN_BYTES,
+            MAX_RETAINED_TAIL_RECORDS,
+            MAX_RETAINED_TAIL_AST_BYTES,
+            parse_inline_messages,
+        ) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                let fallback_sid = options
+                    .session_id
+                    .clone()
+                    .unwrap_or_else(|| "default".to_owned());
+                return Ok(empty_output_for_format(
+                    format,
+                    &fallback_sid,
+                    &options,
+                    false,
+                    start,
+                ));
+            }
+        }
+    } else {
+        None
     };
 
-    // 2. Resolve transcript path and session_id.
+    // 2. Resolve transcript path, session_id, and cwd.
     let transcript_path: Option<PathBuf> = options.transcript.clone().or_else(|| {
-        stdin_json
+        parsed_stdin
             .as_ref()
-            .and_then(extract_transcript_path_from_json)
+            .and_then(|p| p.transcript_path.as_ref())
             .map(PathBuf::from)
     });
 
     let session_id = resolve_session_id(
         options.session_id.as_deref(),
-        stdin_json.as_ref(),
+        parsed_stdin.as_ref().and_then(|p| p.session_id.as_deref()),
         transcript_path.as_deref(),
     );
 
-    let cwd = stdin_json
-        .as_ref()
-        .and_then(|v| v.get("cwd").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    let cwd = parsed_stdin
+        .as_mut()
+        .and_then(|p| p.cwd.take())
         .or_else(|| env::current_dir().ok().map(|p| p.display().to_string()));
 
     let state_store = StateStore::resolve(
@@ -315,6 +325,8 @@ pub fn run_pre_compact(
     );
     let telemetry =
         TelemetrySink::from_options(options.log_file.clone(), options.log_schema.clone());
+    let runner = HookRunner::from_config(discovery_cfg);
+    let has_pre_compact_hooks = !runner.discovered().pre_compact.is_empty();
 
     // 3. `agy` byte-step gating when `--format agy` and a transcript path is provided.
     let mut transcript_bytes: Option<u64> = None;
@@ -377,38 +389,54 @@ pub fn run_pre_compact(
         }
     }
 
-    // 4. Load raw messages from transcript file (bounded tail reader) or inline stdin.
-    let raw_messages: Vec<Value> = if let Some(ref path) = transcript_path {
-        let Ok(messages) = read_transcript_messages_bounded(path) else {
-            return Ok(empty_output_for_format(
-                format,
-                &session_id,
-                &options,
-                false,
-                start,
-            ));
+    // 4. Load raw messages from transcript file (bounded tail reader) or move inline stdin.
+    let (raw_messages, live_state_valid_from): (Vec<Value>, usize) =
+        if let Some(ref path) = transcript_path {
+            // Drop any parsed stdin payload before opening the transcript file.
+            drop(parsed_stdin);
+            let Ok(loaded) = read_transcript_messages_with_limits(
+                path,
+                MAX_TRANSCRIPT_TAIL_BYTES,
+                MAX_TRANSCRIPT_LINE_BYTES,
+                MAX_RETAINED_TAIL_RECORDS,
+                MAX_RETAINED_TAIL_AST_BYTES,
+            ) else {
+                return Ok(empty_output_for_format(
+                    format,
+                    &session_id,
+                    &options,
+                    false,
+                    start,
+                ));
+            };
+            loaded
+        } else if let Some(stdin_parsed) = parsed_stdin {
+            (
+                stdin_parsed.inline_messages,
+                stdin_parsed.live_state_valid_from,
+            )
+        } else {
+            (Vec::new(), 0)
         };
-        messages
-    } else if let Some(ref stdin_val) = stdin_json {
-        extract_inline_messages(stdin_val)
-    } else {
-        Vec::new()
-    };
 
-    // 5. Extract recent turns (up to MAX_RECENT_TURNS) and persist keyed live-state snapshots
-    // before dropping `raw_messages` so peak memory stays bounded during scoring and hooks.
-    let recent_turns = extract_recent_turns(&raw_messages, MAX_RECENT_TURNS);
-
-    // 5b. Extract and persist keyed live-state snapshots when a StateStore is available.
-    if let Some(ref store) = state_store
-        && !raw_messages.is_empty()
-    {
-        let live_entries = crate::state_blocks::extract_live_state_entries(&raw_messages);
-        if !live_entries.is_empty() {
-            let _ = store.upsert_live_state(&session_id, &live_entries);
+    // 5a. Extract and persist keyed live-state snapshots before consuming `raw_messages`.
+    // Only inspect records after the most recent skipped line so a skipped newer revision can
+    // never cause a stale earlier revision to be persisted as current.
+    if let Some(ref store) = state_store {
+        let valid_from = live_state_valid_from.min(raw_messages.len());
+        let live_slice = &raw_messages[valid_from..];
+        if !live_slice.is_empty() {
+            let live_entries = crate::state_blocks::extract_live_state_entries(live_slice);
+            if !live_entries.is_empty() {
+                let _ = store.upsert_live_state(&session_id, &live_entries);
+            }
         }
     }
-    drop(raw_messages);
+
+    // 5b. Extract recent turns (up to MAX_RECENT_TURNS) by taking ownership of `raw_messages` so
+    // `Value`s are moved instead of cloned, and dropped immediately when no hooks need them.
+    let recent_turns =
+        extract_recent_turns_owned(raw_messages, MAX_RECENT_TURNS, has_pre_compact_hooks);
 
     let total_turns = recent_turns.len();
     let kept = if recent_turns.is_empty() || options.top == 0 {
@@ -441,13 +469,9 @@ pub fn run_pre_compact(
     {
         push_unique_non_empty(&mut extra_instructions, contract);
     }
-    let runner = HookRunner::from_config(discovery_cfg);
-    if !runner.discovered().pre_compact.is_empty() {
-        let tokens_before: u64 = recent_turns
-            .iter()
-            .map(|t| estimate_tokens_str(&t.text))
-            .sum();
-        let hook_messages: Vec<Value> = recent_turns.iter().map(|t| t.raw.clone()).collect();
+    if has_pre_compact_hooks {
+        let tokens_before: u64 = recent_turns.iter().map(|t| t.tokens).sum();
+        let hook_messages: Vec<Value> = recent_turns.into_iter().filter_map(|t| t.raw).collect();
         let hook_input = PreCompactInput {
             schema_version: HOOK_SCHEMA_VERSION_V1,
             event: HookEvent::PreCompact,
@@ -468,7 +492,7 @@ pub fn run_pre_compact(
             active_skills: pinned_skills.clone(),
             messages: hook_messages,
         };
-        let report = runner.run_pre_compact(&hook_input);
+        let report = runner.run_pre_compact_owned(hook_input);
 
         for instr in report.extra_instructions {
             push_unique_non_empty(&mut extra_instructions, &instr);
@@ -743,22 +767,9 @@ fn should_fire_agy_gate(
     current_bytes.saturating_sub(watermark.last_bytes) >= step_bytes
 }
 
-fn extract_transcript_path_from_json(value: &Value) -> Option<String> {
-    let obj = value.as_object()?;
-    for key in ["transcript_path", "transcriptPath"] {
-        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    None
-}
-
 fn resolve_session_id(
     explicit: Option<&str>,
-    stdin_json: Option<&Value>,
+    stdin_session_id: Option<&str>,
     transcript_path: Option<&Path>,
 ) -> String {
     if let Some(raw) = explicit {
@@ -767,10 +778,11 @@ fn resolve_session_id(
             return trimmed.to_owned();
         }
     }
-    if let Some(val) = stdin_json
-        && let Some(id) = extract_session_id_from_json(val)
-    {
-        return id;
+    if let Some(raw) = stdin_session_id {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
     }
     if let Some(path) = transcript_path
         && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
@@ -787,19 +799,22 @@ fn resolve_session_id(
 ///
 /// - Files `<= MAX_TRANSCRIPT_TAIL_BYTES` (8 MiB) preserve full backwards compatibility for JSON
 ///   arrays (`[...]`), JSON objects (`{"messages": [...]}` / `{"contents": [...]}` / `{...}`), and
-///   JSONL transcripts.
-/// - Files `> MAX_TRANSCRIPT_TAIL_BYTES` seek to the last `MAX_TRANSCRIPT_TAIL_BYTES` bytes,
-///   discard the partial first line at the byte level before UTF-8 decoding (preventing UTF-8
-///   boundary errors when seeking into a multi-byte character), skip oversized or malformed lines,
-///   and retain parsed JSONL records in a bounded ring buffer.
+///   JSONL transcripts using a streaming budgeted deserializer that never materializes an
+///   unbounded AST.
+/// - Files `> MAX_TRANSCRIPT_TAIL_BYTES` seek to the last `MAX_TRANSCRIPT_TAIL_BYTES` bytes
+///   (checking the preceding byte so a seek landing on an exact line start does not discard a
+///   complete record), discard any partial first line at the byte level before UTF-8 decoding,
+///   skip oversized/malformed/over-budget lines, and retain parsed JSONL records in a bounded
+///   ring buffer.
 pub fn read_transcript_messages_bounded(path: &Path) -> io::Result<Vec<Value>> {
-    read_transcript_messages_with_limits(
+    let (messages, _) = read_transcript_messages_with_limits(
         path,
         MAX_TRANSCRIPT_TAIL_BYTES,
         MAX_TRANSCRIPT_LINE_BYTES,
         MAX_RETAINED_TAIL_RECORDS,
         MAX_RETAINED_TAIL_AST_BYTES,
-    )
+    )?;
+    Ok(messages)
 }
 
 fn read_transcript_messages_with_limits(
@@ -808,66 +823,106 @@ fn read_transcript_messages_with_limits(
     max_line_bytes: usize,
     max_retained_records: usize,
     max_retained_ast_bytes: usize,
-) -> io::Result<Vec<Value>> {
+) -> io::Result<(Vec<Value>, usize)> {
     let mut file = File::open(path)?;
     let meta = file.metadata()?;
     let is_regular = meta.is_file();
     let file_len = meta.len();
 
     if is_regular && file_len == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
 
-    if !is_regular || file_len <= max_tail_bytes {
+    if is_regular && file_len <= max_tail_bytes {
+        // Stream directly from the file without reading the whole file into a Vec<u8> buffer.
+        let outcome = {
+            let reader = BufReader::with_capacity(
+                TAIL_READER_BUF_BYTES,
+                file.by_ref().take(max_tail_bytes.saturating_add(1)),
+            );
+            stream_single_json_transcript(reader, max_retained_records, max_retained_ast_bytes)?
+        };
+
+        // Re-check file length in case the file grew past `max_tail_bytes` concurrently.
+        let current_len = file.metadata().map(|m| m.len()).unwrap_or(file_len);
+        if current_len <= max_tail_bytes {
+            match outcome {
+                StreamedDocumentOutcome::Messages(msgs, valid_from) => {
+                    return Ok((msgs, valid_from));
+                }
+                StreamedDocumentOutcome::SingleObject(val) => return Ok((vec![val], 0)),
+                StreamedDocumentOutcome::Empty => return Ok((Vec::new(), 0)),
+                StreamedDocumentOutcome::NotSingleJson
+                | StreamedDocumentOutcome::BudgetExceeded => {
+                    // Rewind and parse as bounded JSONL (tolerating blank, oversized, invalid
+                    // UTF-8, or over-budget lines without allocating unbounded buffers).
+                    file.seek(SeekFrom::Start(0))?;
+                    let mut reader =
+                        BufReader::with_capacity(TAIL_READER_BUF_BYTES, file.take(max_tail_bytes));
+                    return parse_jsonl_reader_bounded(
+                        &mut reader,
+                        false,
+                        max_line_bytes,
+                        max_retained_records,
+                        max_retained_ast_bytes,
+                    );
+                }
+            }
+        }
+        // File grew concurrently beyond `max_tail_bytes`: fall through to tail-seek path below.
+    } else if !is_regular {
         let mut raw = Vec::new();
         let read_len = file
             .by_ref()
             .take(max_tail_bytes.saturating_add(1))
             .read_to_end(&mut raw)?;
 
-        if (read_len as u64) <= max_tail_bytes {
-            if let Ok(text) = std::str::from_utf8(&raw) {
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    return Ok(Vec::new());
-                }
-                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                    let extracted = extract_inline_messages(&val);
-                    if !extracted.is_empty() {
-                        return Ok(extracted);
-                    }
-                    if val.is_object() {
-                        return Ok(vec![val]);
-                    }
-                }
+        if (read_len as u64) > max_tail_bytes {
+            return Ok((Vec::new(), 0));
+        }
+
+        match stream_single_json_transcript(
+            io::Cursor::new(&raw),
+            max_retained_records,
+            max_retained_ast_bytes,
+        )? {
+            StreamedDocumentOutcome::Messages(msgs, valid_from) => return Ok((msgs, valid_from)),
+            StreamedDocumentOutcome::SingleObject(val) => return Ok((vec![val], 0)),
+            StreamedDocumentOutcome::Empty => return Ok((Vec::new(), 0)),
+            StreamedDocumentOutcome::NotSingleJson | StreamedDocumentOutcome::BudgetExceeded => {
+                let mut cursor = io::Cursor::new(&raw);
+                return parse_jsonl_reader_bounded(
+                    &mut cursor,
+                    false,
+                    max_line_bytes,
+                    max_retained_records,
+                    max_retained_ast_bytes,
+                );
             }
-            // Fall back to bounded JSONL line parsing (also tolerates an isolated non-UTF-8 line).
-            let mut cursor = io::Cursor::new(&raw);
-            return parse_jsonl_reader_bounded(
-                &mut cursor,
-                false,
-                max_line_bytes,
-                max_retained_records,
-                max_retained_ast_bytes,
-            );
-        }
-
-        // File grew beyond `max_tail_bytes` concurrently while reading; drop buffer and tail-seek.
-        drop(raw);
-        if !is_regular {
-            // Non-seekable stream exceeded `max_tail_bytes`: fail open cleanly.
-            return Ok(Vec::new());
         }
     }
 
+    // Large regular file (> max_tail_bytes): seek to 1 byte before the tail window so we can
+    // check whether the window starts cleanly after a newline (avoiding dropping a complete line).
     let tail_offset = i64::try_from(max_tail_bytes).unwrap_or(i64::MAX);
-    if file.seek(SeekFrom::End(-tail_offset)).is_err() {
-        return Ok(Vec::new());
-    }
+    let discard_first_line = if let Some(probe_offset) = tail_offset.checked_add(1)
+        && file.seek(SeekFrom::End(-probe_offset)).is_ok()
+    {
+        let mut prev = [0u8; 1];
+        match file.read_exact(&mut prev) {
+            Ok(()) => prev[0] != b'\n',
+            Err(_) => return Ok((Vec::new(), 0)),
+        }
+    } else if file.seek(SeekFrom::Start(0)).is_ok() {
+        false
+    } else {
+        return Ok((Vec::new(), 0));
+    };
+
     let mut reader = BufReader::with_capacity(TAIL_READER_BUF_BYTES, file.take(max_tail_bytes));
     parse_jsonl_reader_bounded(
         &mut reader,
-        true,
+        discard_first_line,
         max_line_bytes,
         max_retained_records,
         max_retained_ast_bytes,
@@ -953,119 +1008,81 @@ fn read_line_bytes_bounded<R: BufRead>(
     }
 }
 
-/// Estimates heap + inline memory occupied by a parsed `serde_json::Value` AST iteratively so the
-/// bounded tail ring buffer resists adversarial JSON expansions (e.g. dense primitive arrays).
-fn estimate_value_heap_bytes(root: &Value) -> usize {
-    let value_size = std::mem::size_of::<Value>();
-    let mut total = value_size;
-    let mut stack: Vec<&Value> = vec![root];
-
-    while let Some(value) = stack.pop() {
-        match value {
-            Value::Null | Value::Bool(_) | Value::Number(_) => {}
-            Value::String(s) => {
-                total = total.saturating_add(s.capacity());
-            }
-            Value::Array(items) => {
-                total = total.saturating_add(items.capacity().saturating_mul(value_size));
-                for item in items {
-                    stack.push(item);
-                }
-            }
-            Value::Object(map) => {
-                for (k, v) in map {
-                    // Account for BTreeMap node overhead (~64 bytes), key heap capacity, and value slot.
-                    total = total.saturating_add(
-                        64usize
-                            .saturating_add(k.capacity())
-                            .saturating_add(value_size),
-                    );
-                    stack.push(v);
-                }
-            }
-        }
-    }
-
-    total
-}
-
 fn parse_jsonl_reader_bounded<R: BufRead>(
     reader: &mut R,
     discard_first_line: bool,
     max_line_bytes: usize,
     max_retained_records: usize,
     max_retained_ast_bytes: usize,
-) -> io::Result<Vec<Value>> {
+) -> io::Result<(Vec<Value>, usize)> {
     if max_retained_records == 0 || max_retained_ast_bytes == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
 
     if discard_first_line && !discard_until_newline(reader)? {
         // No newline anywhere in the tail window (e.g. giant single-line JSON blob): fail open.
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
 
-    let mut line_buf: Vec<u8> = Vec::with_capacity(max_line_bytes.min(16 * 1024));
-    let mut ring: VecDeque<(Value, usize)> = VecDeque::with_capacity(max_retained_records.min(128));
-    let mut retained_ast_bytes: usize = 0;
+    let default_line_cap = max_line_bytes.min(16 * 1024);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(default_line_cap);
+    let mut ring = BoundedMessageRing::new(max_retained_records, max_retained_ast_bytes);
 
     loop {
         match read_line_bytes_bounded(reader, &mut line_buf, max_line_bytes)? {
             BoundedLineStatus::Eof => break,
-            BoundedLineStatus::Oversized => continue,
+            BoundedLineStatus::Oversized => {
+                ring.record_skipped();
+            }
             BoundedLineStatus::Line => {
                 let Ok(line_str) = std::str::from_utf8(&line_buf) else {
+                    ring.record_skipped();
                     continue;
                 };
                 let trimmed = line_str.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
-                };
-
-                let ast_bytes = estimate_value_heap_bytes(&val);
-                if ast_bytes > max_retained_ast_bytes {
-                    // Single pathological record exceeds the entire AST budget: skip cleanly.
-                    continue;
-                }
-
-                retained_ast_bytes = retained_ast_bytes.saturating_add(ast_bytes);
-                ring.push_back((val, ast_bytes));
-
-                while ring.len() > max_retained_records
-                    || (retained_ast_bytes > max_retained_ast_bytes && ring.len() > 1)
-                {
-                    if let Some((_, evicted_bytes)) = ring.pop_front() {
-                        retained_ast_bytes = retained_ast_bytes.saturating_sub(evicted_bytes);
+                match parse_value_budgeted(trimmed, max_retained_ast_bytes) {
+                    Ok((val, ast_bytes)) => {
+                        ring.push(val, ast_bytes);
+                    }
+                    Err(_) => {
+                        ring.record_skipped();
                     }
                 }
             }
         }
+        if line_buf.capacity() > LINE_BUF_SHRINK_THRESHOLD_BYTES {
+            line_buf = Vec::with_capacity(default_line_cap);
+        }
     }
 
-    Ok(ring.into_iter().map(|(val, _)| val).collect())
+    Ok(ring.into_parts())
 }
 
-/// Parses a transcript string (JSON array, JSON object with `messages`/`contents`, or JSONL).
+/// Parses a transcript string (JSON array, JSON object with `messages`/`contents`, or JSONL)
+/// with strict AST memory bounds.
 pub fn parse_transcript_messages(raw_text: &str) -> Vec<Value> {
     let trimmed = raw_text.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
 
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        let extracted = extract_inline_messages(&val);
-        if !extracted.is_empty() {
-            return extracted;
-        }
-        if val.is_object() {
-            return vec![val];
+    if let Ok(outcome) = stream_single_json_transcript(
+        io::Cursor::new(trimmed.as_bytes()),
+        MAX_RETAINED_TAIL_RECORDS,
+        MAX_RETAINED_TAIL_AST_BYTES,
+    ) {
+        match outcome {
+            StreamedDocumentOutcome::Messages(msgs, _) => return msgs,
+            StreamedDocumentOutcome::SingleObject(val) => return vec![val],
+            StreamedDocumentOutcome::Empty => return Vec::new(),
+            StreamedDocumentOutcome::NotSingleJson | StreamedDocumentOutcome::BudgetExceeded => {}
         }
     }
 
-    // Parse as bounded JSONL, tolerating blank, oversized, or malformed lines.
+    // Parse as bounded JSONL, tolerating blank, oversized, over-budget, or malformed lines.
     let mut cursor = io::Cursor::new(trimmed.as_bytes());
     parse_jsonl_reader_bounded(
         &mut cursor,
@@ -1074,34 +1091,21 @@ pub fn parse_transcript_messages(raw_text: &str) -> Vec<Value> {
         MAX_RETAINED_TAIL_RECORDS,
         MAX_RETAINED_TAIL_AST_BYTES,
     )
+    .map(|(msgs, _)| msgs)
     .unwrap_or_default()
 }
 
-fn extract_inline_messages(value: &Value) -> Vec<Value> {
-    match value {
-        Value::Array(items) => items.clone(),
-        Value::Object(obj) => {
-            for key in ["messages", "contents", "turns", "steps", "events"] {
-                if let Some(Value::Array(items)) = obj.get(key) {
-                    return items.clone();
-                }
-            }
-            if let Some(Value::Array(items)) = obj.get("request").and_then(|r| r.get("contents")) {
-                return items.clone();
-            }
-            Vec::new()
-        }
-        _ => Vec::new(),
-    }
-}
-
-fn extract_recent_turns(raw_messages: &[Value], max_turns: usize) -> Vec<ExtractedTurn> {
+fn extract_recent_turns_owned(
+    raw_messages: Vec<Value>,
+    max_turns: usize,
+    keep_raw: bool,
+) -> Vec<ExtractedTurn> {
     if max_turns == 0 {
         return Vec::new();
     }
     let mut recent_rev = Vec::with_capacity(max_turns.min(raw_messages.len()));
-    for (idx, msg) in raw_messages.iter().enumerate().rev() {
-        if let Some(turn) = extract_single_turn(idx, msg) {
+    for (idx, msg) in raw_messages.into_iter().enumerate().rev() {
+        if let Some(turn) = extract_single_turn_owned(idx, msg, keep_raw) {
             recent_rev.push(turn);
             if recent_rev.len() >= max_turns {
                 break;
@@ -1112,7 +1116,22 @@ fn extract_recent_turns(raw_messages: &[Value], max_turns: usize) -> Vec<Extract
     recent_rev
 }
 
-fn extract_single_turn(index: usize, msg: &Value) -> Option<ExtractedTurn> {
+fn extract_single_turn_owned(index: usize, msg: Value, keep_raw: bool) -> Option<ExtractedTurn> {
+    let extracted = extract_turn_fields(index, &msg)?;
+    Some(ExtractedTurn {
+        index: extracted.index,
+        role: extracted.role,
+        preview: extracted.preview,
+        redacted_preview: extracted.redacted_preview,
+        goal_text: extracted.goal_text,
+        tokens: extracted.tokens,
+        is_mutating: extracted.is_mutating,
+        has_error: extracted.has_error,
+        raw: keep_raw.then_some(msg),
+    })
+}
+
+fn extract_turn_fields(index: usize, msg: &Value) -> Option<ExtractedTurn> {
     let obj = msg.as_object()?;
 
     // Unwrap nested `message` (Claude JSONL) or `payload` (Codex JSONL) containers.
@@ -1149,6 +1168,7 @@ fn extract_single_turn(index: usize, msg: &Value) -> Option<ExtractedTurn> {
         return None;
     }
 
+    let tokens = estimate_tokens_str(&text);
     let collapsed = collapse_whitespace(&text);
     let preview = if collapsed.len() > MAX_TURN_PREVIEW_BYTES {
         format!(
@@ -1159,6 +1179,18 @@ fn extract_single_turn(index: usize, msg: &Value) -> Option<ExtractedTurn> {
         collapsed
     };
 
+    let redacted_text = redact_secrets(&text);
+    let goal_text = truncate_utf8_prefix(&redacted_text, 500).to_owned();
+    let redacted_collapsed = collapse_whitespace(&redacted_text);
+    let redacted_preview = if redacted_collapsed.len() > MAX_TURN_PREVIEW_BYTES {
+        format!(
+            "{}...",
+            truncate_utf8_prefix(&redacted_collapsed, MAX_TURN_PREVIEW_BYTES)
+        )
+    } else {
+        redacted_collapsed
+    };
+
     let is_mutating = message_has_mutating_tool(msg) || message_has_mutating_tool(inner);
     let has_error = has_structured_error_flag(msg)
         || has_structured_error_flag(inner)
@@ -1167,11 +1199,13 @@ fn extract_single_turn(index: usize, msg: &Value) -> Option<ExtractedTurn> {
     Some(ExtractedTurn {
         index,
         role,
-        text,
         preview,
+        redacted_preview,
+        goal_text,
+        tokens,
         is_mutating,
         has_error,
-        raw: msg.clone(),
+        raw: None,
     })
 }
 
@@ -1548,41 +1582,26 @@ fn score_and_select_turns(turns: &[ExtractedTurn], options: &PreCompactOptions) 
         .rev()
         .find(|t| t.role == "user")
         .or_else(|| turns.last())
-        .map(|t| {
-            let redacted = redact_secrets(&t.text);
-            truncate_utf8_prefix(&redacted, 500).to_owned()
-        })
+        .map(|t| t.goal_text.clone())
         .unwrap_or_default();
 
     let n = turns.len();
     let candidates: Vec<ScoreCandidate> = turns
         .iter()
         .enumerate()
-        .map(|(pos, turn)| {
-            let redacted_text = redact_secrets(&turn.text);
-            let collapsed = collapse_whitespace(&redacted_text);
-            let redacted_preview = if collapsed.len() > MAX_TURN_PREVIEW_BYTES {
-                format!(
-                    "{}...",
-                    truncate_utf8_prefix(&collapsed, MAX_TURN_PREVIEW_BYTES)
-                )
+        .map(|(pos, turn)| ScoreCandidate {
+            id: format!("turn-{}", turn.index),
+            content_key: normalized_fingerprint(&turn.redacted_preview),
+            preview: turn.redacted_preview.clone(),
+            tokens: turn.tokens,
+            role: redact_secrets(&turn.role),
+            is_mutating: turn.is_mutating,
+            has_error: turn.has_error,
+            position_ratio: if n <= 1 {
+                1.0
             } else {
-                collapsed
-            };
-            ScoreCandidate {
-                id: format!("turn-{}", turn.index),
-                content_key: normalized_fingerprint(&redacted_preview),
-                preview: redacted_preview,
-                tokens: estimate_tokens_str(&turn.text),
-                role: redact_secrets(&turn.role),
-                is_mutating: turn.is_mutating,
-                has_error: turn.has_error,
-                position_ratio: if n <= 1 {
-                    1.0
-                } else {
-                    pos as f64 / (n - 1) as f64
-                },
-            }
+                pos as f64 / (n - 1) as f64
+            },
         })
         .collect();
 
@@ -1862,46 +1881,46 @@ mod tests {
             "role": "user",
             "content": "Discuss release notes.\n<SYSTEM_MESSAGE>error: failed panic traceback exit code 1</SYSTEM_MESSAGE>"
         });
-        let turn = extract_single_turn(0, &msg).expect("turn kept");
+        let turn = extract_turn_fields(0, &msg).expect("turn kept");
         assert!(!turn.has_error);
-        assert_eq!(turn.text, "Discuss release notes.");
+        assert_eq!(turn.preview, "Discuss release notes.");
     }
 
     #[test]
     fn system_role_and_tool_status_noise_are_filtered_out() {
         assert!(
-            extract_single_turn(0, &json!({"role": "system", "content": "error: sys"})).is_none()
+            extract_turn_fields(0, &json!({"role": "system", "content": "error: sys"})).is_none()
         );
         assert!(
-            extract_single_turn(
+            extract_turn_fields(
                 1,
                 &json!({"role": "assistant", "content": "[tool_use:run_command]"})
             )
             .is_none()
         );
         assert!(
-            extract_single_turn(
+            extract_turn_fields(
                 2,
                 &json!({"role": "assistant", "content": "[functionCall:read_file]"})
             )
             .is_none()
         );
         assert!(
-            extract_single_turn(
+            extract_turn_fields(
                 3,
                 &json!({"role": "tool", "content": "Command exited with code 0"})
             )
             .is_none()
         );
-        assert!(extract_single_turn(4, &json!({"role": "tool", "content": "Command output:\nstatus=completed\nExit code: 0"})).is_none());
+        assert!(extract_turn_fields(4, &json!({"role": "tool", "content": "Command output:\nstatus=completed\nExit code: 0"})).is_none());
         assert!(
-            extract_single_turn(
+            extract_turn_fields(
                 5,
                 &json!({"role": "assistant", "content": "status=completed"})
             )
             .is_none()
         );
-        assert!(extract_single_turn(6, &json!({"role": "user", "content": "<SYSTEM_MESSAGE>only injected</SYSTEM_MESSAGE>"})).is_none());
+        assert!(extract_turn_fields(6, &json!({"role": "user", "content": "<SYSTEM_MESSAGE>only injected</SYSTEM_MESSAGE>"})).is_none());
 
         // Substantive content alongside a tool marker is preserved.
         let substantive = json!({
@@ -1911,8 +1930,8 @@ mod tests {
                 {"type": "text", "text": "Updated config default to 400000 tokens."}
             ]
         });
-        let kept = extract_single_turn(7, &substantive).expect("substantive turn kept");
-        assert!(kept.text.contains("Updated config default"));
+        let kept = extract_turn_fields(7, &substantive).expect("substantive turn kept");
+        assert!(kept.preview.contains("Updated config default"));
     }
 
     #[test]
@@ -2003,10 +2022,10 @@ mod tests {
             "bounded tail reader must not load head of multi-MB transcript"
         );
 
-        let recent = extract_recent_turns(&messages, MAX_RECENT_TURNS);
+        let recent = extract_recent_turns_owned(messages, MAX_RECENT_TURNS, false);
         assert_eq!(recent.len(), MAX_RECENT_TURNS);
-        assert!(recent.first().unwrap().text.contains("RECENT_TURN_020"));
-        assert!(recent.last().unwrap().text.contains("RECENT_TURN_079"));
+        assert!(recent.first().unwrap().preview.contains("RECENT_TURN_020"));
+        assert!(recent.last().unwrap().preview.contains("RECENT_TURN_079"));
 
         // End-to-end run_pre_compact succeeds on the multi-MB JSONL and persists live state.
         let state_dir = dir.path().join("state");
@@ -2151,10 +2170,10 @@ mod tests {
             file.write_all(filler.as_bytes()).unwrap();
             written += filler.len() as u64;
         }
-        // Oversized single line (> MAX_TRANSCRIPT_LINE_BYTES = 512 KiB).
+        // Oversized single line (> MAX_TRANSCRIPT_LINE_BYTES = 4 MiB).
         let huge_line = format!(
             "{{\"role\":\"tool\",\"content\":\"{}\"}}\n",
-            "B".repeat(2 * 1024 * 1024)
+            "B".repeat(MAX_TRANSCRIPT_LINE_BYTES + 1024 * 1024)
         );
         file.write_all(huge_line.as_bytes()).unwrap();
         // Malformed JSON line and invalid UTF-8 line.
@@ -2290,7 +2309,7 @@ mod tests {
 
     #[test]
     fn bounded_tail_reader_enforces_ast_byte_budget_on_adversarial_json() {
-        // Dense array of small primitives: 2 bytes of JSON (`1,`) expands to ~24-32 bytes per Value.
+        // Dense array of small primitives: 2 bytes of JSON (`1,`) expands to ~32 bytes per Value.
         // Verify the AST budget caps retained records even when line count < MAX_RETAINED_TAIL_RECORDS.
         let dense_line = format!("[{}]\n", vec!["1"; 2_000].join(","));
         let mut raw = Vec::new();
@@ -2298,8 +2317,8 @@ mod tests {
             raw.extend_from_slice(dense_line.as_bytes());
         }
         let mut cursor = io::Cursor::new(&raw);
-        let ast_cap = 128 * 1024;
-        let records =
+        let ast_cap = 256 * 1024;
+        let (records, _) =
             parse_jsonl_reader_bounded(&mut cursor, false, 64 * 1024, 1_024, ast_cap).unwrap();
         assert!(!records.is_empty());
         assert!(
@@ -2307,7 +2326,10 @@ mod tests {
             "AST budget must evict older dense records (kept {})",
             records.len()
         );
-        let total_est: usize = records.iter().map(estimate_value_heap_bytes).sum();
+        let total_est: usize = records
+            .iter()
+            .map(budgeted_json::estimate_value_heap_bytes)
+            .sum();
         assert!(
             total_est <= ast_cap,
             "retained AST estimate ({total_est}) must stay within cap ({ast_cap})"
