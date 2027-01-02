@@ -1266,13 +1266,35 @@ impl<'de> Visitor<'de> for StreamingJsonValueSeed<'_> {
 
             if triggered_sensitive_env_name && !sensitive_env_entry {
                 sensitive_env_entry = true;
-                for (start, end) in deferred_value_spans.drain(..).rev() {
+                if !deferred_value_spans.is_empty() {
                     const REDACTED_JSON_STR: &str = "\"[REDACTED]\"";
-                    let growth = REDACTED_JSON_STR.len().saturating_sub(end - start);
-                    self.state
-                        .ensure_additional(growth)
-                        .map_err(de::Error::custom)?;
-                    self.state.out.replace_range(start..end, REDACTED_JSON_STR);
+                    let first_start = deferred_value_spans[0].0;
+                    let mut removed = 0usize;
+                    let mut added = 0usize;
+                    for &(start, end) in &deferred_value_spans {
+                        removed = removed.saturating_add(end - start);
+                        added = added.saturating_add(REDACTED_JSON_STR.len());
+                    }
+                    let new_total_len = self
+                        .state
+                        .out
+                        .len()
+                        .saturating_sub(removed)
+                        .saturating_add(added);
+                    if new_total_len > self.state.max_output_bytes {
+                        return Err(de::Error::custom(REDACT_BUDGET_EXCEEDED_ERR));
+                    }
+                    let mut rebuilt =
+                        String::with_capacity(new_total_len.saturating_sub(first_start));
+                    let mut cursor = first_start;
+                    for (start, end) in deferred_value_spans.drain(..) {
+                        rebuilt.push_str(&self.state.out[cursor..start]);
+                        rebuilt.push_str(REDACTED_JSON_STR);
+                        cursor = end;
+                    }
+                    rebuilt.push_str(&self.state.out[cursor..]);
+                    self.state.out.truncate(first_start);
+                    self.state.out.push_str(&rebuilt);
                 }
             }
         }
@@ -1898,165 +1920,224 @@ fn is_pem_header_line(raw_line: &str) -> bool {
 fn redact_orphan_pem_end_blocks(input: &str) -> std::borrow::Cow<'_, str> {
     const END_PREFIX: &str = "-----END ";
     const MARKER_SUFFIX: &str = "-----";
+    const TRUNC_MARKER: &str = "[truncated]";
 
     if !input.contains(END_PREFIX) {
         return std::borrow::Cow::Borrowed(input);
     }
 
-    let mut out = input.to_owned();
-    let mut search_from = 0usize;
-    while let Some(rel_end) = out[search_from..].find(END_PREFIX) {
-        let end_pos = search_from + rel_end;
-        let label_start = end_pos + END_PREFIX.len();
-        let Some(rel_close) = out[label_start..].find(MARKER_SUFFIX) else {
-            break;
+    #[derive(Default)]
+    struct PemScanState {
+        has_trunc: bool,
+        seg_floor: usize,
+        first_non_ws_since_floor: Option<usize>,
+        header_start: Option<usize>,
+        header_blank_seen: bool,
+        body_start: usize,
+        body_lines: usize,
+        body_attached_header_start: Option<usize>,
+        total_b64_chars: usize,
+        has_pad: bool,
+        has_non_lowercase: bool,
+    }
+
+    impl PemScanState {
+        #[inline]
+        fn reset_pem_run(&mut self) {
+            self.header_start = None;
+            self.header_blank_seen = false;
+            self.body_start = 0;
+            self.body_lines = 0;
+            self.body_attached_header_start = None;
+            self.total_b64_chars = 0;
+            self.has_pad = false;
+            self.has_non_lowercase = false;
+        }
+
+        #[inline]
+        fn reset_body(&mut self) {
+            self.body_start = 0;
+            self.body_lines = 0;
+            self.body_attached_header_start = None;
+            self.total_b64_chars = 0;
+            self.has_pad = false;
+            self.has_non_lowercase = false;
+        }
+
+        #[inline]
+        fn mark_non_ws(&mut self, pos: usize) {
+            if self.first_non_ws_since_floor.is_none() {
+                self.first_non_ws_since_floor = Some(pos);
+            }
+        }
+    }
+
+    let len = input.len();
+    let mut state = PemScanState::default();
+    let mut next_trunc = input.find(TRUNC_MARKER);
+    let mut out: Option<String> = None;
+    let mut flushed = 0usize;
+    let mut pos = 0usize;
+
+    while pos < len {
+        // Find the end of the current physical line (excluding '\n').
+        let line_content_end = match input[pos..].find('\n') {
+            Some(rel) => pos + rel,
+            None => len,
         };
-        let label = &out[label_start..label_start + rel_close];
-        let marker_end = label_start + rel_close + MARKER_SUFFIX.len();
-        let valid_label = !label.is_empty()
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ');
-        if !valid_label {
-            search_from = marker_end;
-            continue;
-        }
+        let next_line_pos = if line_content_end < len {
+            line_content_end + 1
+        } else {
+            len
+        };
 
-        let seg_start_marker = out[..end_pos].rfind("[truncated]");
-        let is_private_key = label.contains("PRIVATE KEY");
-        // Without a `[truncated]` seam, only consider orphan private-key END blocks (so a pasted
-        // or truncated tail containing base64 body lines + `-----END ... PRIVATE KEY-----` without
-        // its `BEGIN` header never leaks key material). After a `[truncated]` seam, consider any
-        // orphan PEM END block.
-        if !is_private_key && seg_start_marker.is_none() {
-            search_from = marker_end;
-            continue;
-        }
+        // Process the line in segments split at any `[truncated]` markers on this line.
+        let mut seg_start = pos;
+        while seg_start <= line_content_end {
+            let trunc_on_line = next_trunc.filter(|&t| t < line_content_end);
+            let seg_end = trunc_on_line.unwrap_or(line_content_end);
+            let raw_seg = &input[seg_start..seg_end];
 
-        let mut seg_floor = seg_start_marker.map_or(0, |p| p + "[truncated]".len());
-        if seg_start_marker.is_some() && out[seg_floor..end_pos].starts_with('\n') {
-            seg_floor += 1;
-        }
+            if !raw_seg.is_empty() || trunc_on_line.is_none() {
+                let trimmed_start = raw_seg.trim_start();
+                let mut matched_end_marker = false;
 
-        // Require `-----END ...-----` to appear on its own line (only optional horizontal
-        // whitespace before it) so inline prose mentions never wipe earlier text.
-        let end_line_start = out[seg_floor..end_pos]
-            .rfind('\n')
-            .map_or(seg_floor, |rel| seg_floor + rel + 1);
-        if !out[end_line_start..end_pos].trim().is_empty() {
-            search_from = marker_end;
-            continue;
-        }
+                if let Some(after_prefix) = trimmed_start.strip_prefix(END_PREFIX)
+                    && let Some(rel_close) = after_prefix.find(MARKER_SUFFIX)
+                {
+                    let label = &after_prefix[..rel_close];
+                    let valid_label = !label.is_empty()
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ');
+                    if valid_label {
+                        matched_end_marker = true;
+                        let end_pos = seg_start + (raw_seg.len() - trimmed_start.len());
+                        let marker_end =
+                            end_pos + END_PREFIX.len() + rel_close + MARKER_SUFFIX.len();
+                        let is_private_key = label.contains("PRIVATE KEY");
 
-        // Walk backwards across contiguous base64-like PEM body lines immediately preceding the
-        // `-----END ...-----` line within `[seg_floor, end_line_start)`.
-        let mut block_start = end_line_start;
-        let mut scan_end = end_line_start;
-        let mut body_lines = 0usize;
-        let mut total_b64_chars = 0usize;
-        let mut has_pad = false;
-        let mut has_non_lowercase = false;
+                        if is_private_key || state.has_trunc {
+                            let block_start = if state.body_lines > 0 {
+                                state.body_attached_header_start.unwrap_or(state.body_start)
+                            } else {
+                                seg_start
+                            };
+                            let directly_after_truncation = state.has_trunc
+                                && state
+                                    .first_non_ws_since_floor
+                                    .is_none_or(|first| first >= block_start);
+                            let has_pem_body = state.body_lines > 0
+                                && (directly_after_truncation
+                                    || (state.has_non_lowercase
+                                        && (state.total_b64_chars >= 16
+                                            || (state.has_pad && state.total_b64_chars >= 4))));
 
-        while scan_end > seg_floor {
-            let prev_content_end = if out.as_bytes()[scan_end - 1] == b'\n' {
-                scan_end - 1
-            } else {
-                scan_end
-            };
-            let prev_line_start = out[seg_floor..prev_content_end]
-                .rfind('\n')
-                .map_or(seg_floor, |rel| seg_floor + rel + 1);
-            let raw_line = &out[prev_line_start..prev_content_end];
-            if is_pem_base64_line(raw_line) {
-                let trimmed = raw_line.trim_matches(|c| matches!(c, ' ' | '\t' | '\r'));
-                body_lines += 1;
-                total_b64_chars += trimmed.len();
-                if trimmed.ends_with('=') {
-                    has_pad = true;
+                            if has_pem_body || directly_after_truncation {
+                                let redact_start = if directly_after_truncation {
+                                    state.seg_floor
+                                } else {
+                                    block_start
+                                };
+                                let newlines = input[redact_start..marker_end]
+                                    .bytes()
+                                    .filter(|&b| b == b'\n')
+                                    .count();
+                                let buf = out.get_or_insert_with(|| String::with_capacity(len));
+                                buf.push_str(&input[flushed..redact_start]);
+                                buf.push_str("[REDACTED PEM]");
+                                for _ in 0..newlines {
+                                    buf.push('\n');
+                                }
+                                flushed = marker_end;
+                                state.mark_non_ws(redact_start);
+                            } else {
+                                state.mark_non_ws(seg_start);
+                            }
+                        } else {
+                            state.mark_non_ws(seg_start);
+                        }
+                        state.reset_pem_run();
+                    }
                 }
-                if trimmed.bytes().any(|b| {
-                    b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'=')
-                }) {
-                    has_non_lowercase = true;
+
+                if !matched_end_marker {
+                    if raw_seg.trim().is_empty() {
+                        state.reset_body();
+                        if state.header_start.is_some() && !state.header_blank_seen {
+                            state.header_blank_seen = true;
+                        } else {
+                            state.header_start = None;
+                            state.header_blank_seen = false;
+                        }
+                    } else if is_pem_base64_line(raw_seg) {
+                        let trimmed = raw_seg.trim_matches(|c| matches!(c, ' ' | '\t' | '\r'));
+                        if state.body_lines == 0 {
+                            state.body_start = seg_start;
+                            state.body_attached_header_start = state.header_start;
+                            state.header_start = None;
+                            state.header_blank_seen = false;
+                        }
+                        state.body_lines += 1;
+                        state.total_b64_chars += trimmed.len();
+                        if trimmed.ends_with('=') {
+                            state.has_pad = true;
+                        }
+                        if trimmed.bytes().any(|b| {
+                            b.is_ascii_uppercase()
+                                || b.is_ascii_digit()
+                                || matches!(b, b'+' | b'/' | b'=')
+                        }) {
+                            state.has_non_lowercase = true;
+                        }
+                        state.mark_non_ws(seg_start);
+                    } else if is_pem_header_line(raw_seg) {
+                        state.reset_body();
+                        if state.header_start.is_none() || state.header_blank_seen {
+                            state.header_start = Some(seg_start);
+                            state.header_blank_seen = false;
+                        }
+                        state.mark_non_ws(seg_start);
+                    } else {
+                        state.reset_pem_run();
+                        state.mark_non_ws(seg_start);
+                    }
                 }
-                block_start = prev_line_start;
-                scan_end = prev_line_start;
+            }
+
+            if let Some(trunc_pos) = trunc_on_line {
+                let after_trunc = trunc_pos + TRUNC_MARKER.len();
+                state.has_trunc = true;
+                state.reset_pem_run();
+                state.first_non_ws_since_floor = None;
+                next_trunc = input[after_trunc..]
+                    .find(TRUNC_MARKER)
+                    .map(|rel| after_trunc + rel);
+                if after_trunc == line_content_end && line_content_end < len {
+                    // `[truncated]` is immediately followed by `'\n'`: advance floor past `'\n'`.
+                    state.seg_floor = next_line_pos;
+                    break;
+                }
+                state.seg_floor = after_trunc;
+                seg_start = after_trunc;
+                if seg_start == line_content_end {
+                    break;
+                }
             } else {
                 break;
             }
         }
 
-        // If we found PEM body lines, also scrub any immediately preceding RFC 1421 PEM metadata
-        // headers (`Proc-Type:`, `DEK-Info:`) separated by an optional blank line.
-        if body_lines > 0 && scan_end > seg_floor {
-            let mut hdr_scan = scan_end;
-            let prev_end = if out.as_bytes()[hdr_scan - 1] == b'\n' {
-                hdr_scan - 1
-            } else {
-                hdr_scan
-            };
-            let prev_start = out[seg_floor..prev_end]
-                .rfind('\n')
-                .map_or(seg_floor, |rel| seg_floor + rel + 1);
-            if out[prev_start..prev_end].trim().is_empty() {
-                hdr_scan = prev_start;
-            }
-            let mut saw_header = false;
-            let mut hdr_block_start = block_start;
-            while hdr_scan > seg_floor {
-                let h_end = if out.as_bytes()[hdr_scan - 1] == b'\n' {
-                    hdr_scan - 1
-                } else {
-                    hdr_scan
-                };
-                let h_start = out[seg_floor..h_end]
-                    .rfind('\n')
-                    .map_or(seg_floor, |rel| seg_floor + rel + 1);
-                if is_pem_header_line(&out[h_start..h_end]) {
-                    saw_header = true;
-                    hdr_block_start = h_start;
-                    hdr_scan = h_start;
-                } else {
-                    break;
-                }
-            }
-            if saw_header {
-                block_start = hdr_block_start;
-            }
-        }
-
-        let directly_after_truncation =
-            seg_start_marker.is_some() && out[seg_floor..block_start].trim().is_empty();
-        let has_pem_body = body_lines > 0
-            && (directly_after_truncation
-                || (has_non_lowercase
-                    && (total_b64_chars >= 16 || (has_pad && total_b64_chars >= 4))));
-
-        if !has_pem_body && !directly_after_truncation {
-            search_from = marker_end;
-            continue;
-        }
-
-        let redact_start = if directly_after_truncation {
-            seg_floor
-        } else {
-            block_start
-        };
-
-        let newlines = out[redact_start..marker_end]
-            .bytes()
-            .filter(|&b| b == b'\n')
-            .count();
-        let mut replacement = String::with_capacity("[REDACTED PEM]".len() + newlines);
-        replacement.push_str("[REDACTED PEM]");
-        for _ in 0..newlines {
-            replacement.push('\n');
-        }
-        out.replace_range(redact_start..marker_end, &replacement);
-        search_from = redact_start + replacement.len();
+        pos = next_line_pos;
     }
 
-    std::borrow::Cow::Owned(out)
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[flushed..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(input),
+    }
 }
 
 fn redact_secrets_regexes(input: &str) -> String {
@@ -3838,5 +3919,110 @@ mod tests {
         assert!(!out.contains("secretBodyLine2"));
         assert!(!out.contains("-----END RSA PRIVATE KEY-----"));
         assert!(out.ends_with("and then fix issue 42"));
+
+        // CRLF and indented orphan PEM blocks are redacted identically.
+        let crlf_indented = concat!(
+            "  MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7secretCrlf1\r\n",
+            "  xYz9876543210secretCrlf2==\r\n",
+            "  -----END RSA PRIVATE KEY-----\r\n",
+            "tail"
+        );
+        let out_crlf = redact_secrets(crlf_indented);
+        assert!(!out_crlf.contains("secretCrlf1"));
+        assert!(!out_crlf.contains("secretCrlf2"));
+        assert!(!out_crlf.contains("-----END RSA PRIVATE KEY-----"));
+        assert!(out_crlf.contains("[REDACTED PEM]"));
+        assert!(out_crlf.ends_with("tail"));
+    }
+
+    #[test]
+    fn r6_b1_orphan_pem_end_scan_is_linear_on_2mib_multiline_and_1mib_single_line() {
+        // Warm one-time LazyLock regex initialization before timing.
+        let _ = redact_secrets("warmup");
+
+        let line = "-----END PRIVATE KEY-----\n";
+        let multiline_repeats = (2 * 1024 * 1024) / line.len();
+        let multiline = line.repeat(multiline_repeats);
+        assert!(multiline.len() >= 2 * 1024 * 1024 - line.len());
+
+        let started_orphan_multi = std::time::Instant::now();
+        let out_orphan_multi = redact_orphan_pem_end_blocks(&multiline);
+        let elapsed_orphan_multi = started_orphan_multi.elapsed();
+        assert_eq!(out_orphan_multi.as_ref(), multiline.as_str());
+        assert!(
+            elapsed_orphan_multi < std::time::Duration::from_millis(500),
+            "R6-B1 redact_orphan_pem_end_blocks 2 MiB multiline took {elapsed_orphan_multi:?} (limit 500ms)"
+        );
+
+        // Full `redact_secrets` runs ~20 regexes over 2 MiB; in unoptimized debug builds
+        // `regex-automata` is ~20x slower than release, so allow headroom in debug while
+        // enforcing the strict <500ms budget in release (expected <50ms).
+        let full_limit = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(5)
+        } else {
+            std::time::Duration::from_millis(500)
+        };
+
+        let started_multi = std::time::Instant::now();
+        let out_multi = redact_secrets(&multiline);
+        let elapsed_multi = started_multi.elapsed();
+        assert_eq!(out_multi, multiline);
+        assert!(
+            elapsed_multi < full_limit,
+            "R6-B1 2 MiB repeated orphan PEM END lines took {elapsed_multi:?} (limit {full_limit:?})"
+        );
+
+        let token = "-----END PRIVATE KEY-----";
+        let single_line_repeats = (1024 * 1024) / token.len();
+        let single_line = token.repeat(single_line_repeats);
+        assert!(single_line.len() >= 1024 * 1024 - token.len());
+
+        let started_orphan_single = std::time::Instant::now();
+        let out_orphan_single = redact_orphan_pem_end_blocks(&single_line);
+        let elapsed_orphan_single = started_orphan_single.elapsed();
+        assert_eq!(out_orphan_single.as_ref(), single_line.as_str());
+        assert!(
+            elapsed_orphan_single < std::time::Duration::from_millis(500),
+            "R6-B1 redact_orphan_pem_end_blocks 1 MiB single-line took {elapsed_orphan_single:?} (limit 500ms)"
+        );
+
+        let started_single = std::time::Instant::now();
+        let out_single = redact_secrets(&single_line);
+        let elapsed_single = started_single.elapsed();
+        assert_eq!(out_single, single_line);
+        assert!(
+            elapsed_single < full_limit,
+            "R6-B1 1 MiB single-line repeated orphan PEM END markers took {elapsed_single:?} (limit {full_limit:?})"
+        );
+
+        println!(
+            "[timing] R6-B1 orphan PEM END scaling: orphan_2MiB={elapsed_orphan_multi:?}, full_2MiB({} bytes)={elapsed_multi:?}, orphan_1MiB_single={elapsed_orphan_single:?}, full_1MiB_single({} bytes)={elapsed_single:?}",
+            multiline.len(),
+            single_line.len()
+        );
+    }
+
+    #[test]
+    fn deferred_value_spans_redaction_is_linear_for_many_value_keys_before_sensitive_key() {
+        let mut json_buf = String::from("{");
+        for i in 0..4_000 {
+            json_buf.push_str(&format!(r#""value":"secret_val_{i:04}","#));
+        }
+        json_buf.push_str(r#""key":"DB_PASSWORD"}"#);
+
+        let _ = redact_secrets("warmup");
+        let started = std::time::Instant::now();
+        let out = redact_secrets(&json_buf);
+        let elapsed = started.elapsed();
+
+        assert!(!out.contains("secret_val_0000"));
+        assert!(!out.contains("secret_val_3999"));
+        assert!(!out.contains("DB_PASSWORD"));
+        assert!(out.contains(r#""value":"[REDACTED]""#));
+        assert!(out.contains(r#""key":"[REDACTED]""#));
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "deferred_value_spans redaction for 4000 value keys took {elapsed:?} (limit 500ms)"
+        );
     }
 }
