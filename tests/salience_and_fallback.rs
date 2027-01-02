@@ -729,3 +729,249 @@ fn scorer_config_with_api_key_file_sends_bearer_header_to_primary_and_fallback()
     );
     assert_eq!(scores_fb.get("t0"), Some(&0.77));
 }
+
+fn spawn_systemone_mock(
+    expected_token: &'static str,
+) -> (
+    std::net::SocketAddr,
+    thread::JoinHandle<(String, String, String)>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut req_buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                        let content_len: usize = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if req_buf.len() >= pos + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        let headers_end = req_buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(req_buf.len());
+        let headers = String::from_utf8_lossy(&req_buf[..headers_end]).into_owned();
+        let raw_body = if headers_end + 4 <= req_buf.len() {
+            String::from_utf8_lossy(&req_buf[headers_end + 4..]).into_owned()
+        } else {
+            String::new()
+        };
+
+        let request_line = headers.lines().next().unwrap_or("").to_owned();
+        let auth_header = headers.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("authorization") {
+                Some(v.trim().to_owned())
+            } else {
+                None
+            }
+        });
+
+        let expected_auth = format!("Bearer {expected_token}");
+        let (status, body) = if auth_header.as_deref() != Some(expected_auth.as_str()) {
+            ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_owned())
+        } else {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&raw_body).unwrap_or(serde_json::Value::Null);
+            let has_model = parsed
+                .get("model")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty());
+            let state_ok = parsed
+                .get("state")
+                .and_then(|v| v.as_object())
+                .is_some_and(|s| {
+                    s.get("goal").and_then(|v| v.as_str()).is_some()
+                        && s.get("blocks").and_then(|v| v.as_array()).is_some()
+                });
+            let questions_ok = parsed
+                .get("questions")
+                .and_then(|v| v.as_object())
+                .is_some();
+
+            if !has_model {
+                (
+                    "422 Unprocessable Entity",
+                    r#"{"error":"must have required property 'model'"}"#.to_owned(),
+                )
+            } else if !state_ok {
+                (
+                    "422 Unprocessable Entity",
+                    r#"{"error":"must have required property 'state'"}"#.to_owned(),
+                )
+            } else if !questions_ok {
+                (
+                    "422 Unprocessable Entity",
+                    r#"{"error":"must have required property 'questions'"}"#.to_owned(),
+                )
+            } else {
+                (
+                    "200 OK",
+                    r#"{"model":"subq-snap-latest","answers":{"g0":{"noul":0.91},"g1":{"noul":0.12}}}"#
+                        .to_owned(),
+                )
+            }
+        };
+
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).expect("write response");
+        let _ = stream.flush();
+        (request_line, headers, raw_body)
+    });
+
+    (addr, handle)
+}
+
+#[test]
+fn systemone_scorer_redacts_secrets_and_parses_noul_answers() {
+    for path in ["/v1/systemone", "/agents-subq/systemone"] {
+        let (addr, handle) = spawn_systemone_mock("sys1-token");
+        let scorer =
+            HttpSalienceScorer::new(format!("http://{addr}{path}")).with_api_key("sys1-token");
+
+        let req = ScoreRequest {
+            goal: "fix auth with PASSWORD=super-secret-pass and Bearer tok_1234567890abcdef"
+                .to_owned(),
+            candidates: vec![
+                agent_compaction::ScoreCandidate {
+                    id: "g0".to_owned(),
+                    content_key: 1,
+                    preview: "openai key sk-1234567890abcdefghij leaked".to_owned(),
+                    tokens: 24,
+                    role: "assistant".to_owned(),
+                    is_mutating: true,
+                    has_error: false,
+                    position_ratio: 0.4,
+                },
+                agent_compaction::ScoreCandidate {
+                    id: "g1".to_owned(),
+                    content_key: 2,
+                    preview: "github ghp_1234567890abcdefghij123456 token".to_owned(),
+                    tokens: 18,
+                    role: "user".to_owned(),
+                    is_mutating: false,
+                    has_error: true,
+                    position_ratio: 0.8,
+                },
+            ],
+        };
+
+        let scores = scorer.score(&req).expect("systemone score");
+        let (request_line, _headers, raw_body) = handle.join().expect("systemone mock");
+
+        assert!(request_line.starts_with(&format!("POST {path} HTTP/1.1")));
+        assert!(!raw_body.contains("super-secret-pass"));
+        assert!(!raw_body.contains("tok_1234567890abcdef"));
+        assert!(!raw_body.contains("sk-1234567890abcdefghij"));
+        assert!(!raw_body.contains("ghp_1234567890abcdefghij123456"));
+        assert!(raw_body.contains("[REDACTED]"));
+        assert!(raw_body.contains("subq-snap-latest"));
+        assert_eq!(scores.get("g0"), Some(&0.91));
+        assert_eq!(scores.get("g1"), Some(&0.12));
+    }
+}
+
+#[test]
+fn generic_http_scorer_redacts_secrets_before_post() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut req_buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                        let content_len: usize = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if req_buf.len() >= pos + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let headers_end = req_buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(req_buf.len());
+        let raw_body = String::from_utf8_lossy(&req_buf[headers_end + 4..]).into_owned();
+        let body = r#"{"scores":{"g0":0.66}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).expect("write response");
+        let _ = stream.flush();
+        raw_body
+    });
+
+    let scorer = HttpSalienceScorer::new(format!("http://{addr}/score"));
+    let scores = scorer
+        .score(&ScoreRequest {
+            goal: "check PASSWORD=super-secret-pass".to_owned(),
+            candidates: vec![agent_compaction::ScoreCandidate {
+                id: "g0".to_owned(),
+                content_key: 1,
+                preview: "Bearer tok_1234567890abcdef and sk-1234567890abcdefghij".to_owned(),
+                tokens: 12,
+                role: "assistant".to_owned(),
+                is_mutating: false,
+                has_error: false,
+                position_ratio: 0.5,
+            }],
+        })
+        .expect("generic score");
+
+    let raw_body = handle.join().expect("server thread");
+    assert!(!raw_body.contains("super-secret-pass"));
+    assert!(!raw_body.contains("tok_1234567890abcdef"));
+    assert!(!raw_body.contains("sk-1234567890abcdefghij"));
+    assert!(raw_body.contains("[REDACTED]"));
+    assert_eq!(scores.get("g0"), Some(&0.66));
+}

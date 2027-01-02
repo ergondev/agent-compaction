@@ -1,16 +1,17 @@
 pub mod compress;
 pub mod groups;
+pub mod redact;
 pub mod strategy;
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::ClientConfig;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::engine::CompactionError;
 use crate::proxy::http::{
@@ -36,17 +37,29 @@ pub const ENV_AGENT_COMPACTION_SCORER_API_KEY: &str = "AGENT_COMPACTION_SCORER_A
 /// Environment variable configuring an optional PEM CA bundle for HTTPS upstreams and scorers.
 pub const ENV_AGENT_COMPACTION_CA_CERT: &str = "AGENT_COMPACTION_CA_CERT";
 
+/// Environment variable configuring an optional model name for `/systemone` HTTP salience scorers.
+pub const ENV_AGENT_COMPACTION_SCORER_MODEL: &str = "AGENT_COMPACTION_SCORER_MODEL";
+
+/// Default model name sent to `/systemone` salience scorer endpoints when unconfigured.
+pub const DEFAULT_SYSTEMONE_SCORER_MODEL: &str = "subq-snap-latest";
+
 /// Default timeout in milliseconds for HTTP salience scorer requests.
 pub const DEFAULT_SCORER_TIMEOUT_MS: u64 = 4_000;
 
 /// Maximum response body size accepted from an HTTP salience scorer (2 MiB).
 const MAX_SCORER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Maximum size accepted when reading a scorer API key file (64 KiB).
+const MAX_SCORER_API_KEY_FILE_BYTES: u64 = 64 * 1024;
+
+const SYSTEMONE_CONTEXT: &str = "Score each conversation block from 0.0 to 1.0 for salience to the current goal. High scores preserve decisions, edited paths, errors, and user constraints.";
+
 pub use compress::{
     PrescoreTransformOutput, abridge_message, apply_profile_prescore_transform,
     fold_short_narration, is_role_contract_message, truncate_tool_result_preserving_failures,
 };
 pub use groups::{AtomicGroup, build_atomic_groups, is_mutating_tool_name, safe_tail_start};
+pub use redact::{redact_json_value, redact_score_request, redact_secrets};
 pub use strategy::{SalienceCompactionStrategy, SalienceConfig, compact_deterministic_overflow};
 
 /// Margin around a score threshold within which cached scores are re-asked.
@@ -246,13 +259,20 @@ fn tokenize_keywords(text: &str) -> Vec<String> {
 
 /// Generic HTTP/HTTPS JSON salience scorer client with zero hardcoded/private defaults.
 ///
-/// Sends `POST <endpoint_url>` with `ScoreRequest` JSON and expects either:
-/// - `{ "scores": { "<id>": 0.75, ... } }`, or
-/// - `{ "<id>": 0.75, ... }`.
+/// Always redacts secrets from `goal` and `candidates[].preview` before serializing any outbound
+/// request payload.
+///
+/// Supports two wire protocols:
+/// - **Generic JSON** (default): sends `POST <endpoint_url>` with redacted `ScoreRequest` JSON
+///   and expects `{ "scores": { "<id>": 0.75, ... } }` or `{ "<id>": 0.75, ... }`.
+/// - **SubQ `/systemone`** (detected automatically when the URL path ends with `/systemone` or
+///   equals `systemone`): sends `{ "model": ..., "state": ..., "questions": ... }` and expects
+///   `{ "answers": { "<id>": { "noul": 0.75 }, ... } }`.
 #[derive(Clone)]
 pub struct HttpSalienceScorer {
     endpoint_url: String,
     api_key: Option<String>,
+    model: Option<String>,
     timeout: Duration,
     tls_config: Option<Arc<ClientConfig>>,
 }
@@ -262,6 +282,7 @@ impl std::fmt::Debug for HttpSalienceScorer {
         f.debug_struct("HttpSalienceScorer")
             .field("endpoint_url", &self.endpoint_url)
             .field("has_api_key", &self.api_key.is_some())
+            .field("model", &self.model)
             .field("timeout", &self.timeout)
             .field("has_tls_config", &self.tls_config.is_some())
             .finish()
@@ -273,6 +294,7 @@ impl HttpSalienceScorer {
         Self {
             endpoint_url: endpoint_url.into(),
             api_key: None,
+            model: None,
             timeout: Duration::from_millis(DEFAULT_SCORER_TIMEOUT_MS),
             tls_config: None,
         }
@@ -280,6 +302,16 @@ impl HttpSalienceScorer {
 
     pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
         self.api_key = Some(api_key.into());
+        self
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        let trimmed = model.into().trim().to_owned();
+        self.model = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
         self
     }
 
@@ -295,6 +327,10 @@ impl HttpSalienceScorer {
 
     pub fn endpoint_url(&self) -> &str {
         &self.endpoint_url
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
     }
 
     /// Convenience builder returning a [`GatewayScorer`] targeting an OpenAI-compatible
@@ -315,6 +351,82 @@ impl HttpSalienceScorer {
     }
 }
 
+/// Returns `true` when `path` targets a SubQ `/systemone` endpoint.
+fn is_systemone_path(path: &str) -> bool {
+    let without_query = path.split('?').next().unwrap_or(path);
+    let trimmed = without_query.trim_end_matches('/').to_ascii_lowercase();
+    trimmed == "systemone" || trimmed.ends_with("/systemone")
+}
+
+fn build_systemone_payload(redacted: &ScoreRequest, model: Option<&str>) -> Value {
+    let model_name = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_SYSTEMONE_SCORER_MODEL);
+
+    let blocks: Vec<Value> = redacted
+        .candidates
+        .iter()
+        .map(|cand| {
+            serde_json::json!({
+                "id": cand.id,
+                "role": cand.role,
+                "tokens": cand.tokens,
+                "is_mutating": cand.is_mutating,
+                "has_error": cand.has_error,
+                "position_ratio": cand.position_ratio,
+                "text": cand.preview,
+            })
+        })
+        .collect();
+
+    let state = redact_json_value(&serde_json::json!({
+        "context": SYSTEMONE_CONTEXT,
+        "goal": redacted.goal,
+        "blocks": blocks,
+    }));
+
+    let mut questions = Map::with_capacity(redacted.candidates.len());
+    for cand in &redacted.candidates {
+        questions.insert(
+            cand.id.clone(),
+            serde_json::json!({
+                "type": "noul",
+                "instructions": format!(
+                    "Block {} holds load-bearing state (decisions, edited paths, errors, constraints) that must stay in context for the goal.",
+                    cand.id
+                )
+            }),
+        );
+    }
+
+    serde_json::json!({
+        "model": model_name,
+        "state": state,
+        "questions": Value::Object(questions),
+    })
+}
+
+fn parse_systemone_scores(parsed: &Value) -> Result<HashMap<String, f64>, CompactionError> {
+    let Some(answers) = parsed.get("answers").and_then(Value::as_object) else {
+        return Err(CompactionError::StrategyFailed(
+            "systemone scorer response missing 'answers' object".to_owned(),
+        ));
+    };
+
+    let mut scores = HashMap::with_capacity(answers.len());
+    for (id, val) in answers {
+        let maybe_score = val
+            .get("noul")
+            .and_then(Value::as_f64)
+            .or_else(|| val.as_f64());
+        if let Some(score) = maybe_score {
+            scores.insert(id.clone(), score.clamp(0.0, 1.0));
+        }
+    }
+    Ok(scores)
+}
+
 impl SalienceScorer for HttpSalienceScorer {
     fn score(&self, request: &ScoreRequest) -> Result<HashMap<String, f64>, CompactionError> {
         let upstream = UpstreamUrl::parse(&self.endpoint_url)
@@ -325,9 +437,19 @@ impl SalienceScorer for HttpSalienceScorer {
             upstream.base_path.as_str()
         };
 
-        let body = serde_json::to_vec(request).map_err(|e| {
-            CompactionError::StrategyFailed(format!("serialize score request: {e}"))
-        })?;
+        let redacted = redact_score_request(request);
+        let use_systemone = is_systemone_path(path);
+
+        let body = if use_systemone {
+            let payload = build_systemone_payload(&redacted, self.model.as_deref());
+            serde_json::to_vec(&payload).map_err(|e| {
+                CompactionError::StrategyFailed(format!("serialize systemone request: {e}"))
+            })?
+        } else {
+            serde_json::to_vec(&redacted).map_err(|e| {
+                CompactionError::StrategyFailed(format!("serialize score request: {e}"))
+            })?
+        };
 
         let mut stream =
             UpstreamStream::connect(&upstream, self.tls_config.as_ref(), Some(self.timeout))
@@ -374,6 +496,10 @@ impl SalienceScorer for HttpSalienceScorer {
         let parsed: Value = serde_json::from_slice(&resp_body).map_err(|e| {
             CompactionError::StrategyFailed(format!("invalid JSON from salience scorer: {e}"))
         })?;
+
+        if use_systemone {
+            return parse_systemone_scores(&parsed);
+        }
 
         let map_val = parsed.get("scores").unwrap_or(&parsed);
         let Some(obj) = map_val.as_object() else {
@@ -505,7 +631,8 @@ impl GatewayScorer {
             upstream.base_path.as_str()
         };
 
-        let request_json = serde_json::to_string(request).map_err(|e| {
+        let redacted = redact_score_request(request);
+        let request_json = serde_json::to_string(&redacted).map_err(|e| {
             CompactionError::StrategyFailed(format!("serialize score request: {e}"))
         })?;
 
@@ -686,6 +813,7 @@ impl SalienceScorer for ChainedSalienceScorer {
 pub struct ScorerConfig {
     pub scorer_url: Option<String>,
     pub scorer_fallback_url: Option<String>,
+    pub model: Option<String>,
     pub timeout_ms: u64,
     pub ca_cert: Option<PathBuf>,
     pub api_key: Option<String>,
@@ -696,6 +824,7 @@ impl std::fmt::Debug for ScorerConfig {
         f.debug_struct("ScorerConfig")
             .field("scorer_url", &self.scorer_url)
             .field("scorer_fallback_url", &self.scorer_fallback_url)
+            .field("model", &self.model)
             .field("timeout_ms", &self.timeout_ms)
             .field("ca_cert", &self.ca_cert)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
@@ -708,6 +837,7 @@ impl Default for ScorerConfig {
         Self {
             scorer_url: None,
             scorer_fallback_url: None,
+            model: None,
             timeout_ms: DEFAULT_SCORER_TIMEOUT_MS,
             ca_cert: None,
             api_key: None,
@@ -763,6 +893,8 @@ impl ScorerConfig {
         let ca_cert =
             ca_cert.or_else(|| env_non_empty(ENV_AGENT_COMPACTION_CA_CERT).map(PathBuf::from));
 
+        let model = env_non_empty(ENV_AGENT_COMPACTION_SCORER_MODEL);
+
         let api_key = resolve_scorer_api_key(
             scorer_api_key_file,
             env_non_empty(ENV_AGENT_COMPACTION_SCORER_API_KEY_FILE).map(PathBuf::from),
@@ -780,6 +912,7 @@ impl ScorerConfig {
         Ok(Self {
             scorer_url,
             scorer_fallback_url,
+            model,
             timeout_ms: resolved_timeout.max(1),
             ca_cert,
             api_key,
@@ -814,6 +947,9 @@ impl ScorerConfig {
         let mut chain: Vec<Box<dyn SalienceScorer>> = Vec::new();
 
         let mut primary = HttpSalienceScorer::new(primary_url.clone()).with_timeout(timeout);
+        if let Some(model) = &self.model {
+            primary = primary.with_model(model.clone());
+        }
         if let Some(key) = &self.api_key {
             primary = primary.with_api_key(key.clone());
         }
@@ -824,6 +960,9 @@ impl ScorerConfig {
 
         if let Some(fallback_url) = &self.scorer_fallback_url {
             let mut fallback = HttpSalienceScorer::new(fallback_url.clone()).with_timeout(timeout);
+            if let Some(model) = &self.model {
+                fallback = fallback.with_model(model.clone());
+            }
             if let Some(key) = &self.api_key {
                 fallback = fallback.with_api_key(key.clone());
             }
@@ -839,8 +978,17 @@ impl ScorerConfig {
 }
 
 fn read_scorer_api_key_file(path: &std::path::Path, source: &str) -> Result<String, String> {
-    let raw = std::fs::read_to_string(path)
+    let file = std::fs::File::open(path)
         .map_err(|e| format!("failed to read {source} '{}': {e}", path.display()))?;
+    let mut raw = String::new();
+    file.take(MAX_SCORER_API_KEY_FILE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("failed to read {source} '{}': {e}", path.display()))?;
+    if raw.len() as u64 > MAX_SCORER_API_KEY_FILE_BYTES {
+        return Err(format!(
+            "{source} exceeds maximum allowed size of {MAX_SCORER_API_KEY_FILE_BYTES} bytes"
+        ));
+    }
     validate_scorer_api_key(&raw, source)
 }
 
@@ -851,6 +999,11 @@ fn validate_scorer_api_key(raw: &str, source: &str) -> Result<String, String> {
     }
     if trimmed.contains('\r') || trimmed.contains('\n') {
         return Err(format!("{source} must not contain CR or LF characters"));
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(format!(
+            "{source} must not contain ASCII control characters"
+        ));
     }
     Ok(trimmed.to_owned())
 }
@@ -1068,5 +1221,51 @@ mod tests {
             Some("from-env-key")
         );
         assert_eq!(resolve_scorer_api_key(None, None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn scorer_config_rejects_oversized_and_control_char_api_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let big = dir.path().join("big.token");
+        std::fs::write(&big, "a".repeat(MAX_SCORER_API_KEY_FILE_BYTES as usize + 1))
+            .expect("write big");
+        let big_err = read_scorer_api_key_file(&big, "--scorer-api-key-file")
+            .expect_err("oversized file must fail");
+        assert!(big_err.contains("exceeds maximum"));
+
+        let ctrl_err = validate_scorer_api_key("good\x07bad", "--scorer-api-key-file")
+            .expect_err("control char must fail");
+        assert!(ctrl_err.contains("control characters"));
+        assert!(!ctrl_err.contains("good"));
+    }
+
+    #[test]
+    fn systemone_path_detection_handles_queries_and_trailing_slashes() {
+        assert!(is_systemone_path("/v1/systemone"));
+        assert!(is_systemone_path("/agents-subq/systemone/"));
+        assert!(is_systemone_path("/SYSTEMONE?foo=bar"));
+        assert!(is_systemone_path("systemone"));
+        assert!(!is_systemone_path("/score"));
+        assert!(!is_systemone_path("/v1/systemone/extra"));
+    }
+
+    #[test]
+    fn parse_systemone_scores_clamps_and_requires_answers_object() {
+        let ok = serde_json::json!({
+            "model": "subq-snap-latest",
+            "answers": {
+                "g0": {"noul": 1.25},
+                "g1": {"noul": -0.1},
+                "g2": 0.42
+            }
+        });
+        let scores = parse_systemone_scores(&ok).expect("parse answers");
+        assert_eq!(scores.get("g0"), Some(&1.0));
+        assert_eq!(scores.get("g1"), Some(&0.0));
+        assert_eq!(scores.get("g2"), Some(&0.42));
+
+        let missing = serde_json::json!({"scores": {"g0": 0.5}});
+        let err = parse_systemone_scores(&missing).expect_err("missing answers must fail");
+        assert!(err.to_string().contains("answers"));
     }
 }

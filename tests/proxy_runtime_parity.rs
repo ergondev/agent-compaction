@@ -594,6 +594,7 @@ fn pluggable_http_salience_scorer_primary_fallback_and_heuristic_fail_open() {
     cfg.scorer_config = Some(ScorerConfig {
         scorer_url: Some(format!("{}/score", primary_scorer.url_str())),
         scorer_fallback_url: None,
+        model: None,
         timeout_ms: 2_000,
         ca_cert: None,
         api_key: None,
@@ -619,6 +620,7 @@ fn pluggable_http_salience_scorer_primary_fallback_and_heuristic_fail_open() {
     cfg_fb.scorer_config = Some(ScorerConfig {
         scorer_url: Some(format!("{}/score", failing_scorer.url_str())),
         scorer_fallback_url: Some(format!("{}/fallback", fallback_scorer.url_str())),
+        model: None,
         timeout_ms: 2_000,
         ca_cert: None,
         api_key: None,
@@ -643,6 +645,7 @@ fn pluggable_http_salience_scorer_primary_fallback_and_heuristic_fail_open() {
     cfg_local.scorer_config = Some(ScorerConfig {
         scorer_url: Some(format!("{}/score", failing_scorer.url_str())),
         scorer_fallback_url: Some(format!("{}/bad", bad_json_scorer.url_str())),
+        model: None,
         timeout_ms: 2_000,
         ca_cert: None,
         api_key: None,
