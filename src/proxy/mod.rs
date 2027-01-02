@@ -400,6 +400,25 @@ fn normalize_model_key(model: &str) -> String {
     model.trim().to_ascii_lowercase()
 }
 
+/// Built-in fallback context windows for known models when `--model-context-window` is not
+/// explicitly configured and no runtime overflow window has been learned yet.
+///
+/// Always lowest precedence in `resolve_model_context_window`: any explicit exact, learned exact,
+/// explicit stripped, learned stripped, or explicit wildcard `*` entry overrides this fallback.
+fn builtin_model_context_window(model: &str) -> Option<u64> {
+    let normalized = normalize_model_key(model);
+    let candidate = match normalized.split_once('/') {
+        Some((_, stripped)) if !stripped.trim().is_empty() => stripped.trim(),
+        _ => normalized.as_str(),
+    };
+    match candidate {
+        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-terra" | "gpt-6-luna" => {
+            Some(272_000)
+        }
+        _ => None,
+    }
+}
+
 fn resolve_model_context_window(state: &ProxyState, model: &str) -> Option<u64> {
     let normalized = normalize_model_key(model);
     if normalized.is_empty() {
@@ -436,7 +455,12 @@ fn resolve_model_context_window(state: &ProxyState, model: &str) -> Option<u64> 
     }
 
     // 4. Wildcard `*` entry in configured map.
-    state.config.model_context_windows.get("*").copied()
+    if let Some(&window) = state.config.model_context_windows.get("*") {
+        return Some(window);
+    }
+
+    // 5. Built-in known-model context window fallback (lowest precedence).
+    builtin_model_context_window(&normalized)
 }
 
 fn record_succeeded_prompt_tokens(state: &ProxyState, model: &str, tokens: u64) {
@@ -1666,6 +1690,83 @@ mod tests {
         assert_eq!(
             resolve_model_context_window(&state, "unknown-model"),
             Some(128_000)
+        );
+    }
+
+    #[test]
+    fn resolve_model_context_window_uses_builtin_272k_astra_fallback() {
+        let upstream = UpstreamUrl::parse("http://127.0.0.1:8080").unwrap();
+        let cfg = ProxyConfig::new("127.0.0.1:0", upstream.clone());
+        let state = ProxyState {
+            config: cfg,
+            tls_config: None,
+            prefix_cache: Mutex::new(PrefixCache::default()),
+            learned_context_windows: Mutex::new(HashMap::new()),
+            max_succeeded_prompt_tokens: Mutex::new(HashMap::new()),
+            stats: ProxyStats::default(),
+        };
+
+        for model in [
+            "gpt-6.3-astra",
+            "codex/gpt-6.3-astra",
+            "GPT-6.2-ASTRA",
+            "openai/gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna",
+        ] {
+            assert_eq!(
+                resolve_model_context_window(&state, model),
+                Some(272_000),
+                "expected built-in 272K fallback for {model}"
+            );
+        }
+        assert_eq!(
+            resolve_model_context_window(&state, "unknown-1m-model"),
+            None
+        );
+
+        // Frontier tier with 272,000 window caps to 60% trigger / 40% target.
+        let mut frontier_cfg = ProxyConfig::new("127.0.0.1:0", upstream.clone());
+        frontier_cfg.budget_tier = Some(BudgetTier::Frontier);
+        frontier_cfg.threshold_tokens = BudgetTier::Frontier.threshold_tokens();
+        frontier_cfg.target_tokens = BudgetTier::Frontier.target_tokens();
+        assert_eq!(
+            frontier_cfg.effective_limits_for_request(Some(272_000)),
+            (163_200, 108_800)
+        );
+        // Uncapped 1M/unknown model remains at Frontier defaults (400,000 / 240,000).
+        assert_eq!(
+            frontier_cfg.effective_limits_for_request(None),
+            (400_000, 240_000)
+        );
+
+        // Explicit --model-context-window (wildcard, stripped, exact) overrides built-in fallback.
+        let mut override_cfg = ProxyConfig::new("127.0.0.1:0", upstream.clone());
+        override_cfg
+            .model_context_windows
+            .insert("*".to_owned(), 500_000);
+        let override_state = ProxyState {
+            config: override_cfg,
+            tls_config: None,
+            prefix_cache: Mutex::new(PrefixCache::default()),
+            learned_context_windows: Mutex::new(HashMap::new()),
+            max_succeeded_prompt_tokens: Mutex::new(HashMap::new()),
+            stats: ProxyStats::default(),
+        };
+        assert_eq!(
+            resolve_model_context_window(&override_state, "gpt-6.3-astra"),
+            Some(500_000)
+        );
+
+        // Learned runtime window also overrides built-in fallback.
+        learn_model_context_window(&state, "gpt-6.3-astra", 200_000);
+        assert_eq!(
+            resolve_model_context_window(&state, "gpt-6.3-astra"),
+            Some(200_000)
+        );
+        assert_eq!(
+            resolve_model_context_window(&state, "codex/gpt-6.3-astra"),
+            Some(200_000)
         );
     }
 

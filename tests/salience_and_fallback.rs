@@ -478,9 +478,13 @@ fn deterministic_overflow_never_empties_non_empty_messages_when_overhead_exceeds
     };
 
     let out = compact_deterministic_overflow(&plan, 1, 300);
-    assert_eq!(out.messages.len(), 1);
+    // First (root mandate) and last (active request) plain user messages are both protected;
+    // the intermediate assistant turn is dropped.
+    assert_eq!(out.messages.len(), 2);
     assert_eq!(out.messages[0]["role"], "user");
-    assert_eq!(out.messages[0]["content"], "latest user prompt");
+    assert_eq!(out.messages[0]["content"], "older turn one ".repeat(40));
+    assert_eq!(out.messages[1]["role"], "user");
+    assert_eq!(out.messages[1]["content"], "latest user prompt");
 }
 
 #[test]
@@ -504,9 +508,12 @@ fn deterministic_overflow_preserve_recent_zero_never_empties_output() {
     };
 
     let out = compact_deterministic_overflow(&plan, 0, 300);
-    assert_eq!(out.messages.len(), 1);
+    // First (root mandate) and last (active request) plain user messages are both protected;
+    // the intermediate assistant turn is dropped.
+    assert_eq!(out.messages.len(), 2);
+    assert_eq!(out.messages[0]["content"], "older turn one ".repeat(40));
     assert_eq!(
-        out.messages[0]["content"],
+        out.messages[1]["content"],
         "final turn with zero preserve_recent"
     );
 }
