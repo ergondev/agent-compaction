@@ -27,6 +27,12 @@ pub const ENV_AGENT_COMPACTION_SCORER_FALLBACK_URL: &str = "AGENT_COMPACTION_SCO
 /// Environment variable configuring the HTTP salience scorer timeout in milliseconds.
 pub const ENV_AGENT_COMPACTION_SCORER_TIMEOUT_MS: &str = "AGENT_COMPACTION_SCORER_TIMEOUT_MS";
 
+/// Environment variable configuring a file path containing the bearer API key for HTTP salience scorers.
+pub const ENV_AGENT_COMPACTION_SCORER_API_KEY_FILE: &str = "AGENT_COMPACTION_SCORER_API_KEY_FILE";
+
+/// Environment variable configuring a bearer API key directly for HTTP salience scorers.
+pub const ENV_AGENT_COMPACTION_SCORER_API_KEY: &str = "AGENT_COMPACTION_SCORER_API_KEY";
+
 /// Environment variable configuring an optional PEM CA bundle for HTTPS upstreams and scorers.
 pub const ENV_AGENT_COMPACTION_CA_CERT: &str = "AGENT_COMPACTION_CA_CERT";
 
@@ -676,12 +682,25 @@ impl SalienceScorer for ChainedSalienceScorer {
 }
 
 /// Resolved CLI / environment configuration for pluggable HTTP salience scoring.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ScorerConfig {
     pub scorer_url: Option<String>,
     pub scorer_fallback_url: Option<String>,
     pub timeout_ms: u64,
     pub ca_cert: Option<PathBuf>,
+    pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for ScorerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScorerConfig")
+            .field("scorer_url", &self.scorer_url)
+            .field("scorer_fallback_url", &self.scorer_fallback_url)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("ca_cert", &self.ca_cert)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl Default for ScorerConfig {
@@ -691,6 +710,7 @@ impl Default for ScorerConfig {
             scorer_fallback_url: None,
             timeout_ms: DEFAULT_SCORER_TIMEOUT_MS,
             ca_cert: None,
+            api_key: None,
         }
     }
 }
@@ -703,6 +723,22 @@ impl ScorerConfig {
         scorer_fallback_url: Option<String>,
         timeout_ms: Option<u64>,
         ca_cert: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::resolve_with_api_key_file(scorer_url, scorer_fallback_url, timeout_ms, ca_cert, None)
+    }
+
+    /// Resolves scorer settings including an explicit `--scorer-api-key-file` path.
+    ///
+    /// Bearer token precedence:
+    /// 1. Explicit `scorer_api_key_file` CLI argument
+    /// 2. `AGENT_COMPACTION_SCORER_API_KEY_FILE` environment variable
+    /// 3. `AGENT_COMPACTION_SCORER_API_KEY` environment variable
+    pub fn resolve_with_api_key_file(
+        scorer_url: Option<String>,
+        scorer_fallback_url: Option<String>,
+        timeout_ms: Option<u64>,
+        ca_cert: Option<PathBuf>,
+        scorer_api_key_file: Option<PathBuf>,
     ) -> Result<Self, String> {
         let scorer_url = scorer_url
             .or_else(|| env_non_empty(ENV_AGENT_COMPACTION_SCORER_URL))
@@ -727,6 +763,12 @@ impl ScorerConfig {
         let ca_cert =
             ca_cert.or_else(|| env_non_empty(ENV_AGENT_COMPACTION_CA_CERT).map(PathBuf::from));
 
+        let api_key = resolve_scorer_api_key(
+            scorer_api_key_file,
+            env_non_empty(ENV_AGENT_COMPACTION_SCORER_API_KEY_FILE).map(PathBuf::from),
+            env_non_empty(ENV_AGENT_COMPACTION_SCORER_API_KEY),
+        )?;
+
         if let Some(url) = &scorer_url {
             UpstreamUrl::parse(url).map_err(|e| format!("invalid --scorer-url '{url}': {e}"))?;
         }
@@ -740,6 +782,7 @@ impl ScorerConfig {
             scorer_fallback_url,
             timeout_ms: resolved_timeout.max(1),
             ca_cert,
+            api_key,
         })
     }
 
@@ -771,6 +814,9 @@ impl ScorerConfig {
         let mut chain: Vec<Box<dyn SalienceScorer>> = Vec::new();
 
         let mut primary = HttpSalienceScorer::new(primary_url.clone()).with_timeout(timeout);
+        if let Some(key) = &self.api_key {
+            primary = primary.with_api_key(key.clone());
+        }
         if let Some(cfg) = &resolved_tls {
             primary = primary.with_tls_config(Arc::clone(cfg));
         }
@@ -778,6 +824,9 @@ impl ScorerConfig {
 
         if let Some(fallback_url) = &self.scorer_fallback_url {
             let mut fallback = HttpSalienceScorer::new(fallback_url.clone()).with_timeout(timeout);
+            if let Some(key) = &self.api_key {
+                fallback = fallback.with_api_key(key.clone());
+            }
             if let Some(cfg) = &resolved_tls {
                 fallback = fallback.with_tls_config(Arc::clone(cfg));
             }
@@ -787,6 +836,40 @@ impl ScorerConfig {
         chain.push(Box::new(HeuristicScorer));
         Ok(Box::new(ChainedSalienceScorer::new(chain)))
     }
+}
+
+fn read_scorer_api_key_file(path: &std::path::Path, source: &str) -> Result<String, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {source} '{}': {e}", path.display()))?;
+    validate_scorer_api_key(&raw, source)
+}
+
+fn validate_scorer_api_key(raw: &str, source: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{source} is empty"));
+    }
+    if trimmed.contains('\r') || trimmed.contains('\n') {
+        return Err(format!("{source} must not contain CR or LF characters"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn resolve_scorer_api_key(
+    cli_file: Option<PathBuf>,
+    env_file: Option<PathBuf>,
+    env_key: Option<String>,
+) -> Result<Option<String>, String> {
+    if let Some(path) = cli_file {
+        return read_scorer_api_key_file(&path, "--scorer-api-key-file").map(Some);
+    }
+    if let Some(path) = env_file {
+        return read_scorer_api_key_file(&path, ENV_AGENT_COMPACTION_SCORER_API_KEY_FILE).map(Some);
+    }
+    if let Some(raw) = env_key {
+        return validate_scorer_api_key(&raw, ENV_AGENT_COMPACTION_SCORER_API_KEY).map(Some);
+    }
+    Ok(None)
 }
 
 fn env_non_empty(name: &str) -> Option<String> {
@@ -858,5 +941,132 @@ impl ScaleCalibrator {
             return 0;
         }
         ((estimated_tokens as f64) * self.scale).round().max(1.0) as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scorer_config_reads_and_trims_api_key_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("scorer.token");
+        std::fs::write(&key_path, "  secret-token-value \n").expect("write key");
+
+        let cfg = ScorerConfig::resolve_with_api_key_file(
+            Some("http://127.0.0.1:9100/score".to_owned()),
+            None,
+            None,
+            None,
+            Some(key_path),
+        )
+        .expect("resolve scorer config");
+
+        assert_eq!(cfg.api_key.as_deref(), Some("secret-token-value"));
+    }
+
+    #[test]
+    fn scorer_config_errors_on_missing_or_empty_api_key_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("does-not-exist.token");
+        let missing_err = ScorerConfig::resolve_with_api_key_file(
+            Some("http://127.0.0.1:9100/score".to_owned()),
+            None,
+            None,
+            None,
+            Some(missing),
+        )
+        .expect_err("missing file must fail");
+        assert!(missing_err.contains("--scorer-api-key-file"));
+
+        let empty = dir.path().join("empty.token");
+        std::fs::write(&empty, "  \n\t\r\n").expect("write empty");
+        let empty_err = ScorerConfig::resolve_with_api_key_file(
+            Some("http://127.0.0.1:9100/score".to_owned()),
+            None,
+            None,
+            None,
+            Some(empty),
+        )
+        .expect_err("empty file must fail");
+        assert!(empty_err.contains("empty"));
+    }
+
+    #[test]
+    fn scorer_config_rejects_crlf_in_api_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bad_lf = dir.path().join("bad-lf.token");
+        std::fs::write(&bad_lf, "part1\npart2").expect("write lf");
+        let err_lf = ScorerConfig::resolve_with_api_key_file(
+            Some("http://127.0.0.1:9100/score".to_owned()),
+            None,
+            None,
+            None,
+            Some(bad_lf),
+        )
+        .expect_err("LF inside token must fail");
+        assert!(err_lf.contains("CR or LF"));
+        assert!(!err_lf.contains("part1"));
+        assert!(!err_lf.contains("part2"));
+
+        let bad_cr = dir.path().join("bad-cr.token");
+        std::fs::write(&bad_cr, "part1\rpart2").expect("write cr");
+        let err_cr = ScorerConfig::resolve_with_api_key_file(
+            Some("http://127.0.0.1:9100/score".to_owned()),
+            None,
+            None,
+            None,
+            Some(bad_cr),
+        )
+        .expect_err("CR inside token must fail");
+        assert!(err_cr.contains("CR or LF"));
+        assert!(!err_cr.contains("part1"));
+        assert!(!err_cr.contains("part2"));
+    }
+
+    #[test]
+    fn scorer_config_debug_redacts_api_key() {
+        let cfg = ScorerConfig {
+            scorer_url: Some("http://127.0.0.1:9100/score".to_owned()),
+            api_key: Some("secret-token".to_owned()),
+            ..ScorerConfig::default()
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("secret-token"));
+        assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn resolve_scorer_api_key_respects_precedence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cli_path = dir.path().join("cli.token");
+        let env_path = dir.path().join("env.token");
+        std::fs::write(&cli_path, "from-cli\n").expect("write cli");
+        std::fs::write(&env_path, "from-env-file\n").expect("write env");
+
+        assert_eq!(
+            resolve_scorer_api_key(
+                Some(cli_path),
+                Some(env_path.clone()),
+                Some("from-env-key".to_owned())
+            )
+            .unwrap()
+            .as_deref(),
+            Some("from-cli")
+        );
+        assert_eq!(
+            resolve_scorer_api_key(None, Some(env_path), Some("from-env-key".to_owned()))
+                .unwrap()
+                .as_deref(),
+            Some("from-env-file")
+        );
+        assert_eq!(
+            resolve_scorer_api_key(None, None, Some("from-env-key".to_owned()))
+                .unwrap()
+                .as_deref(),
+            Some("from-env-key")
+        );
+        assert_eq!(resolve_scorer_api_key(None, None, None).unwrap(), None);
     }
 }
