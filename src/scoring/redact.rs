@@ -15,31 +15,34 @@ static PEM_RE: LazyLock<Regex> = LazyLock::new(|| {
 static YAML_BLOCK_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?im)^(?:"#,
-        r#"(?P<lineno>[ \t]*\d+(?:\t|→|:|[ \t]*\|))(?P<i_lineno>[ \t]*)(?:-[ \t]+)?"#,
-        r#"|(?P<diff_plus>\+)(?P<i_plus>[ \t]*)(?:-[ \t]+)?"#,
-        r#"|(?P<diff_minus>-)(?:(?P<i_minus>[ \t]{2,})(?:-[ \t]+)?|(?:-[ \t]+)?)"#,
-        r#"|(?P<i_plain>[ \t]*)(?:-[ \t]+)?"#,
+        r#"(?P<lineno>[ \t]*(?:[A-Za-z0-9_.][A-Za-z0-9_./-]*[:\-])?\d+(?:\t|→|:|-|[ \t]*\|))(?P<i_lineno>[ \t]*)(?P<list_lineno>-[ \t]+)?"#,
+        r#"|(?P<diff_plus>\+)(?P<i_plus>[ \t]*)(?P<list_plus>-[ \t]+)?"#,
+        r#"|(?P<diff_minus>-)(?:(?P<i_minus>[ \t]{2,})(?P<list_minus>-[ \t]+)?|(?P<list_minus2>-[ \t]+)?)"#,
+        r#"|(?P<i_plain>[ \t]*)(?P<list_plain>-[ \t]+)?"#,
         r#")"#,
-        r#"(?:\\?["'])?[\w.-]*(?:key|token|secret|password|passwd|pwd|credentials?)[\w.-]*(?:\\?["'])?"#,
-        r#"[ \t]*:[ \t]*(?:[|>](?:[+-][1-9]?|[1-9][+-]?)?)?[ \t]*(?:#[^\r\n]*)?\r?\n"#,
+        r#"(?:\\?["'])?(?:[\w.-]*(?:key|token|secret|password|passwd|pwd|credentials?)[\w.-]*|(?:[\w.-]*[_.-])?pass)(?:\\?["'])?"#,
+        r#"[ \t]*:[ \t]*"#,
+        r#"(?:(?:!!?[A-Za-z0-9_/-]+|&[A-Za-z0-9_-]+)[ \t]*)*"#,
+        r#"(?P<block_ind>[|>](?:[+-][1-9]?|[1-9][+-]?)?)?[ \t]*(?:#[^\r\n]*)?\r?\n"#,
     ))
     .expect("valid YAML block scalar header regex")
 });
 
 static LINE_NUMBER_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[ \t]*\d+(?:\t|→|:|[ \t]*\|)").expect("valid line-number prefix regex")
+    Regex::new(r"^[ \t]*(?:[A-Za-z0-9_.][A-Za-z0-9_./-]*[:\-])?\d+(?:\t|→|:|-|[ \t]*\|)")
+        .expect("valid line-number prefix regex")
 });
 
 static ESCAPED_YAML_BLOCK_SCALAR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?i)((?:^|\\n|[ \t"'])"#,
-        r#"(?:[+-]|[ \t]*\d+(?:\\t|\t|→|:|[ \t]*\|))?"#,
-        r#"[ \t]*(?:-[ \t]+)?(?:\\?["'])?[\w.-]*(?:key|token|secret|password|passwd|pwd|credentials?)[\w.-]*(?:\\?["'])?"#,
-        r#"[ \t]*:[ \t]*(?:[|>](?:[+-][1-9]?|[1-9][+-]?)?)?[ \t]*(?:#(?:[^"\\\r\n]|\\[^"n\r\n])*)?\\n)"#,
-        r#"((?:(?:[+-]|[ \t]*\d+(?:\\t|\t|→|:|[ \t]*\|))?[ \t]*\\n)*"#,
-        r#"(?:[+-]|[ \t]*\d+(?:\\t|\t|→|:|[ \t]*\|))?[ \t]+(?:[^"\\\r\n]|\\[^"n\r\n])+"#,
-        r#"(?:\\n(?:(?:[+-]|[ \t]*\d+(?:\\t|\t|→|:|[ \t]*\|))?[ \t]*\\n)*"#,
-        r#"(?:[+-]|[ \t]*\d+(?:\\t|\t|→|:|[ \t]*\|))?[ \t]+(?:[^"\\\r\n]|\\[^"n\r\n])+)*)"#,
+        r#"(?:[+-]|[ \t]*(?:[A-Za-z0-9_.][A-Za-z0-9_./-]*[:\-])?\d+(?:\\t|\t|→|:|-|[ \t]*\|))?"#,
+        r#"[ \t]*(?:-[ \t]+)?(?:\\?["'])?(?:[\w.-]*(?:key|token|secret|password|passwd|pwd|credentials?)[\w.-]*|(?:[\w.-]*[_.-])?pass)(?:\\?["'])?"#,
+        r#"[ \t]*:[ \t]*(?:(?:!!?[A-Za-z0-9_/-]+|&[A-Za-z0-9_-]+)[ \t]*)*(?:[|>](?:[+-][1-9]?|[1-9][+-]?)?)?[ \t]*(?:#(?:[^"\\\r\n]|\\[^"n\r\n])*)?\\n)"#,
+        r#"((?:(?:[+-]|[ \t]*(?:[A-Za-z0-9_.][A-Za-z0-9_./-]*[:\-])?\d+(?:\\t|\t|→|:|-|[ \t]*\|))?[ \t]*\\n)*"#,
+        r#"(?:[+-]|[ \t]*(?:[A-Za-z0-9_.][A-Za-z0-9_./-]*[:\-])?\d+(?:\\t|\t|→|:|-|[ \t]*\|))?(?:[ \t]+|-[ \t]+)(?:[^"\\\r\n]|\\[^"n\r\n])+"#,
+        r#"(?:\\n(?:(?:[+-]|[ \t]*(?:[A-Za-z0-9_.][A-Za-z0-9_./-]*[:\-])?\d+(?:\\t|\t|→|:|-|[ \t]*\|))?[ \t]*\\n)*"#,
+        r#"(?:[+-]|[ \t]*(?:[A-Za-z0-9_.][A-Za-z0-9_./-]*[:\-])?\d+(?:\\t|\t|→|:|-|[ \t]*\|))?(?:[ \t]+|-[ \t]+)(?:[^"\\\r\n]|\\[^"n\r\n])+)*)"#,
     ))
     .expect("valid escaped YAML block scalar regex")
 });
@@ -88,7 +91,7 @@ static SETDEFAULT_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static HIGH_ENTROPY_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?im)((?:^|\\n)\s*[\w.-]+:\s*)[A-Za-z0-9+/=]{41,}[ \t]*")
+    Regex::new(r"(?im)((?:^|\\n)\s*[\w.-]+:\s*)[A-Za-z0-9+/_=-]{41,}[ \t]*")
         .expect("valid high-entropy header regex")
 });
 
@@ -157,17 +160,34 @@ static PROVIDER_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static GENERIC_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+    // Closed list of known type names for typed variable declarations (prevents ordinary words
+    // like `final password: XSEC host=db1` from matching `XSEC host` as a type span).
+    const KNOWN_DECL_TYPE: &str = concat!(
+        r#"(?:"#,
+        r#"string\??"#,
+        r#"|(?:&[ \t]*(?:'[a-z_]+[ \t]+)?(?:mut[ \t]+)?)?(?:str|\[u8\])"#,
+        r#"|bytes?"#,
+        r#"|\[\]byte"#,
+        r#"|vec<u8>"#,
+        r#"|option<(?:string|&[ \t]*(?:'[a-z_]+[ \t]+)?str)>"#,
+        r#"|(?:const[ \t]+)?char[ \t]*\*"#,
+        r#"|any"#,
+        r#"|unknown"#,
+        r#"|secret(?:string)?"#,
+        r#")"#,
+    );
+    let pattern = concat!(
         r#"(?im)"#,
-        // Typed declarations gated strictly on an explicit declaration keyword.
-        r#"(?P<p0>\b(?:const|let|var|static|final|val)[ \t]+(?:mut[ \t]+)?[A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|AUTHORIZATION|CREDENTIALS?)[A-Z0-9_.-]*(?:[ \t]*:[ \t]*[A-Za-z0-9_<>\[\]|&',.?* ]+|[ \t]+[A-Za-z0-9_*\[\].]+)[ \t]*=[ \t]*)"#,
+        // Typed declarations gated strictly on an explicit declaration keyword and a closed
+        // list of known type names.
+        r#"(?P<p0>\b(?:const|let|var|static|final|val)[ \t]+(?:mut[ \t]+)?[A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|AUTHORIZATION|CREDENTIALS?)[A-Z0-9_.-]*(?:[ \t]*:[ \t]*{TY}|[ \t]+{TY})[ \t]*=[ \t]*)"#,
         r#"(?:\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)"#,
         r#"|"(?:\\"|[^"\r\n])*(?:"|$)"#,
         r#"|'(?:\\'|[^'\r\n])*(?:'|$)"#,
         r#"|(?:(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)[ \t]+)?[^\s=;][^\s;]*)"#,
         // Assignment and equality operators (:=, =>, ===, ==, =): no untagged type-annotation span.
         r#"|(?P<p1>\b[A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|AUTHORIZATION|CREDENTIALS?)[A-Z0-9_.-]*(?:\\?["'])?(?:[ \t]*\])?[ \t]*(?::=|=>|===|==|=)[ \t]*)"#,
-        r#"(?:(?:(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)[ \t]+)?\[REDACTED\]"#,
+        r#"(?:(?:(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)[ \t]+)?\[REDACTED(?: JWT| PEM)?\]\S*"#,
         r#"|[\[{][^\r\n]*"#,
         r#"|\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)"#,
         r#"|"(?:\\"|[^"\r\n])*(?:"|$)"#,
@@ -178,7 +198,7 @@ static GENERIC_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?:\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)"#,
         r#"|"(?:\\"|[^"\r\n])*(?:"|$)"#,
         r#"|'(?:\\'|[^'\r\n])*(?:'|$)"#,
-        r#"|(?:(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)[ \t]+)?\[REDACTED\]"#,
+        r#"|(?:(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)[ \t]+)?\[REDACTED(?: JWT| PEM)?\](?:[^\r\n"',}\];|&\\]|\\[^"n\r\n])*"#,
         r#"|[\[{][^\r\n]*"#,
         r#"|(?:[^\r\n"',}\];|&\\]|\\[^"n\r\n])+)"#,
         // Unquoted key + colon (plain text / YAML / logs): redact unquoted values through EOL.
@@ -186,10 +206,10 @@ static GENERIC_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?:\\"(?:[^\\\r\n]|\\[^"\r\n])*(?:\\"|$)"#,
         r#"|"(?:\\"|[^"\r\n])*(?:"|$)"#,
         r#"|'(?:\\'|[^'\r\n])*(?:'|$)"#,
-        r#"|(?:(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)[ \t]+)?\[REDACTED\]"#,
         r#"|[^\r\n]+)"#,
-    ))
-    .expect("valid generic secret assignment regex")
+    )
+    .replace("{TY}", KNOWN_DECL_TYPE);
+    Regex::new(&pattern).expect("valid generic secret assignment regex")
 });
 
 static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -222,28 +242,52 @@ fn replace_named_prefix(caps: &Captures<'_>) -> String {
     format!("{prefix}[REDACTED]")
 }
 
-fn is_sensitive_json_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    if matches!(lower.as_str(), "token" | "pass" | "key") {
-        return true;
-    }
-    if lower.ends_with("_key")
-        || lower.ends_with("-key")
-        || lower.ends_with("_keys")
-        || lower.ends_with("-keys")
-        || lower.ends_with("_token")
-        || lower.ends_with("-token")
-        || lower.ends_with("_tokens")
-        || lower.ends_with("-tokens")
-        || lower.ends_with("_secret")
-        || lower.ends_with("-secret")
-        || lower.ends_with("_password")
-        || lower.ends_with("-password")
-        || lower.ends_with("_passwd")
-        || lower.ends_with("-passwd")
-        || lower.ends_with("_pwd")
-        || lower.ends_with("-pwd")
-    {
+fn compact_json_key(key: &str) -> String {
+    key.chars()
+        .filter(|c| !matches!(c, '_' | '-' | '.'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_excluded_compact_json_key(compact: &str) -> bool {
+    matches!(
+        compact,
+        "tokens"
+            | "maxtokens"
+            | "totaltokens"
+            | "prompttokens"
+            | "completiontokens"
+            | "inputtokens"
+            | "outputtokens"
+            | "cachedtokens"
+            | "reasoningtokens"
+            | "thresholdtokens"
+            | "targettokens"
+            | "sessionid"
+            | "threadid"
+            | "conversationid"
+            | "userid"
+            | "keyid"
+            | "publickey"
+            | "publickeyid"
+            | "tokenlimit"
+            | "tokencount"
+            | "tokentype"
+            | "passrate"
+            | "passed"
+            | "passport"
+            | "bypass"
+            | "compass"
+            | "overpass"
+            | "underpass"
+            | "surpass"
+            | "encompass"
+            | "trespass"
+    )
+}
+
+fn is_always_sensitive_compact_json_key(compact: &str, raw_key: &str) -> bool {
+    if matches!(compact, "key" | "keys" | "pass" | "token" | "auth") {
         return true;
     }
     const SENSITIVE_SUBSTRINGS: &[&str] = &[
@@ -251,30 +295,101 @@ fn is_sensitive_json_key(key: &str) -> bool {
         "passwd",
         "pwd",
         "secret",
-        "api_key",
         "apikey",
-        "api-key",
-        "access_key",
-        "access-key",
-        "private_key",
-        "private-key",
-        "client_secret",
-        "client-secret",
-        "refresh_token",
-        "access_token",
-        "auth_token",
-        "id_token",
+        "accesskey",
+        "privatekey",
+        "signingkey",
+        "encryptionkey",
+        "masterkey",
+        "sessionkey",
+        "secretkey",
+        "authkey",
+        "clientkey",
         "bearer",
         "authorization",
         "cookie",
-        "set-cookie",
-        "x-api-key",
-        "x-auth-token",
+        "setcookie",
         "credential",
+        "jwt",
+        "accesstoken",
+        "refreshtoken",
+        "authtoken",
+        "sessiontoken",
+        "apitoken",
+        "idtoken",
+        "bearertoken",
+        "csrf",
+        "xsrf",
+        "oauth",
     ];
-    SENSITIVE_SUBSTRINGS
+    if SENSITIVE_SUBSTRINGS
         .iter()
-        .any(|needle| lower.contains(needle))
+        .any(|needle| compact.contains(needle))
+    {
+        return true;
+    }
+    if compact.ends_with("token")
+        || compact.ends_with("secret")
+        || compact.ends_with("secrets")
+        || compact.ends_with("password")
+        || compact.ends_with("passwords")
+        || compact.ends_with("passwd")
+        || compact.ends_with("pwd")
+        || compact.ends_with("pass")
+        || compact.ends_with("apikey")
+        || compact.ends_with("apikeys")
+        || compact.ends_with("privatekey")
+        || compact.ends_with("credential")
+        || compact.ends_with("credentials")
+        || compact.ends_with("authkey")
+        || compact.ends_with("accesskey")
+    {
+        return true;
+    }
+    let lower = raw_key.to_ascii_lowercase();
+    lower.ends_with("_key")
+        || lower.ends_with("-key")
+        || lower.ends_with("_keys")
+        || lower.ends_with("-keys")
+}
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    let compact = compact_json_key(key);
+    if is_excluded_compact_json_key(&compact) {
+        return false;
+    }
+    is_always_sensitive_compact_json_key(&compact, key) || compact.ends_with("tokens")
+}
+
+fn is_sensitive_json_key_for_value(key: &str, val: &Value) -> bool {
+    let compact = compact_json_key(key);
+    if is_excluded_compact_json_key(&compact) {
+        return false;
+    }
+    if is_always_sensitive_compact_json_key(&compact, key) {
+        return true;
+    }
+    compact.ends_with("tokens") && !val.is_number()
+}
+
+fn is_secret_cli_flag(arg: &str) -> bool {
+    let trimmed = arg.trim();
+    if matches!(trimmed, "-p" | "-u") {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "--password"
+            | "--passwd"
+            | "--pass"
+            | "--token"
+            | "--api-key"
+            | "--apikey"
+            | "--secret"
+            | "--auth-token"
+            | "--auth"
+            | "--user"
+    )
 }
 
 const MAX_JSON_REDACT_DEPTH: usize = 4;
@@ -503,10 +618,25 @@ fn redact_yaml_block_scalars(input: &str) -> String {
         let header = caps.get(0).expect("full match");
         let is_lineno = caps.name("lineno").is_some();
         let is_diff = caps.name("diff_plus").is_some() || caps.name("diff_minus").is_some();
+        let has_block_indicator = caps.name("block_ind").is_some();
+        let header_is_list_item = [
+            "list_lineno",
+            "list_plus",
+            "list_minus",
+            "list_minus2",
+            "list_plain",
+        ]
+        .into_iter()
+        .any(|name| caps.name(name).is_some());
         let base_indent = ["i_lineno", "i_plus", "i_minus", "i_plain"]
             .into_iter()
             .find_map(|name| caps.name(name))
             .map_or(0, |m| m.as_str().len());
+        let header_starts_with_space = !is_lineno
+            && !is_diff
+            && caps
+                .name("i_plain")
+                .is_some_and(|m| m.as_str().starts_with(' '));
 
         out.push_str(&input[pos..header.end()]);
 
@@ -524,16 +654,33 @@ fn redact_yaml_block_scalars(input: &str) -> String {
                 input.len()
             };
             let raw_line = input[cursor..line_end].trim_end_matches('\r');
-            let line = if is_lineno {
-                if let Some(m) = LINE_NUMBER_PREFIX_RE.find(raw_line) {
+            let (line, eff_base_indent) = if is_lineno {
+                let stripped = if let Some(m) = LINE_NUMBER_PREFIX_RE.find(raw_line) {
                     &raw_line[m.end()..]
                 } else {
                     raw_line
+                };
+                if let Some(rest) = stripped.strip_prefix('+') {
+                    (rest, base_indent)
+                } else {
+                    (stripped, base_indent)
                 }
             } else if is_diff {
-                raw_line.strip_prefix(['+', '-', ' ']).unwrap_or(raw_line)
+                (
+                    raw_line.strip_prefix(['+', '-', ' ']).unwrap_or(raw_line),
+                    base_indent,
+                )
+            } else if let Some(rest) = raw_line.strip_prefix('+') {
+                let eff = if header_starts_with_space {
+                    base_indent.saturating_sub(1)
+                } else {
+                    base_indent
+                };
+                (rest, eff)
+            } else if header_starts_with_space && let Some(rest) = raw_line.strip_prefix('-') {
+                (rest, base_indent.saturating_sub(1))
             } else {
-                raw_line
+                (raw_line, base_indent)
             };
             if line.trim().is_empty() {
                 cursor = next_cursor;
@@ -543,7 +690,14 @@ fn redact_yaml_block_scalars(input: &str) -> String {
                 .bytes()
                 .take_while(|&b| b == b' ' || b == b'\t')
                 .count();
-            if line_indent > base_indent {
+            let after_indent = &line[line_indent..];
+            let is_same_indent_list_item = !has_block_indicator
+                && !header_is_list_item
+                && line_indent == eff_base_indent
+                && (after_indent == "-"
+                    || after_indent.starts_with("- ")
+                    || after_indent.starts_with("-\t"));
+            if line_indent > eff_base_indent || is_same_indent_list_item {
                 last_secret_end = line_end;
                 cursor = next_cursor;
             } else {
@@ -779,12 +933,24 @@ pub fn redact_secrets(input: &str) -> String {
 fn redact_json_value_with_depth(v: &Value, depth: usize) -> Value {
     match v {
         Value::String(s) => Value::String(redact_secrets_with_depth(s, depth)),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| redact_json_value_with_depth(item, depth))
-                .collect(),
-        ),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            let mut redact_next_string = false;
+            for item in items {
+                if redact_next_string {
+                    redact_next_string = false;
+                    if item.is_string() {
+                        out.push(Value::String("[REDACTED]".to_owned()));
+                        continue;
+                    }
+                }
+                if item.as_str().is_some_and(is_secret_cli_flag) {
+                    redact_next_string = true;
+                }
+                out.push(redact_json_value_with_depth(item, depth));
+            }
+            Value::Array(out)
+        }
         Value::Object(map) => {
             let sensitive_env_entry = map.iter().any(|(k, val)| {
                 (k.eq_ignore_ascii_case("name") || k.eq_ignore_ascii_case("key"))
@@ -792,7 +958,7 @@ fn redact_json_value_with_depth(v: &Value, depth: usize) -> Value {
             });
             let mut out = Map::with_capacity(map.len());
             for (k, val) in map {
-                let is_sensitive = is_sensitive_json_key(k)
+                let is_sensitive = is_sensitive_json_key_for_value(k, val)
                     || (sensitive_env_entry && k.eq_ignore_ascii_case("value"));
                 let redacted_val = if is_sensitive {
                     match val {
@@ -1679,5 +1845,226 @@ mod tests {
             "leaked escaped JSON log secret: {out_esc}"
         );
         assert!(out_esc.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn r5_1_redacts_tail_after_earlier_pass_and_base64url_headers() {
+        let b64_43 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU";
+        let cases = [
+            ("password=npm_abcdefgh!XSEC_NPM", "XSEC_NPM"),
+            ("API_TOKENS=glpat-aaaaaaaaaa,XSEC_GLPAT", "XSEC_GLPAT"),
+            ("secret=Bearer abc:XSEC_BEARER", "XSEC_BEARER"),
+            (&format!("api_key: {b64_43}-XSEC_B64URL"), "XSEC_B64URL"),
+            ("api_keys: glpat-aaaaaaaaaa, XSEC_LIST", "XSEC_LIST"),
+        ];
+        for (input, secret) in cases {
+            let out = redact_secrets(input);
+            assert!(
+                !out.contains(secret),
+                "R5-1 leaked '{secret}' from '{input}', got: {out}"
+            );
+            assert!(
+                out.contains("[REDACTED]"),
+                "expected [REDACTED] for '{input}', got: {out}"
+            );
+        }
+
+        // Base64url header with `-` and `_` (not just standard base64) is redacted in full.
+        let b64url_hdr = "X-Custom-Token: abcdEFGH0123456789-_abcdEFGH0123456789-_XSEC_HDR";
+        let out_hdr = redact_secrets(b64url_hdr);
+        assert!(
+            !out_hdr.contains("XSEC_HDR"),
+            "R5-1 leaked base64url header tail: {out_hdr}"
+        );
+        assert_eq!(out_hdr, "X-Custom-Token: [REDACTED]");
+
+        // Ensure trailing unrelated key on `=` assignment is preserved when separated by whitespace.
+        let preserved = redact_secrets("password=npm_abcdefgh host=db1");
+        assert_eq!(preserved, "password=[REDACTED] host=db1");
+    }
+
+    #[test]
+    fn r5_2_declaration_keywords_do_not_keep_secret_in_prefix_while_known_types_work() {
+        let plain_cases = [
+            ("final password: XSEC_FINAL host=db1", "XSEC_FINAL"),
+            ("static token: XSEC_STATIC host=db1", "XSEC_STATIC"),
+            ("let secret: XSEC_LET host=db1", "XSEC_LET"),
+            ("var api_key: XSEC_VAR host=db1", "XSEC_VAR"),
+            ("val password: XSEC_VAL host=db1", "XSEC_VAL"),
+        ];
+        for (input, secret) in plain_cases {
+            let out = redact_secrets(input);
+            assert!(
+                !out.contains(secret),
+                "R5-2 leaked '{secret}' from '{input}', got: {out}"
+            );
+            assert!(
+                out.contains("[REDACTED]"),
+                "expected [REDACTED] for '{input}', got: {out}"
+            );
+        }
+
+        let typed_cases = [
+            (
+                "const password: string = \"XSEC_TS_DECL\"",
+                "XSEC_TS_DECL",
+                "const password: string = [REDACTED]",
+            ),
+            (
+                "const API_KEY: &'static str = \"XSEC_RUST_DECL\";",
+                "XSEC_RUST_DECL",
+                "const API_KEY: &'static str = [REDACTED];",
+            ),
+            (
+                "let secret: Option<String> = \"XSEC_OPT_DECL\";",
+                "XSEC_OPT_DECL",
+                "let secret: Option<String> = [REDACTED];",
+            ),
+            (
+                "var password string = \"XSEC_GO_DECL\"",
+                "XSEC_GO_DECL",
+                "var password string = [REDACTED]",
+            ),
+        ];
+        for (input, secret, expected) in typed_cases {
+            let out = redact_secrets(input);
+            assert!(
+                !out.contains(secret),
+                "R5-2 typed decl leaked '{secret}': {out}"
+            );
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn r5_3_pure_json_redacts_camelcase_session_token_and_db_pass_without_redacting_counts() {
+        let json_cases = [
+            (r#"{"accessToken":"XSEC_ACC"}"#, "XSEC_ACC"),
+            (r#"{"refreshToken":"XSEC_REF"}"#, "XSEC_REF"),
+            (r#"{"authToken":"XSEC_AUTH"}"#, "XSEC_AUTH"),
+            (r#"{"sessionToken":"XSEC_SESS"}"#, "XSEC_SESS"),
+            (r#"{"apiToken":"XSEC_API"}"#, "XSEC_API"),
+            (r#"{"privateKey":"XSEC_PRIV"}"#, "XSEC_PRIV"),
+            (
+                r#"{"Result":{"SessionToken":"XSEC_NESTED"}}"#,
+                "XSEC_NESTED",
+            ),
+            (r#"{"DB_PASS":"XSEC_DBPASS"}"#, "XSEC_DBPASS"),
+            (
+                r#"{"name":"DB_PASS","value":"XSEC_ENV_DBPASS"}"#,
+                "XSEC_ENV_DBPASS",
+            ),
+        ];
+        for (input, secret) in json_cases {
+            let out = redact_secrets(input);
+            assert!(
+                !out.contains(secret),
+                "R5-3 leaked '{secret}' from '{input}', got: {out}"
+            );
+            assert!(
+                out.contains("[REDACTED]"),
+                "expected [REDACTED] for '{input}', got: {out}"
+            );
+        }
+
+        // Numeric token counts, session_id, and boolean/non-secret `passed` must NOT be redacted.
+        let safe_json = r#"{"tokens":1200,"prompt_tokens":500,"promptTokens":500,"budget_tokens":2000,"session_id":"s1","passed":true,"bypass":false}"#;
+        let out_safe = redact_secrets(safe_json);
+        let parsed: Value = serde_json::from_str(&out_safe).expect("valid safe json");
+        assert_eq!(parsed["tokens"], 1200);
+        assert_eq!(parsed["prompt_tokens"], 500);
+        assert_eq!(parsed["promptTokens"], 500);
+        assert_eq!(parsed["budget_tokens"], 2000);
+        assert_eq!(parsed["session_id"], "s1");
+        assert_eq!(parsed["passed"], true);
+        assert_eq!(parsed["bypass"], false);
+    }
+
+    #[test]
+    fn r5_should_fix_yaml_lists_db_pass_tags_anchors_mixed_prefixes_and_arg_arrays() {
+        let yaml_list = "api_keys:\n- k1_list_sec\n- XSEC_YAML_LIST\nhost: keep.example.com\n";
+        let out_list = redact_secrets(yaml_list);
+        assert!(!out_list.contains("k1_list_sec"), "leaked k1: {out_list}");
+        assert!(
+            !out_list.contains("XSEC_YAML_LIST"),
+            "leaked XSEC_YAML_LIST: {out_list}"
+        );
+        assert!(
+            out_list.contains("host: keep.example.com"),
+            "ate sibling host: {out_list}"
+        );
+
+        let db_pass = "db_pass:\n  XSEC_DB_PASS_NL\nhost: keep2.example.com\n";
+        let out_db_pass = redact_secrets(db_pass);
+        assert!(
+            !out_db_pass.contains("XSEC_DB_PASS_NL"),
+            "leaked db_pass next line: {out_db_pass}"
+        );
+        assert!(out_db_pass.contains("host: keep2.example.com"));
+
+        let escaped_db_pass = r"log: db_pass:\n  XSEC_ESC_DB_PASS";
+        let out_esc_db = redact_secrets(escaped_db_pass);
+        assert!(
+            !out_esc_db.contains("XSEC_ESC_DB_PASS"),
+            "leaked escaped db_pass: {out_esc_db}"
+        );
+
+        let yaml_tag = "password: !!binary |\n  XSEC_YAML_TAG\nhost: keep3.example.com\n";
+        let out_tag = redact_secrets(yaml_tag);
+        assert!(
+            !out_tag.contains("XSEC_YAML_TAG"),
+            "leaked !!binary secret: {out_tag}"
+        );
+        assert!(out_tag.contains("host: keep3.example.com"));
+
+        let yaml_anchor = "password: &a |\n  XSEC_YAML_ANCHOR\nhost: keep4.example.com\n";
+        let out_anchor = redact_secrets(yaml_anchor);
+        assert!(
+            !out_anchor.contains("XSEC_YAML_ANCHOR"),
+            "leaked &a anchor secret: {out_anchor}"
+        );
+        assert!(out_anchor.contains("host: keep4.example.com"));
+
+        let grep_na = "12:password: |\n13-  XSEC_GREP_NA\n14-host: keep5.example.com\n";
+        let out_grep = redact_secrets(grep_na);
+        assert!(
+            !out_grep.contains("XSEC_GREP_NA"),
+            "leaked grep -nA secret: {out_grep}"
+        );
+        assert!(out_grep.contains("host: keep5.example.com"));
+
+        let file_grep = "config.yaml:12:password: |\nconfig.yaml-13-  XSEC_FILE_GREP\nconfig.yaml-14-host: keep6.example.com\n";
+        let out_file_grep = redact_secrets(file_grep);
+        assert!(
+            !out_file_grep.contains("XSEC_FILE_GREP"),
+            "leaked file:line grep secret: {out_file_grep}"
+        );
+        assert!(out_file_grep.contains("host: keep6.example.com"));
+
+        let diff_ctx =
+            " password: |\n-  XSEC_DIFF_OLD\n+  XSEC_DIFF_NEW\n host: keep7.example.com\n";
+        let out_diff_ctx = redact_secrets(diff_ctx);
+        assert!(
+            !out_diff_ctx.contains("XSEC_DIFF_OLD"),
+            "leaked diff ctx old secret: {out_diff_ctx}"
+        );
+        assert!(
+            !out_diff_ctx.contains("XSEC_DIFF_NEW"),
+            "leaked diff ctx new secret: {out_diff_ctx}"
+        );
+        assert!(out_diff_ctx.contains("host: keep7.example.com"));
+
+        let arg_arr = r#"["app","--password","XSEC_ARG_ARR","--token","XSEC_ARG_TOK","-p","XSEC_ARG_P","-u","XSEC_ARG_U","--port","5432"]"#;
+        let out_arr = redact_secrets(arg_arr);
+        for leaked in ["XSEC_ARG_ARR", "XSEC_ARG_TOK", "XSEC_ARG_P", "XSEC_ARG_U"] {
+            assert!(
+                !out_arr.contains(leaked),
+                "leaked arg array secret '{leaked}': {out_arr}"
+            );
+        }
+        assert!(
+            out_arr.contains("\"5432\""),
+            "should preserve non-secret flag arg: {out_arr}"
+        );
     }
 }

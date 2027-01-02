@@ -1767,3 +1767,217 @@ fn wire_systemone_redacts_all_r4_findings_in_run_pre_compact_and_salience_strate
     }
     assert!(strat_wire.contains("[REDACTED]"));
 }
+
+#[test]
+fn wire_systemone_redacts_all_r5_findings_in_run_pre_compact_and_salience_strategy() {
+    let b64_43 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU";
+    let secrets = [
+        "R5_1_NPM_TAIL_SEC",
+        "R5_1_GLPAT_TAIL_SEC",
+        "R5_1_BEARER_TAIL_SEC",
+        "R5_1_B64URL_TAIL_SEC",
+        "R5_1_LIST_TAIL_SEC",
+        "R5_2_FINAL_PW_SEC",
+        "R5_2_STATIC_TOK_SEC",
+        "R5_2_LET_SEC_VAL",
+        "R5_2_VAR_KEY_SEC",
+        "R5_2_VAL_PW_SEC",
+        "R5_3_ACCESS_TOK_SEC",
+        "R5_3_REFRESH_TOK_SEC",
+        "R5_3_AUTH_TOK_SEC",
+        "R5_3_SESSION_TOK_SEC",
+        "R5_3_API_TOK_SEC",
+        "R5_3_PRIV_KEY_SEC",
+        "R5_3_NESTED_SESS_SEC",
+        "R5_3_DB_PASS_SEC",
+        "R5_3_ENV_DB_PASS_SEC",
+        "R5_SF_YAML_LIST_SEC",
+        "R5_SF_DB_PASS_NL_SEC",
+        "R5_SF_YAML_TAG_SEC",
+        "R5_SF_YAML_ANCHOR_SEC",
+        "R5_SF_GREP_NA_SEC",
+        "R5_SF_ARG_ARR_SEC",
+    ];
+
+    let goal_payload = concat!(
+        "Debug R5:\n",
+        "password=npm_abcdefgh!R5_1_NPM_TAIL_SEC\n",
+        "final password: R5_2_FINAL_PW_SEC host=db1\n",
+        "{\"accessToken\":\"R5_3_ACCESS_TOK_SEC\",\"DB_PASS\":\"R5_3_DB_PASS_SEC\"}\n",
+    );
+
+    let r5_block_1 = format!(
+        concat!(
+            "API_TOKENS=glpat-aaaaaaaaaa,R5_1_GLPAT_TAIL_SEC\n",
+            "secret=Bearer abc:R5_1_BEARER_TAIL_SEC\n",
+            "api_key: {b64}-R5_1_B64URL_TAIL_SEC\n",
+            "api_keys: glpat-aaaaaaaaaa, R5_1_LIST_TAIL_SEC\n",
+        ),
+        b64 = b64_43
+    );
+
+    let r5_block_2 = concat!(
+        "static token: R5_2_STATIC_TOK_SEC host=db1\n",
+        "let secret: R5_2_LET_SEC_VAL host=db1\n",
+        "var api_key: R5_2_VAR_KEY_SEC host=db1\n",
+        "val password: R5_2_VAL_PW_SEC host=db1\n",
+    );
+
+    let r5_block_3 = concat!(
+        r#"{"refreshToken":"R5_3_REFRESH_TOK_SEC","authToken":"R5_3_AUTH_TOK_SEC"}"#,
+        "\n",
+        r#"{"sessionToken":"R5_3_SESSION_TOK_SEC","apiToken":"R5_3_API_TOK_SEC"}"#,
+        "\n",
+        r#"{"privateKey":"R5_3_PRIV_KEY_SEC","Result":{"SessionToken":"R5_3_NESTED_SESS_SEC"}}"#,
+        "\n",
+        r#"{"name":"DB_PASS","value":"R5_3_ENV_DB_PASS_SEC"}"#,
+    );
+
+    let r5_block_4 = concat!(
+        "api_keys:\n- k1\n- R5_SF_YAML_LIST_SEC\n",
+        "db_pass:\n  R5_SF_DB_PASS_NL_SEC\n",
+        "password: !!binary |\n  R5_SF_YAML_TAG_SEC\n",
+        "password: &a |\n  R5_SF_YAML_ANCHOR_SEC\n",
+        "12:password: |\n13-  R5_SF_GREP_NA_SEC\n",
+        r#"["app","--password","R5_SF_ARG_ARR_SEC"]"#,
+    );
+
+    // 1. Wire-level check through run_pre_compact -> /v1/systemone
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transcript_path = dir.path().join("r5_wire.jsonl");
+    let lines = [
+        json!({"role": "user", "content": goal_payload}),
+        json!({"role": "assistant", "content": r5_block_1}),
+        json!({"role": "assistant", "content": r5_block_2}),
+        json!({"role": "assistant", "content": r5_block_3}),
+        json!({"role": "assistant", "content": r5_block_4}),
+    ];
+    let transcript = lines
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&transcript_path, transcript).expect("write transcript");
+
+    let (pre_addr, pre_handle) = spawn_capture_server(|req_line, _headers, raw_body| {
+        assert!(req_line.starts_with("POST /v1/systemone HTTP/1.1"));
+        let parsed: serde_json::Value = serde_json::from_str(raw_body).expect("json");
+        let blocks = parsed["state"]["blocks"].as_array().expect("blocks");
+        let questions = parsed["questions"].as_object().expect("questions");
+        let mut answers = serde_json::Map::new();
+        for b in blocks {
+            let id = b["id"].as_str().expect("id");
+            assert_eq!(questions[id]["type"], "noul");
+            answers.insert(id.to_owned(), json!({"noul": 0.8}));
+        }
+        (
+            "200 OK",
+            json!({"model": "subq-snap-latest", "answers": answers}).to_string(),
+        )
+    });
+
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(transcript_path),
+        session_id: Some("r5-wire-test".to_owned()),
+        scorer_url: Some(format!("http://{pre_addr}/v1/systemone")),
+        state_dir: Some(dir.path().join("state")),
+        ..PreCompactOptions::default()
+    };
+    let discovery = HookDiscoveryConfig::default();
+    let _ = run_pre_compact(opts, &discovery, None).expect("run_pre_compact");
+    let (_, _, pre_wire) = pre_handle.join().expect("pre server");
+    let pre_parsed: serde_json::Value = serde_json::from_str(&pre_wire).expect("parse pre wire");
+    let pre_goal = pre_parsed["state"]["goal"].as_str().expect("state.goal");
+    let pre_blocks = pre_parsed["state"]["blocks"]
+        .as_array()
+        .expect("state.blocks");
+    assert!(!pre_blocks.is_empty());
+    for secret in secrets {
+        assert!(
+            !pre_goal.contains(secret),
+            "run_pre_compact R5 state.goal leaked '{secret}': {pre_goal}"
+        );
+        for b in pre_blocks {
+            let text = b["text"].as_str().unwrap_or("");
+            assert!(
+                !text.contains(secret),
+                "run_pre_compact R5 state.blocks[].text leaked '{secret}': {text}"
+            );
+        }
+    }
+    assert!(pre_wire.contains("[REDACTED]"));
+
+    // 2. Wire-level check through SalienceCompactionStrategy -> /v1/systemone
+    let messages = vec![
+        json!({"role": "assistant", "content": r5_block_1}),
+        json!({"role": "assistant", "content": r5_block_2}),
+        json!({"role": "assistant", "content": r5_block_3}),
+        json!({"role": "assistant", "content": r5_block_4}),
+        json!({"role": "user", "content": goal_payload}),
+    ];
+
+    let protect_indices = BTreeSet::new();
+    let protect_ids = HashSet::new();
+    let plan = CompactionPlan {
+        provider: ProviderKind::Claude,
+        model: "claude-sonnet",
+        trigger: CompactionTrigger::Auto,
+        target_tokens: 40,
+        messages: &messages,
+        protect_indices: &protect_indices,
+        protect_tool_use_ids: &protect_ids,
+        pinned_context: &[],
+    };
+
+    let (strat_addr, strat_handle) = spawn_capture_server(|req_line, _headers, raw_body| {
+        assert!(req_line.starts_with("POST /v1/systemone HTTP/1.1"));
+        let parsed: serde_json::Value = serde_json::from_str(raw_body).expect("json");
+        let blocks = parsed["state"]["blocks"].as_array().expect("blocks");
+        let questions = parsed["questions"].as_object().expect("questions");
+        let mut answers = serde_json::Map::new();
+        for b in blocks {
+            let id = b["id"].as_str().expect("id");
+            assert_eq!(questions[id]["type"], "noul");
+            answers.insert(id.to_owned(), json!({"noul": 0.7}));
+        }
+        (
+            "200 OK",
+            json!({"model": "subq-snap-latest", "answers": answers}).to_string(),
+        )
+    });
+
+    let strategy = SalienceCompactionStrategy::new(
+        Box::new(HttpSalienceScorer::new(format!(
+            "http://{strat_addr}/v1/systemone"
+        ))),
+        SalienceConfig {
+            preserve_recent: 1,
+            ..SalienceConfig::default()
+        },
+    );
+    strategy.compact(&plan).expect("salience compact");
+    let (_, _, strat_wire) = strat_handle.join().expect("strat server");
+    let strat_parsed: serde_json::Value =
+        serde_json::from_str(&strat_wire).expect("parse strat wire");
+    let strat_goal = strat_parsed["state"]["goal"].as_str().expect("state.goal");
+    let strat_blocks = strat_parsed["state"]["blocks"]
+        .as_array()
+        .expect("state.blocks");
+    assert!(!strat_blocks.is_empty());
+    for secret in secrets {
+        assert!(
+            !strat_goal.contains(secret),
+            "SalienceCompactionStrategy R5 state.goal leaked '{secret}': {strat_goal}"
+        );
+        for b in strat_blocks {
+            let text = b["text"].as_str().unwrap_or("");
+            assert!(
+                !text.contains(secret),
+                "SalienceCompactionStrategy R5 state.blocks[].text leaked '{secret}': {text}"
+            );
+        }
+    }
+    assert!(strat_wire.contains("[REDACTED]"));
+}
