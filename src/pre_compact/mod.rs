@@ -20,6 +20,7 @@ use crate::reload::{
 use crate::scoring::groups::message_has_mutating_tool;
 use crate::scoring::{
     HeuristicScorer, SalienceScorer, ScoreCandidate, ScoreRequest, ScorerConfig, fnv1a_64,
+    redact_secrets,
 };
 use crate::skills::estimate_tokens_str;
 use crate::telemetry::{TelemetrySink, current_utc_rfc3339};
@@ -1243,26 +1244,41 @@ fn score_and_select_turns(turns: &[ExtractedTurn], options: &PreCompactOptions) 
         .rev()
         .find(|t| t.role == "user")
         .or_else(|| turns.last())
-        .map(|t| truncate_utf8_prefix(&t.text, 500).to_owned())
+        .map(|t| {
+            let redacted = redact_secrets(&t.text);
+            truncate_utf8_prefix(&redacted, 500).to_owned()
+        })
         .unwrap_or_default();
 
     let n = turns.len();
     let candidates: Vec<ScoreCandidate> = turns
         .iter()
         .enumerate()
-        .map(|(pos, turn)| ScoreCandidate {
-            id: format!("turn-{}", turn.index),
-            content_key: normalized_fingerprint(&turn.preview),
-            preview: turn.preview.clone(),
-            tokens: estimate_tokens_str(&turn.text),
-            role: turn.role.clone(),
-            is_mutating: turn.is_mutating,
-            has_error: turn.has_error,
-            position_ratio: if n <= 1 {
-                1.0
+        .map(|(pos, turn)| {
+            let redacted_text = redact_secrets(&turn.text);
+            let collapsed = collapse_whitespace(&redacted_text);
+            let redacted_preview = if collapsed.len() > MAX_TURN_PREVIEW_BYTES {
+                format!(
+                    "{}...",
+                    truncate_utf8_prefix(&collapsed, MAX_TURN_PREVIEW_BYTES)
+                )
             } else {
-                pos as f64 / (n - 1) as f64
-            },
+                collapsed
+            };
+            ScoreCandidate {
+                id: format!("turn-{}", turn.index),
+                content_key: normalized_fingerprint(&redacted_preview),
+                preview: redacted_preview,
+                tokens: estimate_tokens_str(&turn.text),
+                role: redact_secrets(&turn.role),
+                is_mutating: turn.is_mutating,
+                has_error: turn.has_error,
+                position_ratio: if n <= 1 {
+                    1.0
+                } else {
+                    pos as f64 / (n - 1) as f64
+                },
+            }
         })
         .collect();
 
