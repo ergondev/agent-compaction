@@ -840,7 +840,7 @@ fn gemini_compaction_across_all_levels_and_modes_never_writes_text_into_function
 
             // In the abridge-band case under non-strip profiles, verify exact compaction semantics:
             // - snake_case single inline_data -> parts omitted + note in response.output
-            // - snake_case mixed parts -> file_data removed, video_metadata kept, note in response.compaction_note
+            // - snake_case mixed parts -> file_data & invalid bare video_metadata stripped, parts omitted, note in response.compaction_note
             // - camelCase inlineData + fileData -> parts omitted + note in response.result
             // - top-level model inlineData/inline_data -> replaced with {"text": "[image omitted by compaction]"}
             if mode_label == "abridge-band"
@@ -876,9 +876,9 @@ fn gemini_compaction_across_all_levels_and_modes_never_writes_text_into_function
                         })
                     })
                     .expect("expected abridged call-snake-mixed function_response");
-                assert_eq!(
-                    snake_mixed_fr["parts"],
-                    json!([{ "video_metadata": { "fps": 1 } }])
+                assert!(
+                    snake_mixed_fr.get("parts").is_none(),
+                    "invalid bare video_metadata in function_response.parts must be stripped and empty parts omitted: {snake_mixed_fr}"
                 );
                 assert!(
                     snake_mixed_fr["response"]["compaction_note"]
