@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
 
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -71,10 +73,10 @@ pub fn normalize_state_key(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.chars().any(char::is_control) {
+    if trimmed.chars().take(MAX_STATE_KEY_LEN + 1).count() > MAX_STATE_KEY_LEN {
         return None;
     }
-    if trimmed.chars().count() > MAX_STATE_KEY_LEN {
+    if trimmed.chars().any(char::is_control) {
         return None;
     }
     Some(trimmed.to_owned())
@@ -469,24 +471,305 @@ fn extract_auto_widget_from_value(msg: &Value) -> Option<StateKeyMatch> {
     None
 }
 
+#[derive(Default)]
+struct WidgetTopLevelMeta {
+    // Priority order matching `classify_widget_json`: schema, protocol, type.
+    protocol_slots: [Option<&'static str>; 3],
+    // Priority order matching `extract_widget_id_or_kind`:
+    // state_key, widget_id, surface_id, surfaceId, id, key, kind, title.
+    id_slots: [Option<String>; 8],
+}
+
+impl WidgetTopLevelMeta {
+    fn protocol(&self) -> Option<&'static str> {
+        self.protocol_slots.into_iter().flatten().next()
+    }
+
+    fn id_or_kind(&self) -> Option<String> {
+        self.id_slots.iter().flatten().next().cloned()
+    }
+
+    fn into_state_key_match(self) -> Option<StateKeyMatch> {
+        let protocol = self.protocol()?;
+        let id_or_kind = self.id_or_kind().unwrap_or_else(|| "default".to_owned());
+        let key = normalize_state_key(&format!("widget:{protocol}:{id_or_kind}"))?;
+        Some(StateKeyMatch {
+            key,
+            source: StateKeySource::AutoWidget {
+                protocol: protocol.to_owned(),
+            },
+        })
+    }
+}
+
+enum WidgetMetaKey {
+    Protocol(usize),
+    Id(usize),
+    Other,
+}
+
+impl<'de> Deserialize<'de> for WidgetMetaKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        struct KeyVisitor;
+
+        impl Visitor<'_> for KeyVisitor {
+            type Value = WidgetMetaKey;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object key")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(match v {
+                    "schema" => WidgetMetaKey::Protocol(0),
+                    "protocol" => WidgetMetaKey::Protocol(1),
+                    "type" => WidgetMetaKey::Protocol(2),
+                    "state_key" => WidgetMetaKey::Id(0),
+                    "widget_id" => WidgetMetaKey::Id(1),
+                    "surface_id" => WidgetMetaKey::Id(2),
+                    "surfaceId" => WidgetMetaKey::Id(3),
+                    "id" => WidgetMetaKey::Id(4),
+                    "key" => WidgetMetaKey::Id(5),
+                    "kind" => WidgetMetaKey::Id(6),
+                    "title" => WidgetMetaKey::Id(7),
+                    _ => WidgetMetaKey::Other,
+                })
+            }
+        }
+
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+struct OptionalProtocolVal(Option<&'static str>);
+
+impl<'de> Deserialize<'de> for OptionalProtocolVal {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        struct ValVisitor;
+
+        impl<'de> Visitor<'de> for ValVisitor {
+            type Value = OptionalProtocolVal;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptionalProtocolVal(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptionalProtocolVal(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptionalProtocolVal(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptionalProtocolVal(None))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptionalProtocolVal(canonical_widget_protocol(v)))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptionalProtocolVal(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptionalProtocolVal(None))
+            }
+            fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: de::Deserializer<'de>,
+            {
+                deserializer.deserialize_any(self)
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptionalProtocolVal(None))
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptionalProtocolVal(None))
+            }
+        }
+
+        deserializer.deserialize_any(ValVisitor)
+    }
+}
+
+struct OptionalNormalizedKeyVal(Option<String>);
+
+impl<'de> Deserialize<'de> for OptionalNormalizedKeyVal {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        struct ValVisitor;
+
+        impl<'de> Visitor<'de> for ValVisitor {
+            type Value = OptionalNormalizedKeyVal;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptionalNormalizedKeyVal(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptionalNormalizedKeyVal(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptionalNormalizedKeyVal(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptionalNormalizedKeyVal(None))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptionalNormalizedKeyVal(normalize_state_key(v)))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptionalNormalizedKeyVal(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptionalNormalizedKeyVal(None))
+            }
+            fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: de::Deserializer<'de>,
+            {
+                deserializer.deserialize_any(self)
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptionalNormalizedKeyVal(None))
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptionalNormalizedKeyVal(None))
+            }
+        }
+
+        deserializer.deserialize_any(ValVisitor)
+    }
+}
+
+struct WidgetTopLevelMetaOption(Option<WidgetTopLevelMeta>);
+
+impl<'de> Deserialize<'de> for WidgetTopLevelMetaOption {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        struct RootVisitor;
+
+        impl<'de> Visitor<'de> for RootVisitor {
+            type Value = WidgetTopLevelMetaOption;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(WidgetTopLevelMetaOption(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(WidgetTopLevelMetaOption(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(WidgetTopLevelMetaOption(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(WidgetTopLevelMetaOption(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(WidgetTopLevelMetaOption(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(WidgetTopLevelMetaOption(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(WidgetTopLevelMetaOption(None))
+            }
+            fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: de::Deserializer<'de>,
+            {
+                deserializer.deserialize_any(self)
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(WidgetTopLevelMetaOption(None))
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut meta = WidgetTopLevelMeta::default();
+                while let Some(key) = map.next_key::<WidgetMetaKey>()? {
+                    match key {
+                        WidgetMetaKey::Protocol(slot) => {
+                            meta.protocol_slots[slot] = map.next_value::<OptionalProtocolVal>()?.0;
+                        }
+                        WidgetMetaKey::Id(slot) => {
+                            meta.id_slots[slot] = map.next_value::<OptionalNormalizedKeyVal>()?.0;
+                        }
+                        WidgetMetaKey::Other => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(WidgetTopLevelMetaOption(Some(meta)))
+            }
+        }
+
+        deserializer.deserialize_any(RootVisitor)
+    }
+}
+
+/// Streams a JSON object from `input` in `O(1)` memory, extracting only the top-level widget
+/// protocol and identifier metadata fields while skipping all sibling fields and nested payloads
+/// via `IgnoredAny` (never constructing a `serde_json::Value` tree).
+fn parse_widget_meta_streaming(input: &str) -> Option<WidgetTopLevelMeta> {
+    let mut de = serde_json::Deserializer::from_str(input);
+    let parsed = WidgetTopLevelMetaOption::deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    parsed.0
+}
+
 fn extract_auto_widget_from_text(text: &str) -> Option<StateKeyMatch> {
     // 1. Check fenced code blocks (```openui, ```ag-ui, ```a2ui, ```choice-ui, ```t3.widget.v1, ```json).
     let mut rest = text;
     while let Some(fence_start) = rest.find("```") {
         let after_fence = &rest[fence_start + 3..];
         let line_end = after_fence.find('\n')?;
-        let lang = after_fence[..line_end].trim().to_ascii_lowercase();
+        let lang = after_fence[..line_end].trim();
         let body_start = &after_fence[line_end + 1..];
         let body_end = body_start.find("```")?;
         let body = body_start[..body_end].trim();
 
-        if let Some(protocol) = canonical_widget_protocol(&lang) {
-            let parsed_obj = serde_json::from_str::<Value>(body)
-                .ok()
-                .and_then(|v| v.as_object().cloned());
-            let id_or_kind = parsed_obj
-                .as_ref()
-                .and_then(extract_widget_id_or_kind)
+        if let Some(protocol) = canonical_widget_protocol(lang) {
+            let id_or_kind = parse_widget_meta_streaming(body)
+                .and_then(|meta| meta.id_or_kind())
                 .unwrap_or_else(|| "default".to_owned());
             if let Some(key) = normalize_state_key(&format!("widget:{protocol}:{id_or_kind}")) {
                 return Some(StateKeyMatch {
@@ -496,9 +779,9 @@ fn extract_auto_widget_from_text(text: &str) -> Option<StateKeyMatch> {
                     },
                 });
             }
-        } else if (lang == "json" || lang.is_empty())
-            && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body)
-            && let Some(m) = classify_widget_json(&map)
+        } else if (lang.is_empty() || lang.eq_ignore_ascii_case("json"))
+            && let Some(meta) = parse_widget_meta_streaming(body)
+            && let Some(m) = meta.into_state_key_match()
         {
             return Some(m);
         }
@@ -510,8 +793,8 @@ fn extract_auto_widget_from_text(text: &str) -> Option<StateKeyMatch> {
     let trimmed = text.trim();
     if trimmed.starts_with('{')
         && trimmed.ends_with('}')
-        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
-        && let Some(m) = classify_widget_json(&map)
+        && let Some(meta) = parse_widget_meta_streaming(trimmed)
+        && let Some(m) = meta.into_state_key_match()
     {
         return Some(m);
     }
@@ -543,13 +826,20 @@ fn classify_widget_json(obj: &serde_json::Map<String, Value>) -> Option<StateKey
 }
 
 fn canonical_widget_protocol(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "openui" => Some("openui"),
-        "ag-ui" | "agui" => Some("ag-ui"),
-        "a2ui" => Some("a2ui"),
-        "choice-ui" | "choice_ui" => Some("choice-ui"),
-        "t3.widget.v1" => Some("t3.widget.v1"),
-        _ => None,
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("openui") {
+        Some("openui")
+    } else if trimmed.eq_ignore_ascii_case("ag-ui") || trimmed.eq_ignore_ascii_case("agui") {
+        Some("ag-ui")
+    } else if trimmed.eq_ignore_ascii_case("a2ui") {
+        Some("a2ui")
+    } else if trimmed.eq_ignore_ascii_case("choice-ui") || trimmed.eq_ignore_ascii_case("choice_ui")
+    {
+        Some("choice-ui")
+    } else if trimmed.eq_ignore_ascii_case("t3.widget.v1") {
+        Some("t3.widget.v1")
+    } else {
+        None
     }
 }
 
@@ -636,10 +926,57 @@ fn join_segments_bounded(texts: &[&str], sep: char, max_bytes: usize) -> String 
     combined
 }
 
+/// Serializes `value` into a `String` capped to at most `max_bytes + 4` UTF-8 bytes so a large
+/// structured message without text blocks is never materialized as a multi-megabyte JSON string.
+fn serialize_value_bounded(value: &Value, max_bytes: usize) -> String {
+    struct BoundedWriter {
+        buf: Vec<u8>,
+        limit: usize,
+    }
+
+    impl std::io::Write for BoundedWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let rem = self.limit.saturating_sub(self.buf.len());
+            if rem == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "bounded",
+                ));
+            }
+            let take = rem.min(data.len());
+            self.buf.extend_from_slice(&data[..take]);
+            if take < data.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "bounded",
+                ));
+            }
+            Ok(take)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let cap = max_bytes.saturating_add(4);
+    let mut writer = BoundedWriter {
+        buf: Vec::with_capacity(cap.min(4096)),
+        limit: cap,
+    };
+    let _ = serde_json::to_writer(&mut writer, value);
+    let valid_len = match std::str::from_utf8(&writer.buf) {
+        Ok(_) => writer.buf.len(),
+        Err(e) => e.valid_up_to(),
+    };
+    writer.buf.truncate(valid_len);
+    String::from_utf8(writer.buf).unwrap_or_default()
+}
+
 fn extract_live_content(msg: &Value, max_bytes: usize) -> String {
     let texts = collect_text_segments(msg);
     let combined = if texts.is_empty() {
-        msg.to_string()
+        serialize_value_bounded(msg, max_bytes)
     } else {
         join_segments_bounded(&texts, '\n', max_bytes)
     };
@@ -649,7 +986,7 @@ fn extract_live_content(msg: &Value, max_bytes: usize) -> String {
 fn summarize_message(msg: &Value, max_bytes: usize) -> String {
     let texts = collect_text_segments(msg);
     let raw = if texts.is_empty() {
-        msg.to_string()
+        serialize_value_bounded(msg, max_bytes.saturating_mul(4))
     } else {
         join_segments_bounded(&texts, ' ', max_bytes.saturating_mul(4))
     };
@@ -946,5 +1283,45 @@ mod tests {
         assert_eq!(out.superseded[0].original_index, 2);
         assert_eq!(out.superseded[0].superseded_by_index, 3);
         assert!(out.latest_indices.contains(&2));
+    }
+
+    #[test]
+    fn streaming_widget_meta_handles_field_priority_non_strings_and_bounded_live_content() {
+        // Priority order must match `classify_widget_json` / `extract_widget_id_or_kind`
+        // regardless of key order, and non-string values on higher-priority keys must fall through.
+        let msg = json!({
+            "role": "assistant",
+            "content": "```json\n{\"type\":\"ag-ui\",\"id\":42,\"title\":\"fallback-title\",\"payload\":[{\"\":0},{\"\":1}],\"schema\":\"openui\",\"widget_id\":\"primary-id\",\"state_key\":\"   \"}\n```"
+        });
+        let matched = extract_state_key(&msg).expect("should match streaming widget");
+        assert_eq!(matched.key, "widget:openui:primary-id");
+        assert_eq!(
+            matched.source,
+            StateKeySource::AutoWidget {
+                protocol: "openui".to_owned(),
+            }
+        );
+
+        // Non-object JSON inside an explicit openui fence falls back to "default".
+        let arr_fence = json!({
+            "role": "assistant",
+            "content": "```openui\n[1, 2, 3]\n```"
+        });
+        let arr_matched = extract_state_key(&arr_fence).expect("should match openui fence");
+        assert_eq!(arr_matched.key, "widget:openui:default");
+
+        // Structured widget message without text segments must bound `live_entries[0].content`
+        // without serializing the entire huge object.
+        let big_structured = json!({
+            "role": "assistant",
+            "schema": "openui",
+            "id": "structured-big",
+            "payload": "P".repeat(256 * 1024),
+        });
+        let entries = extract_live_state_entries(&[big_structured]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].state_key, "widget:openui:structured-big");
+        assert!(entries[0].content.len() <= MAX_LIVE_STATE_CONTENT_BYTES);
+        assert!(entries[0].content.ends_with("..."));
     }
 }

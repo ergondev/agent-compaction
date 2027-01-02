@@ -1337,3 +1337,268 @@ fn regression_b3_hook_writing_over_1mib_stderr_preserves_stdout_and_bounds_memor
         "noisy stderr hook peak heap {peak_bytes} exceeded {MAX_PEAK_HEAP_BYTES}"
     );
 }
+
+/// Builds a ~3.2 MiB JSON object string (`{"a":[{"":0},...],"schema":"openui","id":"<id>"}`)
+/// where a massive sibling dense array precedes the real top-level widget metadata fields,
+/// proving streaming extraction runs in `O(1)` memory without falling back to `"default"`.
+fn build_dense_widget_json_body(widget_id: Option<&str>, target_bytes: usize) -> String {
+    let prefix = "{\"a\":[{\"\":0}";
+    let suffix = match widget_id {
+        Some(id) => format!("],\"schema\":\"openui\",\"id\":\"{id}\"}}"),
+        None => "]}".to_owned(),
+    };
+    let unit = ",{\"\":0}"; // 7 bytes
+    let mut chunk = String::with_capacity(64 * 1024);
+    while chunk.len() + unit.len() <= 64 * 1024 {
+        chunk.push_str(unit);
+    }
+
+    let mut body = String::with_capacity(target_bytes + 1024);
+    body.push_str(prefix);
+    while body.len() + chunk.len() + suffix.len() <= target_bytes {
+        body.push_str(&chunk);
+    }
+    while body.len() + unit.len() + suffix.len() <= target_bytes {
+        body.push_str(unit);
+    }
+    body.push_str(&suffix);
+    body
+}
+
+fn write_single_message_jsonl(path: &std::path::Path, role: &str, content: &str) {
+    let line = serde_json::to_string(&json!({
+        "role": role,
+        "content": content,
+    }))
+    .unwrap();
+    assert!(
+        line.len() < MAX_TRANSCRIPT_LINE_BYTES,
+        "JSONL line ({}) must stay under MAX_TRANSCRIPT_LINE_BYTES ({MAX_TRANSCRIPT_LINE_BYTES}) so it is actually parsed and passed to extract_live_state_entries",
+        line.len()
+    );
+    fs::write(path, format!("{line}\n")).unwrap();
+}
+
+#[test]
+fn memory_r3_b1_3_2mib_raw_json_object_in_message_text_stays_under_budget() {
+    let guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let store = StateStore::new(&state_dir);
+
+    // 3.11 MiB raw JSON object with a dense `{"":0}` sibling array preceding the top-level widget
+    // metadata fields (~3.99 MiB JSON-escaped line, strictly under the 4 MiB JSONL line cap).
+    let raw_body = build_dense_widget_json_body(Some("raw-board-3m"), 3_180 * 1024);
+    assert!(raw_body.len() >= 3_175 * 1024);
+    let path = dir.path().join("r3-b1-raw-json.jsonl");
+    write_single_message_jsonl(&path, "assistant", &raw_body);
+    drop(raw_body);
+
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(path),
+        session_id: Some("r3-b1-raw-json".to_owned()),
+        state_dir: Some(state_dir),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (out, peak) = measure_peak_heap_bytes(
+        &guard,
+        "R3-B1 3.1 MiB raw JSON object in message text",
+        || run_pre_compact(opts, &HookDiscoveryConfig::default(), None).unwrap(),
+    );
+    let parsed: PreCompactJsonOutput = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed.meta.total_turns, 1);
+    let session = store.load_session("r3-b1-raw-json").unwrap();
+    assert!(
+        session
+            .live_state
+            .contains_key("widget:openui:raw-board-3m"),
+        "streaming extractor must extract real top-level widget key after 3+ MiB sibling array; got keys: {:?}",
+        session.live_state.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        peak < MAX_PEAK_HEAP_BYTES,
+        "R3-B1 raw JSON peak heap {peak} exceeded {MAX_PEAK_HEAP_BYTES}"
+    );
+    run_isolated_rss_probe("rss_probe_r3_b1_raw_json_object");
+}
+
+#[test]
+fn memory_r3_b1_3_2mib_json_fence_in_message_text_stays_under_budget() {
+    let guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let store = StateStore::new(&state_dir);
+
+    let inner = build_dense_widget_json_body(Some("json-fence-3m"), 3_180 * 1024);
+    let fenced = format!("```json\n{inner}\n```");
+    drop(inner);
+    let path = dir.path().join("r3-b1-json-fence.jsonl");
+    write_single_message_jsonl(&path, "assistant", &fenced);
+    drop(fenced);
+
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(path),
+        session_id: Some("r3-b1-json-fence".to_owned()),
+        state_dir: Some(state_dir),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (out, peak) = measure_peak_heap_bytes(
+        &guard,
+        "R3-B1 3.1 MiB ```json fence in message text",
+        || run_pre_compact(opts, &HookDiscoveryConfig::default(), None).unwrap(),
+    );
+    let parsed: PreCompactJsonOutput = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed.meta.total_turns, 1);
+    let session = store.load_session("r3-b1-json-fence").unwrap();
+    assert!(
+        session
+            .live_state
+            .contains_key("widget:openui:json-fence-3m"),
+        "streaming extractor must extract real top-level widget key from ```json fence; got keys: {:?}",
+        session.live_state.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        peak < MAX_PEAK_HEAP_BYTES,
+        "R3-B1 json fence peak heap {peak} exceeded {MAX_PEAK_HEAP_BYTES}"
+    );
+    run_isolated_rss_probe("rss_probe_r3_b1_json_fence");
+}
+
+#[test]
+fn memory_r3_b1_3_2mib_openui_fence_in_message_text_stays_under_budget() {
+    let guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let store = StateStore::new(&state_dir);
+
+    let inner = build_dense_widget_json_body(Some("openui-fence-3m"), 3_180 * 1024);
+    let fenced = format!("```openui\n{inner}\n```");
+    drop(inner);
+    let path = dir.path().join("r3-b1-openui-fence.jsonl");
+    write_single_message_jsonl(&path, "assistant", &fenced);
+    drop(fenced);
+
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(path),
+        session_id: Some("r3-b1-openui-fence".to_owned()),
+        state_dir: Some(state_dir),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (out, peak) = measure_peak_heap_bytes(
+        &guard,
+        "R3-B1 3.1 MiB ```openui fence in message text",
+        || run_pre_compact(opts, &HookDiscoveryConfig::default(), None).unwrap(),
+    );
+    let parsed: PreCompactJsonOutput = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed.meta.total_turns, 1);
+    let session = store.load_session("r3-b1-openui-fence").unwrap();
+    assert!(
+        session
+            .live_state
+            .contains_key("widget:openui:openui-fence-3m"),
+        "streaming extractor must extract real top-level widget key from ```openui fence (not fallback default); got keys: {:?}",
+        session.live_state.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        peak < MAX_PEAK_HEAP_BYTES,
+        "R3-B1 openui fence peak heap {peak} exceeded {MAX_PEAK_HEAP_BYTES}"
+    );
+    run_isolated_rss_probe("rss_probe_r3_b1_openui_fence");
+}
+
+#[test]
+#[ignore = "spawned in an isolated child process by memory_r3_b1_* to measure exact per-workload VmHWM"]
+fn rss_probe_r3_b1_raw_json_object() {
+    let guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let raw_body = build_dense_widget_json_body(Some("raw-board-3m"), 3_180 * 1024);
+    let path = dir.path().join("probe-r3-b1-raw.jsonl");
+    write_single_message_jsonl(&path, "assistant", &raw_body);
+    drop(raw_body);
+
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(path),
+        session_id: Some("rss-r3-b1-raw".to_owned()),
+        state_dir: Some(state_dir),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (out, peak) =
+        measure_peak_heap_bytes(&guard, "isolated R3-B1 3.1 MiB raw JSON object", || {
+            run_pre_compact(opts, &HookDiscoveryConfig::default(), None).unwrap()
+        });
+    let parsed: PreCompactJsonOutput = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed.meta.total_turns, 1);
+    assert!(peak < MAX_PEAK_HEAP_BYTES);
+    assert_isolated_rss_under_budget("R3-B1 3.1 MiB raw JSON object");
+}
+
+#[test]
+#[ignore = "spawned in an isolated child process by memory_r3_b1_* to measure exact per-workload VmHWM"]
+fn rss_probe_r3_b1_json_fence() {
+    let guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let inner = build_dense_widget_json_body(Some("json-fence-3m"), 3_180 * 1024);
+    let fenced = format!("```json\n{inner}\n```");
+    drop(inner);
+    let path = dir.path().join("probe-r3-b1-json-fence.jsonl");
+    write_single_message_jsonl(&path, "assistant", &fenced);
+    drop(fenced);
+
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(path),
+        session_id: Some("rss-r3-b1-json-fence".to_owned()),
+        state_dir: Some(state_dir),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (out, peak) =
+        measure_peak_heap_bytes(&guard, "isolated R3-B1 3.1 MiB ```json fence", || {
+            run_pre_compact(opts, &HookDiscoveryConfig::default(), None).unwrap()
+        });
+    let parsed: PreCompactJsonOutput = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed.meta.total_turns, 1);
+    assert!(peak < MAX_PEAK_HEAP_BYTES);
+    assert_isolated_rss_under_budget("R3-B1 3.1 MiB ```json fence");
+}
+
+#[test]
+#[ignore = "spawned in an isolated child process by memory_r3_b1_* to measure exact per-workload VmHWM"]
+fn rss_probe_r3_b1_openui_fence() {
+    let guard = lock_memory_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let inner = build_dense_widget_json_body(Some("openui-fence-3m"), 3_180 * 1024);
+    let fenced = format!("```openui\n{inner}\n```");
+    drop(inner);
+    let path = dir.path().join("probe-r3-b1-openui-fence.jsonl");
+    write_single_message_jsonl(&path, "assistant", &fenced);
+    drop(fenced);
+
+    let opts = PreCompactOptions {
+        format: PreCompactOutputFormat::Json,
+        transcript: Some(path),
+        session_id: Some("rss-r3-b1-openui-fence".to_owned()),
+        state_dir: Some(state_dir),
+        threshold: 0.30,
+        ..Default::default()
+    };
+    let (out, peak) =
+        measure_peak_heap_bytes(&guard, "isolated R3-B1 3.1 MiB ```openui fence", || {
+            run_pre_compact(opts, &HookDiscoveryConfig::default(), None).unwrap()
+        });
+    let parsed: PreCompactJsonOutput = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed.meta.total_turns, 1);
+    assert!(peak < MAX_PEAK_HEAP_BYTES);
+    assert_isolated_rss_under_budget("R3-B1 3.1 MiB ```openui fence");
+}

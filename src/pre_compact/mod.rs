@@ -81,13 +81,14 @@ pub const MAX_PRE_COMPACT_STDIN_BYTES: u64 = 8 * 1024 * 1024;
 const TAIL_READER_BUF_BYTES: usize = 64 * 1024;
 const LINE_BUF_SHRINK_THRESHOLD_BYTES: usize = 256 * 1024;
 
-/// Maximum byte budget retained for extracted turn text before stripping, redacting, and preview
-/// generation (`256 KiB` split as a bounded head + tail window on UTF-8 char boundaries).
+/// Maximum byte budget retained for extracted turn text after streaming boilerplate stripping and
+/// before redacting and preview generation (`256 KiB` split as a bounded head + tail window on
+/// line/whitespace/UTF-8 boundaries with a `[truncated]` seam marker).
 ///
-/// Full token counts and error-signal scans run over the original text without cloning it, while
-/// text copies (`strip_injected_and_salience_blocks`, `redact_secrets`, `collapse_whitespace`)
-/// operate only on the bounded slice so a single multi-megabyte turn never triggers multi-copy
-/// memory spikes.
+/// Boilerplate stripping (`<SYSTEM_MESSAGE>` and prior salience blocks), full token counts, and
+/// error-signal scans run directly over the borrowed slices without cloning the turn, while text
+/// copies (`redact_secrets`, `collapse_whitespace_preview`) operate only on the bounded slice so a
+/// single multi-megabyte turn never triggers multi-copy memory spikes.
 const MAX_EXTRACTED_TURN_TEXT_BYTES: usize = 256 * 1024;
 const MAX_EXTRACTED_TURN_HEAD_BYTES: usize = 192 * 1024;
 const MAX_EXTRACTED_TURN_TAIL_BYTES: usize = 64 * 1024;
@@ -1189,40 +1190,26 @@ fn extract_turn_fields(index: usize, msg: &Value) -> Option<ExtractedTurn> {
         return None;
     }
 
-    // Compute full byte length (including `\n` separators) before any truncation so token
-    // estimates reflect the full turn rather than the bounded extraction window.
-    let total_raw_bytes: usize = trimmed_parts.iter().map(|s| s.len()).sum::<usize>()
-        + trimmed_parts.len().saturating_sub(1);
-
-    let (bounded_raw, was_truncated) =
-        join_bounded_head_tail(&trimmed_parts, MAX_EXTRACTED_TURN_TEXT_BYTES);
-
-    let text = strip_injected_and_salience_blocks(&bounded_raw);
-    drop(bounded_raw);
-    if text.is_empty() || is_tool_status_noise(&text) {
+    // Strip `<SYSTEM_MESSAGE>` and prior salience boilerplate over borrowed slices first (zero
+    // full-size allocation for stripped boilerplate) so large injected blocks never drop trailing
+    // user text or distort token/error calculations.
+    let clean_slices = collect_clean_turn_slices(&trimmed_parts);
+    let clean_byte_len: usize = clean_slices.iter().map(|s| s.len()).sum();
+    if clean_byte_len == 0 || slices_is_tool_status_noise(&clean_slices) {
         return None;
     }
 
-    // For non-truncated turns, `tokens` matches `estimate_tokens_str(&text)` exactly (after
-    // stripping injected/salience blocks). For truncated turns, charge the full original raw
-    // byte count minus any bytes removed during stripping on the bounded slice.
-    let stripped_removed_bytes = if was_truncated {
-        MAX_EXTRACTED_TURN_TEXT_BYTES.saturating_sub(text.len())
-    } else {
-        0
-    };
-    let effective_token_bytes = if was_truncated {
-        total_raw_bytes
-            .saturating_sub(stripped_removed_bytes)
-            .max(text.len())
-    } else {
-        text.len()
-    };
-    let tokens = if effective_token_bytes == 0 {
-        0
-    } else {
-        (effective_token_bytes as u64).div_ceil(4)
-    };
+    // Scan the full clean borrowed slices for error signals before bounding to 256 KiB so an error
+    // in the removed middle still sets `has_error` (zero allocation).
+    let has_error = has_structured_error_flag(msg)
+        || has_structured_error_flag(inner)
+        || slices_have_error_signal(&clean_slices);
+
+    let tokens = (clean_byte_len as u64).div_ceil(4);
+
+    // Bound the clean turn text to 256 KiB (snapping cut seams to line/whitespace/token boundaries
+    // with a `[truncated]` marker so secret tokens are never split in half across the cut).
+    let (text, _) = join_slices_bounded_head_tail(&clean_slices, MAX_EXTRACTED_TURN_TEXT_BYTES);
 
     let preview = collapse_whitespace_preview(&text, MAX_TURN_PREVIEW_BYTES);
 
@@ -1234,9 +1221,6 @@ fn extract_turn_fields(index: usize, msg: &Value) -> Option<ExtractedTurn> {
     drop(redacted_text);
 
     let is_mutating = message_has_mutating_tool(msg) || message_has_mutating_tool(inner);
-    let has_error = has_structured_error_flag(msg)
-        || has_structured_error_flag(inner)
-        || text_has_error_signal(&text);
 
     Some(ExtractedTurn {
         index,
@@ -1251,91 +1235,177 @@ fn extract_turn_fields(index: usize, msg: &Value) -> Option<ExtractedTurn> {
     })
 }
 
-/// Joins `parts` with `'\n'` into a `String` strictly bounded to `max_bytes`.
+const TRUNCATION_MARKER: &str = "\n[truncated]\n";
+const BOUNDARY_LINE_SNAP_WINDOW_BYTES: usize = 4 * 1024;
+
+fn is_secret_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=' | '~')
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    let len = s.len();
+    if idx >= len {
+        return len;
+    }
+    while idx < len && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Joins borrowed `slices` into a `String` strictly bounded to `max_bytes`.
 ///
 /// When the combined length fits within `max_bytes`, returns the exact joined text and `false`.
 /// Otherwise, retains up to `MAX_EXTRACTED_TURN_HEAD_BYTES` from the start and
-/// `MAX_EXTRACTED_TURN_TAIL_BYTES` from the end (aligned to UTF-8 char boundaries) separated by
-/// `"\n"`, returning `(bounded, true)`.
-fn join_bounded_head_tail(parts: &[&str], max_bytes: usize) -> (String, bool) {
-    let total_len: usize =
-        parts.iter().map(|s| s.len()).sum::<usize>() + parts.len().saturating_sub(1);
+/// `MAX_EXTRACTED_TURN_TAIL_BYTES` from the end separated by `\n[truncated]\n`, snapping both cut
+/// boundaries to line, whitespace, or non-token delimiter boundaries so identifier/secret tokens
+/// are never split in half across the cut seam.
+fn join_slices_bounded_head_tail(slices: &[&str], max_bytes: usize) -> (String, bool) {
+    let total_len: usize = slices.iter().map(|s| s.len()).sum();
     if total_len <= max_bytes {
         let mut out = String::with_capacity(total_len);
-        for (i, part) in parts.iter().enumerate() {
-            if i > 0 {
-                out.push('\n');
-            }
-            out.push_str(part);
+        for slice in slices {
+            out.push_str(slice);
         }
         return (out, false);
     }
 
-    let head_budget = MAX_EXTRACTED_TURN_HEAD_BYTES.min(max_bytes);
-    let tail_budget = MAX_EXTRACTED_TURN_TAIL_BYTES.min(max_bytes.saturating_sub(head_budget));
+    let marker_len = TRUNCATION_MARKER.len();
+    let head_budget = MAX_EXTRACTED_TURN_HEAD_BYTES.min(max_bytes.saturating_sub(marker_len));
+    let tail_budget = MAX_EXTRACTED_TURN_TAIL_BYTES
+        .min(max_bytes.saturating_sub(head_budget.saturating_add(marker_len)));
 
+    // 1. Collect head up to `head_budget` bytes and record the next char immediately after the cut.
     let mut head = String::with_capacity(head_budget);
-    for (i, part) in parts.iter().enumerate() {
-        if head.len() >= head_budget {
+    let mut next_char_after_head: Option<char> = None;
+    for (idx, &slice) in slices.iter().enumerate() {
+        let rem = head_budget.saturating_sub(head.len());
+        if rem == 0 {
+            next_char_after_head = slices[idx..].iter().find_map(|s| s.chars().next());
             break;
         }
-        if i > 0 {
-            if head.len() + 1 > head_budget {
-                break;
-            }
-            head.push('\n');
-        }
-        let rem = head_budget - head.len();
-        if part.len() <= rem {
-            head.push_str(part);
+        if slice.len() <= rem {
+            head.push_str(slice);
         } else {
-            head.push_str(truncate_utf8_prefix(part, rem));
+            let prefix = truncate_utf8_prefix(slice, rem);
+            head.push_str(prefix);
+            next_char_after_head = slice[prefix.len()..]
+                .chars()
+                .next()
+                .or_else(|| slices[idx + 1..].iter().find_map(|s| s.chars().next()));
             break;
         }
     }
 
-    // Collect tail segments from the end up to `tail_budget` bytes, aligned to UTF-8 char
-    // boundaries, then append them in forward order.
+    // Snap the head cut backward to a line, whitespace, or non-token delimiter boundary so a
+    // secret token or key=value line spanning the cut is never truncated mid-token.
+    if let Some(next_c) = next_char_after_head
+        && next_c != '\n'
+        && !head.ends_with('\n')
+    {
+        let win_start = ceil_char_boundary(
+            &head,
+            head.len().saturating_sub(BOUNDARY_LINE_SNAP_WINDOW_BYTES),
+        );
+        if let Some(rel_nl) = head[win_start..].rfind('\n')
+            && win_start + rel_nl > 0
+        {
+            head.truncate(win_start + rel_nl);
+        } else if head.chars().next_back().is_some_and(|c| !c.is_whitespace())
+            && !next_c.is_whitespace()
+        {
+            if let Some(ws_pos) = head.rfind(char::is_whitespace) {
+                if ws_pos > 0 {
+                    head.truncate(ws_pos);
+                } else {
+                    head.clear();
+                }
+            } else if let Some(delim_pos) = head.rfind(|c: char| !is_secret_token_char(c)) {
+                let delim_len = head[delim_pos..].chars().next().map_or(0, char::len_utf8);
+                head.truncate(delim_pos + delim_len);
+            }
+        }
+    }
+    let trimmed_head_len = head.trim_end().len();
+    head.truncate(trimmed_head_len);
+
+    // 2. Collect tail up to `tail_budget` bytes from the end and record the char immediately
+    // before the cut.
     let mut tail_chunks: Vec<&str> = Vec::new();
     let mut tail_bytes = 0usize;
-    for (rev_i, part) in parts.iter().rev().enumerate() {
-        if tail_bytes >= tail_budget {
+    let mut prev_char_before_tail: Option<char> = None;
+    for (idx, &slice) in slices.iter().enumerate().rev() {
+        let rem = tail_budget.saturating_sub(tail_bytes);
+        if rem == 0 {
+            prev_char_before_tail = slices[..=idx]
+                .iter()
+                .rev()
+                .find_map(|s| s.chars().next_back());
             break;
         }
-        let sep_len = usize::from(rev_i > 0);
-        if tail_bytes + sep_len >= tail_budget {
-            break;
-        }
-        let rem = tail_budget - tail_bytes - sep_len;
-        if part.len() <= rem {
-            if sep_len > 0 {
-                tail_chunks.push("\n");
-                tail_bytes += 1;
-            }
-            tail_chunks.push(part);
-            tail_bytes += part.len();
+        if slice.len() <= rem {
+            tail_chunks.push(slice);
+            tail_bytes += slice.len();
         } else {
-            if sep_len > 0 {
-                tail_chunks.push("\n");
-                tail_bytes += 1;
-            }
-            let suffix = truncate_utf8_suffix(part, rem);
+            let suffix = truncate_utf8_suffix(slice, rem);
+            let cut_at = slice.len() - suffix.len();
             if !suffix.is_empty() {
                 tail_chunks.push(suffix);
                 tail_bytes += suffix.len();
             }
+            prev_char_before_tail = slice[..cut_at].chars().next_back().or_else(|| {
+                slices[..idx]
+                    .iter()
+                    .rev()
+                    .find_map(|s| s.chars().next_back())
+            });
             break;
         }
     }
 
-    let mut out = String::with_capacity(head.len() + 1 + tail_bytes);
-    out.push_str(&head);
-    if !tail_chunks.is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
+    let mut tail = String::with_capacity(tail_bytes);
+    for chunk in tail_chunks.into_iter().rev() {
+        tail.push_str(chunk);
+    }
+
+    // Snap the tail cut forward past any partial line or token fragment so a secret suffix or
+    // value half of a `key = secret` pair spanning the cut is never exposed without its prefix.
+    if prev_char_before_tail.is_some_and(|prev_c| prev_c != '\n') && !tail.starts_with('\n') {
+        if let Some(nl_pos) = tail.find('\n') {
+            tail.drain(..=nl_pos);
+        } else if let Some(ws_pos) = tail.find(char::is_whitespace) {
+            let after_ws = tail[ws_pos..]
+                .find(|c: char| !c.is_whitespace())
+                .map_or(tail.len(), |rel| ws_pos + rel);
+            tail.drain(..after_ws);
+        } else if let Some(delim_pos) = tail.find(|c: char| !is_secret_token_char(c)) {
+            tail.drain(..delim_pos);
+        } else {
+            tail.clear();
         }
-        for chunk in tail_chunks.into_iter().rev() {
-            out.push_str(chunk);
+    }
+    let tail_lead_ws = tail.len() - tail.trim_start().len();
+    if tail_lead_ws > 0 {
+        tail.drain(..tail_lead_ws);
+    }
+
+    let mut out = String::with_capacity(head.len() + marker_len + tail.len());
+    match (head.is_empty(), tail.is_empty()) {
+        (false, false) => {
+            out.push_str(&head);
+            out.push_str(TRUNCATION_MARKER);
+            out.push_str(&tail);
+        }
+        (false, true) => {
+            out.push_str(&head);
+            out.push_str("\n[truncated]");
+        }
+        (true, false) => {
+            out.push_str("[truncated]\n");
+            out.push_str(&tail);
+        }
+        (true, true) => {
+            out.push_str("[truncated]");
         }
     }
     (out, true)
@@ -1396,7 +1466,7 @@ fn has_structured_error_flag(msg: &Value) -> bool {
     false
 }
 
-fn text_has_error_signal(text: &str) -> bool {
+fn bytes_have_error_signal(bytes: &[u8]) -> bool {
     const SIGNALS: &[&[u8]] = &[
         b"error:",
         b"failed",
@@ -1407,20 +1477,57 @@ fn text_has_error_signal(text: &str) -> bool {
     ];
     SIGNALS
         .iter()
-        .any(|needle| find_ascii_ci(text, needle, 0).is_some())
+        .any(|needle| find_ascii_ci_bytes(bytes, needle, 0).is_some())
 }
 
-/// Returns the byte slice starting at `offset` lowercased for ASCII case-insensitive matching.
-/// Preserves exact byte offsets for ASCII tags (safe with arbitrary UTF-8 content because
-/// ASCII bytes `0x00..=0x7F` never appear inside multi-byte UTF-8 sequences).
-fn find_ascii_ci(haystack: &str, needle_lower_ascii: &[u8], from: usize) -> Option<usize> {
-    let bytes = haystack.as_bytes();
+fn slices_have_error_signal(slices: &[&str]) -> bool {
+    const OVERLAP_BYTES: usize = 16;
+    let mut prev_tail = [0u8; OVERLAP_BYTES];
+    let mut prev_tail_len = 0usize;
+
+    for &slice in slices {
+        if bytes_have_error_signal(slice.as_bytes()) {
+            return true;
+        }
+        if slice.is_empty() {
+            continue;
+        }
+        if prev_tail_len > 0 {
+            let head_len = slice.len().min(OVERLAP_BYTES);
+            let mut bridge = [0u8; OVERLAP_BYTES * 2];
+            bridge[..prev_tail_len].copy_from_slice(&prev_tail[..prev_tail_len]);
+            bridge[prev_tail_len..prev_tail_len + head_len]
+                .copy_from_slice(&slice.as_bytes()[..head_len]);
+            if bytes_have_error_signal(&bridge[..prev_tail_len + head_len]) {
+                return true;
+            }
+        }
+        let tail_start = slice.len().saturating_sub(OVERLAP_BYTES);
+        let tail_slice = &slice.as_bytes()[tail_start..];
+        if tail_slice.len() == OVERLAP_BYTES {
+            prev_tail.copy_from_slice(tail_slice);
+            prev_tail_len = OVERLAP_BYTES;
+        } else {
+            let keep_prev = prev_tail_len.min(OVERLAP_BYTES - tail_slice.len());
+            if keep_prev > 0 {
+                prev_tail.copy_within(prev_tail_len - keep_prev..prev_tail_len, 0);
+            }
+            prev_tail[keep_prev..keep_prev + tail_slice.len()].copy_from_slice(tail_slice);
+            prev_tail_len = keep_prev + tail_slice.len();
+        }
+    }
+    false
+}
+
+/// ASCII case-insensitive substring search over raw bytes (safe on UTF-8 byte slices because ASCII
+/// bytes `0x00..=0x7F` never appear inside multi-byte UTF-8 sequences).
+fn find_ascii_ci_bytes(haystack: &[u8], needle_lower_ascii: &[u8], from: usize) -> Option<usize> {
     let n = needle_lower_ascii.len();
-    if n == 0 || from + n > bytes.len() {
+    if n == 0 || from + n > haystack.len() {
         return None;
     }
-    for i in from..=(bytes.len() - n) {
-        if bytes[i..i + n]
+    for i in from..=(haystack.len() - n) {
+        if haystack[i..i + n]
             .iter()
             .zip(needle_lower_ascii.iter())
             .all(|(a, b)| a.to_ascii_lowercase() == *b)
@@ -1431,67 +1538,111 @@ fn find_ascii_ci(haystack: &str, needle_lower_ascii: &[u8], from: usize) -> Opti
     None
 }
 
+/// Returns the byte offset of `needle_lower_ascii` inside `haystack` starting at `from` using
+/// ASCII case-insensitive matching.
+fn find_ascii_ci(haystack: &str, needle_lower_ascii: &[u8], from: usize) -> Option<usize> {
+    find_ascii_ci_bytes(haystack.as_bytes(), needle_lower_ascii, from)
+}
+
+/// Scans `parts` (conceptually joined by `'\n'`) and returns borrowed slices outside
+/// `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` blocks without allocating copies of stripped
+/// boilerplate. Handles case-insensitive, multiline, nested, sibling, orphan closing, and unclosed
+/// tags safely across UTF-8 char boundaries.
+fn collect_non_system_slices<'a>(parts: &[&'a str]) -> Vec<&'a str> {
+    const OPEN_TAG: &[u8] = b"<system_message>";
+    const CLOSE_TAG: &[u8] = b"</system_message>";
+
+    let mut slices: Vec<&'a str> = Vec::with_capacity(parts.len());
+    let mut depth: usize = 0;
+    let mut closed_needs_space_check = false;
+
+    let push_non_empty = |out: &mut Vec<&'a str>, seg: &'a str, need_space: &mut bool| {
+        if seg.is_empty() {
+            return;
+        }
+        if *need_space {
+            let prev_is_ws = out
+                .last()
+                .and_then(|s| s.chars().next_back())
+                .is_some_and(char::is_whitespace);
+            let next_is_ws = seg.chars().next().is_some_and(char::is_whitespace);
+            if !out.is_empty() && !prev_is_ws && !next_is_ws {
+                out.push(" ");
+            }
+            *need_space = false;
+        }
+        out.push(seg);
+    };
+
+    for (part_idx, &part) in parts.iter().enumerate() {
+        if part_idx > 0 && depth == 0 && !slices.is_empty() {
+            closed_needs_space_check = false;
+            slices.push("\n");
+        }
+
+        let mut cursor = 0;
+        while cursor < part.len() {
+            if depth == 0 {
+                match find_ascii_ci(part, OPEN_TAG, cursor) {
+                    Some(open_pos) => {
+                        if part.is_char_boundary(cursor) && part.is_char_boundary(open_pos) {
+                            push_non_empty(
+                                &mut slices,
+                                &part[cursor..open_pos],
+                                &mut closed_needs_space_check,
+                            );
+                        }
+                        depth = 1;
+                        cursor = open_pos + OPEN_TAG.len();
+                    }
+                    None => {
+                        if part.is_char_boundary(cursor) {
+                            push_non_empty(
+                                &mut slices,
+                                &part[cursor..],
+                                &mut closed_needs_space_check,
+                            );
+                        }
+                        break;
+                    }
+                }
+            } else {
+                let next_open = find_ascii_ci(part, OPEN_TAG, cursor);
+                let next_close = find_ascii_ci(part, CLOSE_TAG, cursor);
+                match (next_open, next_close) {
+                    (Some(o), Some(c)) if o < c => {
+                        depth += 1;
+                        cursor = o + OPEN_TAG.len();
+                    }
+                    (_, Some(c)) => {
+                        depth -= 1;
+                        cursor = c + CLOSE_TAG.len();
+                        if depth == 0 {
+                            closed_needs_space_check = true;
+                        }
+                    }
+                    (Some(_), None) | (None, None) => {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    slices
+}
+
 /// Strips `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` blocks (case-insensitive, multiline,
 /// tracking nesting depth across nested blocks, handling multiple sibling blocks,
 /// orphan closing tags, and unclosed outer or inner `<SYSTEM_MESSAGE>` safely without
 /// panicking on UTF-8 char boundaries).
+#[cfg(test)]
 fn strip_system_message_blocks(input: &str) -> String {
-    const OPEN_TAG: &[u8] = b"<system_message>";
-    const CLOSE_TAG: &[u8] = b"</system_message>";
-
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0;
-
-    while let Some(open_pos) = find_ascii_ci(input, OPEN_TAG, cursor) {
-        if input.is_char_boundary(cursor) && input.is_char_boundary(open_pos) {
-            out.push_str(&input[cursor..open_pos]);
-        }
-
-        let mut depth: usize = 1;
-        let mut scan = open_pos + OPEN_TAG.len();
-        let mut closed = false;
-
-        while depth > 0 {
-            let next_open = find_ascii_ci(input, OPEN_TAG, scan);
-            let next_close = find_ascii_ci(input, CLOSE_TAG, scan);
-
-            match (next_open, next_close) {
-                (Some(o), Some(c)) if o < c => {
-                    depth += 1;
-                    scan = o + OPEN_TAG.len();
-                }
-                (_, Some(c)) => {
-                    depth -= 1;
-                    scan = c + CLOSE_TAG.len();
-                    if depth == 0 {
-                        closed = true;
-                    }
-                }
-                (Some(_), None) | (None, None) => {
-                    // Unclosed outer or inner <SYSTEM_MESSAGE>: drop the remainder safely.
-                    cursor = input.len();
-                    break;
-                }
-            }
-        }
-
-        if closed {
-            cursor = scan;
-            let next_is_ws = input[cursor..]
-                .chars()
-                .next()
-                .is_some_and(char::is_whitespace);
-            let prev_is_ws = out.chars().next_back().is_some_and(char::is_whitespace);
-            if !out.is_empty() && !prev_is_ws && !next_is_ws {
-                out.push(' ');
-            }
-        } else {
-            break;
-        }
-    }
-
-    if cursor < input.len() && input.is_char_boundary(cursor) {
-        out.push_str(&input[cursor..]);
+    let slices = collect_non_system_slices(&[input]);
+    let total: usize = slices.iter().map(|s| s.len()).sum();
+    let mut out = String::with_capacity(total);
+    for s in slices {
+        out.push_str(s);
     }
     out
 }
@@ -1502,127 +1653,302 @@ const SALIENCE_BLOCK_HEADERS: &[&str] = &[
     "Additional compaction instructions:",
 ];
 
-/// Strips standalone prior `agent-compaction` salience highlight blocks (header line plus
-/// following bullet/blank continuation lines).
-fn strip_salience_blocks(input: &str) -> String {
-    let mut kept_lines = Vec::new();
-    let mut in_salience_block = false;
+const SALIENCE_BLOCK_HEADERS_LOWER: &[&[u8]] = &[
+    b"pre-compaction salience highlights (include these in the checkpoint):",
+    b"active pinned skills to preserve:",
+    b"additional compaction instructions:",
+];
 
-    for line in input.lines() {
-        let trimmed = line.trim();
-        if SALIENCE_BLOCK_HEADERS
-            .iter()
-            .any(|header| trimmed.eq_ignore_ascii_case(header) || trimmed.starts_with(header))
-        {
-            in_salience_block = true;
+fn starts_with_salience_header(trimmed: &str) -> bool {
+    SALIENCE_BLOCK_HEADERS.iter().any(|header| {
+        trimmed.len() >= header.len()
+            && trimmed.as_bytes()[..header.len()].eq_ignore_ascii_case(header.as_bytes())
+    })
+}
+
+fn find_earliest_salience_header(piece: &str) -> Option<usize> {
+    SALIENCE_BLOCK_HEADERS_LOWER
+        .iter()
+        .filter_map(|hdr| find_ascii_ci(piece, hdr, 0))
+        .min()
+}
+
+/// Extracts up to `buf.len()` bytes of the trimmed start of a multi-piece logical line without
+/// heap allocation.
+fn collect_trimmed_line_prefix<'b>(pieces: &[&str], buf: &'b mut [u8; 128]) -> &'b str {
+    let mut len = 0usize;
+    let mut started = false;
+    for &p in pieces {
+        let s = if started { p } else { p.trim_start() };
+        if s.is_empty() {
             continue;
         }
+        started = true;
+        let rem = buf.len() - len;
+        if rem == 0 {
+            break;
+        }
+        let take = truncate_utf8_prefix(s, rem).len();
+        buf[len..len + take].copy_from_slice(&s.as_bytes()[..take]);
+        len += take;
+        if len >= buf.len() {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[..len]).unwrap_or("").trim_end()
+}
 
-        if in_salience_block {
-            if trimmed.is_empty() {
-                // Blank line may separate multiple salience sections; stay ready to strip the next header.
-                in_salience_block = false;
-                continue;
+fn trim_slices(slices: &mut Vec<&str>) {
+    let mut drop_front = 0;
+    for s in slices.iter_mut() {
+        let trimmed = s.trim_start();
+        if trimmed.is_empty() {
+            drop_front += 1;
+        } else {
+            *s = trimmed;
+            break;
+        }
+    }
+    if drop_front > 0 {
+        slices.drain(..drop_front);
+    }
+    while let Some(last) = slices.last_mut() {
+        let trimmed = last.trim_end();
+        if trimmed.is_empty() {
+            slices.pop();
+        } else {
+            *last = trimmed;
+            break;
+        }
+    }
+}
+
+/// Strips `<SYSTEM_MESSAGE>` blocks and standalone/inline prior salience highlight blocks across
+/// `parts` in a streaming, slice-based pass without allocating copies of stripped boilerplate.
+fn collect_clean_turn_slices<'a>(parts: &[&'a str]) -> Vec<&'a str> {
+    let non_system = collect_non_system_slices(parts);
+    let mut clean: Vec<&'a str> = Vec::with_capacity(non_system.len());
+    let mut line_pieces: Vec<&'a str> = Vec::new();
+    let mut in_salience_block = false;
+    let mut pending_newlines: usize = 0;
+
+    let flush_line = |pieces: &mut Vec<&'a str>,
+                      out: &mut Vec<&'a str>,
+                      in_salience: &mut bool,
+                      pending_nls: &mut usize| {
+        let is_blank = pieces.iter().all(|p| p.trim().is_empty());
+        if is_blank {
+            pieces.clear();
+            if *in_salience {
+                *in_salience = false;
+            } else if !out.is_empty() {
+                *pending_nls += 1;
             }
-            if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
-                continue;
-            }
-            in_salience_block = false;
+            return;
         }
 
-        kept_lines.push(line);
-    }
+        let mut prefix_buf = [0u8; 128];
+        let trimmed_start = if pieces.len() == 1 {
+            pieces[0].trim()
+        } else {
+            collect_trimmed_line_prefix(pieces, &mut prefix_buf)
+        };
 
-    kept_lines.join("\n").trim().to_owned()
-}
+        if starts_with_salience_header(trimmed_start) {
+            *in_salience = true;
+            pieces.clear();
+            return;
+        }
 
-fn strip_injected_and_salience_blocks(input: &str) -> String {
-    let without_system = strip_system_message_blocks(input);
-    // Strip inline salience headers that might appear on the same line after flattening
-    // (e.g., joined content blocks with spaces rather than newlines).
-    let without_inline = strip_inline_salience_headers(&without_system);
-    strip_salience_blocks(&without_inline)
-}
+        if *in_salience {
+            if trimmed_start.starts_with("- ") || trimmed_start.starts_with("* ") {
+                pieces.clear();
+                return;
+            }
+            *in_salience = false;
+        }
 
-fn strip_inline_salience_headers(input: &str) -> String {
-    let mut result = input.to_owned();
-    for header in SALIENCE_BLOCK_HEADERS {
-        let header_lower = header.to_ascii_lowercase();
-        let mut cursor = 0;
-        while let Some(pos) = find_ascii_ci(&result, header_lower.as_bytes(), cursor) {
-            if !result.is_char_boundary(pos) {
+        // Emit kept pieces, splitting off any inline salience header mid-line.
+        let mut emitted_any = false;
+        for &raw_piece in pieces.iter() {
+            let piece = raw_piece.strip_suffix('\r').unwrap_or(raw_piece);
+            if let Some(hdr_pos) = find_earliest_salience_header(piece) {
+                let before = &piece[..hdr_pos];
+                if !before.is_empty() {
+                    if !emitted_any && !out.is_empty() {
+                        for _ in 0..(*pending_nls).max(1) {
+                            out.push("\n");
+                        }
+                        *pending_nls = 0;
+                    }
+                    out.push(before);
+                    emitted_any = true;
+                }
+                *in_salience = true;
                 break;
             }
-            // If the header is already at the start of a line, let `strip_salience_blocks`
-            // handle it cleanly so bullet lines are removed together.
-            let prev = result[..pos].chars().next_back();
-            if prev.is_none() || prev == Some('\n') {
-                cursor = pos + header.len();
-                continue;
+            if !piece.is_empty() {
+                if !emitted_any && !out.is_empty() {
+                    for _ in 0..(*pending_nls).max(1) {
+                        out.push("\n");
+                    }
+                    *pending_nls = 0;
+                }
+                out.push(piece);
+                emitted_any = true;
             }
-            result.insert(pos, '\n');
-            cursor = pos + 1 + header.len();
+        }
+        if emitted_any {
+            *pending_nls = 1;
+        }
+        pieces.clear();
+    };
+
+    for &slice in &non_system {
+        let mut rest = slice;
+        while let Some(nl) = rest.find('\n') {
+            let before = &rest[..nl];
+            if !before.is_empty() {
+                line_pieces.push(before);
+            }
+            flush_line(
+                &mut line_pieces,
+                &mut clean,
+                &mut in_salience_block,
+                &mut pending_newlines,
+            );
+            rest = &rest[nl + 1..];
+        }
+        if !rest.is_empty() {
+            line_pieces.push(rest);
         }
     }
-    result
+    if !line_pieces.is_empty() {
+        flush_line(
+            &mut line_pieces,
+            &mut clean,
+            &mut in_salience_block,
+            &mut pending_newlines,
+        );
+    }
+
+    trim_slices(&mut clean);
+    clean
 }
 
-/// Returns true if the remaining text is purely tool-status / command-exit / boilerplate noise.
-fn is_tool_status_noise(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-
+/// Returns true if all non-empty logical lines in `slices` are purely tool-status / command-exit /
+/// boilerplate noise (zero allocation on single-piece lines).
+fn slices_is_tool_status_noise(slices: &[&str]) -> bool {
     let mut has_substantive = false;
-    for raw_line in trimmed.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
+    let mut line_pieces: Vec<&str> = Vec::new();
+
+    let check_line = |pieces: &mut Vec<&str>| -> bool {
+        let is_blank = pieces.iter().all(|p| p.trim().is_empty());
+        if is_blank {
+            pieces.clear();
+            return false;
         }
-        if is_noise_token_sequence(line) {
-            continue;
+        let substantive = if pieces.len() == 1 {
+            !is_noise_token_sequence(pieces[0].trim())
+        } else {
+            let total: usize = pieces.iter().map(|p| p.len()).sum();
+            let mut joined = String::with_capacity(total.min(512));
+            for p in pieces.iter() {
+                if joined.len() >= 512 {
+                    break;
+                }
+                let rem = 512 - joined.len();
+                joined.push_str(truncate_utf8_prefix(p, rem));
+            }
+            !is_noise_token_sequence(joined.trim())
+        };
+        pieces.clear();
+        substantive
+    };
+
+    for &slice in slices {
+        let mut rest = slice;
+        while let Some(nl) = rest.find('\n') {
+            let before = &rest[..nl];
+            if !before.is_empty() {
+                line_pieces.push(before);
+            }
+            if check_line(&mut line_pieces) {
+                has_substantive = true;
+                break;
+            }
+            rest = &rest[nl + 1..];
         }
+        if has_substantive {
+            break;
+        }
+        if !rest.is_empty() {
+            line_pieces.push(rest);
+        }
+    }
+    if !has_substantive && !line_pieces.is_empty() && check_line(&mut line_pieces) {
         has_substantive = true;
-        break;
     }
     !has_substantive
 }
 
 fn is_noise_token_sequence(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
 
-    // Exact/prefix boilerplate lines.
-    if lower == "command output:"
-        || lower == "ok"
-        || lower == "done"
-        || lower == "success"
-        || lower == "completed"
+    // Exact/prefix boilerplate lines (zero allocation via ASCII case-insensitive comparisons).
+    if trimmed.eq_ignore_ascii_case("command output:")
+        || trimmed.eq_ignore_ascii_case("ok")
+        || trimmed.eq_ignore_ascii_case("done")
+        || trimmed.eq_ignore_ascii_case("success")
+        || trimmed.eq_ignore_ascii_case("completed")
     {
         return true;
     }
-    if let Some(rest) = lower.strip_prefix("command exited with code ")
-        && is_exit_code_suffix(rest)
+
+    const CMD_EXIT_PREFIX: &str = "command exited with code ";
+    if trimmed.len() > CMD_EXIT_PREFIX.len()
+        && trimmed.is_char_boundary(CMD_EXIT_PREFIX.len())
+        && trimmed[..CMD_EXIT_PREFIX.len()].eq_ignore_ascii_case(CMD_EXIT_PREFIX)
+        && is_exit_code_suffix(&trimmed[CMD_EXIT_PREFIX.len()..])
     {
         return true;
     }
-    if let Some(rest) = lower.strip_prefix("exit code:")
-        && is_exit_code_suffix(rest.trim())
+
+    const EXIT_CODE_PREFIX: &str = "exit code:";
+    if trimmed.len() > EXIT_CODE_PREFIX.len()
+        && trimmed.is_char_boundary(EXIT_CODE_PREFIX.len())
+        && trimmed[..EXIT_CODE_PREFIX.len()].eq_ignore_ascii_case(EXIT_CODE_PREFIX)
+        && is_exit_code_suffix(trimmed[EXIT_CODE_PREFIX.len()..].trim())
     {
         return true;
     }
-    if let Some(rest) = lower.strip_prefix("status=")
-        && is_status_value(rest)
+
+    const STATUS_PREFIX: &str = "status=";
+    if trimmed.len() > STATUS_PREFIX.len()
+        && trimmed.is_char_boundary(STATUS_PREFIX.len())
+        && trimmed[..STATUS_PREFIX.len()].eq_ignore_ascii_case(STATUS_PREFIX)
+        && is_status_value(&trimmed[STATUS_PREFIX.len()..])
     {
         return true;
     }
 
     // One or more bare `[tool_use:...]` / `[functionCall:...]` markers (optionally separated by spaces).
-    let mut rest = line.trim();
+    const TOOL_USE_PREFIX: &str = "[tool_use:";
+    const FUNC_CALL_PREFIX: &str = "[functioncall:";
+    let mut rest = trimmed;
     let mut matched_marker = false;
     while !rest.is_empty() {
-        let lower_rest = rest.to_ascii_lowercase();
-        if lower_rest.starts_with("[tool_use:") || lower_rest.starts_with("[functioncall:") {
+        let starts_tool = rest.len() >= TOOL_USE_PREFIX.len()
+            && rest.is_char_boundary(TOOL_USE_PREFIX.len())
+            && rest[..TOOL_USE_PREFIX.len()].eq_ignore_ascii_case(TOOL_USE_PREFIX);
+        let starts_fn = !starts_tool
+            && rest.len() >= FUNC_CALL_PREFIX.len()
+            && rest.is_char_boundary(FUNC_CALL_PREFIX.len())
+            && rest[..FUNC_CALL_PREFIX.len()].eq_ignore_ascii_case(FUNC_CALL_PREFIX);
+        if starts_tool || starts_fn {
             let Some(end) = rest.find(']') else {
                 return false;
             };
@@ -1642,10 +1968,14 @@ fn is_exit_code_suffix(s: &str) -> bool {
 
 fn is_status_value(s: &str) -> bool {
     let val = s.trim_end_matches(['.', ',', ';']);
-    matches!(
-        val,
-        "completed" | "complete" | "ok" | "done" | "success" | "succeeded" | "running" | "pending"
-    )
+    val.eq_ignore_ascii_case("completed")
+        || val.eq_ignore_ascii_case("complete")
+        || val.eq_ignore_ascii_case("ok")
+        || val.eq_ignore_ascii_case("done")
+        || val.eq_ignore_ascii_case("success")
+        || val.eq_ignore_ascii_case("succeeded")
+        || val.eq_ignore_ascii_case("running")
+        || val.eq_ignore_ascii_case("pending")
 }
 
 fn normalized_fingerprint(text: &str) -> u64 {
@@ -2780,5 +3110,212 @@ mod tests {
         assert!(placeholder.starts_with("[omitted-media-blob:"));
         let uri_placeholder = msgs[7]["content"][1]["image_url"]["url"].as_str().unwrap();
         assert!(uri_placeholder.starts_with("[omitted-media-blob:"));
+    }
+
+    #[test]
+    fn r3_large_system_message_before_user_text_preserves_user_turn() {
+        let sys_body = "S".repeat(200 * 1024);
+        let user_body = format!(
+            "Please fix the auth regression in login.rs\n{}",
+            "u".repeat(100 * 1024)
+        );
+        let content = format!("<SYSTEM_MESSAGE>\n{sys_body}\n</SYSTEM_MESSAGE>\n{user_body}");
+        let msg = json!({
+            "role": "user",
+            "content": content,
+        });
+
+        let turn = extract_turn_fields(0, &msg)
+            .expect("200 KiB <SYSTEM_MESSAGE> + 100 KiB user text must preserve the user turn");
+        assert!(
+            turn.preview
+                .contains("Please fix the auth regression in login.rs"),
+            "preview must retain user text after 200 KiB system message: {}",
+            turn.preview
+        );
+        assert!(
+            !turn.preview.contains("SSSSSS"),
+            "stripped system message boilerplate must not leak into preview"
+        );
+        let expected_tokens = (user_body.len() as u64).div_ceil(4);
+        assert_eq!(
+            turn.tokens, expected_tokens,
+            "token count must reflect the 100 KiB user text rather than the stripped 200 KiB system message"
+        );
+
+        // Verify end-to-end through `run_pre_compact` as well.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large-sys-msg.jsonl");
+        fs::write(&path, format!("{}\n", serde_json::to_string(&msg).unwrap())).unwrap();
+        let opts = PreCompactOptions {
+            format: PreCompactOutputFormat::Json,
+            transcript: Some(path),
+            session_id: Some("r3-large-sys".to_owned()),
+            threshold: 0.30,
+            ..Default::default()
+        };
+        let out = run_pre_compact(opts, &HookDiscoveryConfig::default(), None).unwrap();
+        let parsed: PreCompactJsonOutput = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed.meta.total_turns, 1);
+        assert!(
+            parsed.kept[0]
+                .preview
+                .contains("Please fix the auth regression in login.rs")
+        );
+    }
+
+    #[test]
+    fn r3_secret_spanning_head_or_tail_cut_boundary_does_not_leak_partial_token() {
+        let head_secret = "ghp_HeadCutSecret0123456789abcdefghijkl";
+        let tail_secret = "sk-proj-TailCutSecret9876543210zyxwvutsrqpon";
+
+        // Position `head_secret` right across the 192 KiB head cut boundary and `tail_secret`
+        // right across the 64 KiB tail cut boundary (single line, no newlines, whitespace-separated).
+        let before_head_cut = "a".repeat(MAX_EXTRACTED_TURN_HEAD_BYTES - 12);
+        let middle_pad = "m".repeat(120 * 1024);
+        let after_tail_cut = "b".repeat(MAX_EXTRACTED_TURN_TAIL_BYTES - 12);
+        let single_line =
+            format!("{before_head_cut} {head_secret} {middle_pad} {tail_secret} {after_tail_cut}");
+
+        let (bounded, truncated) =
+            join_slices_bounded_head_tail(&[single_line.as_str()], MAX_EXTRACTED_TURN_TEXT_BYTES);
+        assert!(truncated);
+        assert!(bounded.contains("[truncated]"));
+        let redacted = redact_secrets(&bounded);
+        assert!(
+            !redacted.contains("ghp_HeadCut") && !redacted.contains("HeadCutSecret"),
+            "partial head-boundary secret prefix must not leak past cut"
+        );
+        assert!(
+            !redacted.contains("TailCutSecret") && !redacted.contains("zyxwvutsrqpon"),
+            "partial tail-boundary secret suffix must not leak past cut"
+        );
+
+        // Also test a `password = <secret>` pair split across the tail cut on a multiline payload.
+        let multiline_before = format!("{}\n", "x".repeat(MAX_EXTRACTED_TURN_HEAD_BYTES + 40_000));
+        let multiline_tail = format!(
+            "password = SuperSecretTailValue99887766\n{}\n",
+            "y".repeat(MAX_EXTRACTED_TURN_TAIL_BYTES - 18)
+        );
+        let multiline = format!("{multiline_before}{multiline_tail}");
+        let (bounded_ml, truncated_ml) =
+            join_slices_bounded_head_tail(&[multiline.as_str()], MAX_EXTRACTED_TURN_TEXT_BYTES);
+        assert!(truncated_ml);
+        let redacted_ml = redact_secrets(&bounded_ml);
+        assert!(
+            !redacted_ml.contains("SuperSecretTailValue") && !redacted_ml.contains("99887766"),
+            "multiline password value spanning tail cut must not leak"
+        );
+
+        // Also verify `extract_turn_fields` when 191.9 KiB of spaces precede a secret spanning the
+        // 192 KiB boundary so `collapse_whitespace_preview` / `goal_text` reaches the seam.
+        let spaced = format!(
+            "lead {} {head_secret} {}",
+            " ".repeat(MAX_EXTRACTED_TURN_HEAD_BYTES - 16),
+            "z".repeat(120 * 1024)
+        );
+        let turn = extract_turn_fields(0, &json!({"role": "user", "content": spaced}))
+            .expect("turn extracted");
+        assert!(
+            !turn.redacted_preview.contains("ghp_HeadCut")
+                && !turn.redacted_preview.contains("HeadCutSecret"),
+            "redacted_preview must not leak partial secret at head seam: {}",
+            turn.redacted_preview
+        );
+        assert!(
+            !turn.goal_text.contains("ghp_HeadCut") && !turn.goal_text.contains("HeadCutSecret"),
+            "goal_text must not leak partial secret at head seam: {}",
+            turn.goal_text
+        );
+    }
+
+    #[test]
+    fn r3_n1_base64_data_uri_with_trailing_user_text_preserves_user_text() {
+        let b64_20kb = "iVBORw0KGgoAAAANSUhEUgAA".repeat(900); // ~21.6 KiB
+        assert!(b64_20kb.len() > 20 * 1024);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("n1-trailing-text.jsonl");
+        let lines = [
+            // Case 1: 20 KB data URI followed by error + user prompt.
+            serde_json::to_string(&json!({
+                "role": "user",
+                "content": format!("data:image/png;base64,{b64_20kb} error: please fix the login bug")
+            }))
+            .unwrap(),
+            // Case 2: 20 KB data URI followed by plain ASCII-letter prose (no punctuation).
+            serde_json::to_string(&json!({
+                "role": "user",
+                "content": format!("data:image/png;base64,{b64_20kb} please fix the login bug")
+            }))
+            .unwrap(),
+            // Case 3: Short data URI prefix followed by 20 KB of user prose (must NOT replace).
+            serde_json::to_string(&json!({
+                "role": "user",
+                "content": format!("data:image/png;base64,short {}", "user prose ".repeat(2_000))
+            }))
+            .unwrap(),
+        ];
+        fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let msgs = read_transcript_messages_bounded(&path).unwrap();
+        assert_eq!(msgs.len(), 3);
+
+        let c0 = msgs[0]["content"].as_str().unwrap();
+        assert!(
+            c0.starts_with("[omitted-media-blob:")
+                && c0.ends_with(" error: please fix the login bug"),
+            "must omit only the base64 URI span and preserve trailing error prompt; got: {c0}"
+        );
+        let t0 = extract_turn_fields(0, &msgs[0]).expect("turn 0 kept");
+        assert!(
+            t0.has_error,
+            "preserved trailing `error:` must trigger has_error"
+        );
+        assert!(t0.preview.contains("error: please fix the login bug"));
+
+        let c1 = msgs[1]["content"].as_str().unwrap();
+        assert!(
+            c1.starts_with("[omitted-media-blob:") && c1.ends_with(" please fix the login bug"),
+            "must preserve ASCII-letter prose after base64 URI; got: {c1}"
+        );
+
+        let c2 = msgs[2]["content"].as_str().unwrap();
+        assert!(
+            c2.starts_with("data:image/png;base64,short user prose "),
+            "short data URI followed by 20 KB prose must not be replaced"
+        );
+    }
+
+    #[test]
+    fn r3_has_error_detects_signal_in_removed_middle_and_ignores_stripped_system_message() {
+        // Place error marker at byte ~230 KiB (past the 192 KiB head cut and well before the 64 KiB
+        // tail cut) inside a ~400 KiB user turn with no error words in head or tail.
+        let head = "normal log line\n".repeat(13_500); // ~216 KiB
+        let tail = "clean completion line\n".repeat(5_000); // ~110 KiB
+        let content_with_mid_err =
+            format!("{head}FATAL_MIDDLE error: database migration failed\n{tail}");
+        assert!(head.len() > MAX_EXTRACTED_TURN_HEAD_BYTES);
+        assert!(tail.len() > MAX_EXTRACTED_TURN_TAIL_BYTES);
+
+        let turn =
+            extract_turn_fields(0, &json!({"role": "user", "content": content_with_mid_err}))
+                .expect("turn extracted");
+        assert!(
+            turn.has_error,
+            "error signal in removed middle of >256 KiB turn must still set has_error"
+        );
+
+        // Error signal inside a `<SYSTEM_MESSAGE>` block in the middle must still be ignored.
+        let content_with_sys_err = format!(
+            "{head}<SYSTEM_MESSAGE>error: failed panic traceback exit code 1</SYSTEM_MESSAGE>\n{tail}"
+        );
+        let clean_turn =
+            extract_turn_fields(1, &json!({"role": "user", "content": content_with_sys_err}))
+                .expect("clean turn extracted");
+        assert!(
+            !clean_turn.has_error,
+            "error inside stripped <SYSTEM_MESSAGE> must not set has_error"
+        );
     }
 }

@@ -131,33 +131,94 @@ pub(super) fn estimate_value_heap_bytes(root: &Value) -> usize {
     total
 }
 
-/// Returns `true` when `s` is a large base64 data URI (e.g. `data:image/png;base64,...`) or a
-/// large raw base64 blob stored under a binary media field (`data`, `image_base64`, `b64_json`).
-fn should_replace_media_blob(s: &str, in_binary_data_field: bool) -> bool {
-    if s.len() < MIN_INLINE_MEDIA_BLOB_BYTES {
-        return false;
-    }
-    if is_base64_data_uri(s) {
-        return true;
-    }
-    in_binary_data_field && looks_like_base64_blob(s)
+fn is_strict_base64_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=' || b == b'-' || b == b'_'
 }
 
-fn is_base64_data_uri(s: &str) -> bool {
+/// Returns the byte offset of the `,` separating the `data:<media-type>;base64,` header from the
+/// base64 payload when `s` begins with a supported inline media data URI header.
+fn base64_data_uri_comma(s: &str) -> Option<usize> {
     let prefix = s.get(..128).unwrap_or(s);
     if !prefix.starts_with("data:") {
-        return false;
+        return None;
     }
-    let Some(comma) = prefix.find(',') else {
-        return false;
-    };
+    let comma = prefix.find(',')?;
     let header = &prefix[5..comma];
-    header.contains(";base64")
+    let is_media = header.contains(";base64")
         && (header.starts_with("image/")
             || header.starts_with("audio/")
             || header.starts_with("video/")
             || header.starts_with("application/octet-stream")
-            || header.starts_with("application/pdf"))
+            || header.starts_with("application/pdf"));
+    is_media.then_some(comma)
+}
+
+/// Returns `true` when `payload` is a MIME-wrapped multiline base64 body (lines of base64
+/// characters separated by `\r`/`\n`, no spaces or punctuation, with every non-final line at least
+/// 60 bytes and total base64 content at least `MIN_INLINE_MEDIA_BLOB_BYTES`).
+fn is_multiline_base64_payload(payload: &str) -> bool {
+    if !looks_like_base64_blob(payload) {
+        return false;
+    }
+    let mut non_empty_lines = payload.lines().filter(|l| !l.is_empty()).peekable();
+    let mut total_b64_bytes = 0usize;
+    while let Some(line) = non_empty_lines.next() {
+        let is_last = non_empty_lines.peek().is_none();
+        if !is_last && line.len() < 60 {
+            return false;
+        }
+        total_b64_bytes += line.len();
+    }
+    total_b64_bytes >= MIN_INLINE_MEDIA_BLOB_BYTES
+}
+
+/// Replaces a large base64 data URI (e.g. `data:image/png;base64,...`) or a large raw base64 blob
+/// stored under a binary media field (`data`, `image_base64`, `b64_json`) with a compact
+/// placeholder during budgeted deserialization.
+///
+/// If a base64 data URI is followed by non-base64 user text (for example
+/// `data:image/png;base64,<20 KB> error: please fix the login bug`), only the base64 URI span is
+/// replaced so the trailing user text is preserved verbatim.
+fn replace_inline_media_blob(s: &str, in_binary_data_field: bool) -> Option<String> {
+    if s.len() < MIN_INLINE_MEDIA_BLOB_BYTES {
+        return None;
+    }
+    if let Some(comma) = base64_data_uri_comma(s) {
+        let payload = &s[comma + 1..];
+        let span_end = payload
+            .as_bytes()
+            .iter()
+            .position(|&b| !is_strict_base64_byte(b))
+            .unwrap_or(payload.len());
+
+        let uri_len = comma + 1 + span_end;
+        if span_end == payload.len() || payload[span_end..].bytes().all(|b| b.is_ascii_whitespace())
+        {
+            if uri_len >= MIN_INLINE_MEDIA_BLOB_BYTES {
+                return Some(media_blob_placeholder(s.len()));
+            }
+            return None;
+        }
+
+        if span_end >= MIN_INLINE_MEDIA_BLOB_BYTES {
+            let placeholder = media_blob_placeholder(uri_len);
+            let rest = &s[uri_len..];
+            let mut out = String::with_capacity(placeholder.len() + rest.len());
+            out.push_str(&placeholder);
+            out.push_str(rest);
+            return Some(out);
+        }
+
+        if is_multiline_base64_payload(payload) {
+            return Some(media_blob_placeholder(s.len()));
+        }
+
+        return None;
+    }
+    if in_binary_data_field && looks_like_base64_blob(s) {
+        return Some(media_blob_placeholder(s.len()));
+    }
+    None
 }
 
 fn is_binary_media_key(key: &str) -> bool {
@@ -168,16 +229,10 @@ fn is_binary_media_key(key: &str) -> bool {
 }
 
 fn looks_like_base64_blob(s: &str) -> bool {
-    s.as_bytes().iter().all(|&b| {
-        b.is_ascii_alphanumeric()
-            || b == b'+'
-            || b == b'/'
-            || b == b'='
-            || b == b'-'
-            || b == b'_'
-            || b == b'\n'
-            || b == b'\r'
-    })
+    !s.is_empty()
+        && s.as_bytes()
+            .iter()
+            .all(|&b| is_strict_base64_byte(b) || b == b'\n' || b == b'\r')
 }
 
 fn media_blob_placeholder(orig_len: usize) -> String {
@@ -246,10 +301,12 @@ impl<'de> Visitor<'de> for SoftBudgetedKeySeed<'_> {
 /// Budgeted `DeserializeSeed` for `serde_json::Value` that charges heap costs incrementally during
 /// deserialization.
 ///
-/// When the budget (or max nesting depth) is exceeded, it drops any partially constructed AST
-/// immediately and drains the remaining tokens of the current value via `IgnoredAny` (without
-/// allocating), returning `Ok(ElementOutcome::OverBudget)` so callers can skip a single oversized
-/// element without aborting the surrounding JSON array or object.
+/// When the byte/node budget is exceeded, it drops any partially constructed AST immediately and
+/// drains the remaining tokens of the current value via `IgnoredAny` (without allocating),
+/// returning `Ok(ElementOutcome::OverBudget)` so callers can skip only the offending element
+/// without aborting the surrounding JSON array or object. Note that `serde_json`'s built-in
+/// recursion depth limit (~128 levels) still aborts the surrounding parse (matching `main`), even
+/// when `IgnoredAny` is draining nested tokens.
 pub(super) struct BudgetedValueSeed<'a> {
     budget: &'a mut AstBudget,
     depth: usize,
@@ -318,12 +375,11 @@ impl<'de> Visitor<'de> for BudgetedValueSeed<'_> {
     where
         E: de::Error,
     {
-        if should_replace_media_blob(v, self.in_binary_data_field) {
-            let placeholder = media_blob_placeholder(v.len());
-            if self.budget.charge_string(placeholder.len()).is_err() {
+        if let Some(replaced) = replace_inline_media_blob(v, self.in_binary_data_field) {
+            if self.budget.charge_string(replaced.len()).is_err() {
                 return Ok(ElementOutcome::OverBudget);
             }
-            return Ok(ElementOutcome::Parsed(Value::String(placeholder)));
+            return Ok(ElementOutcome::Parsed(Value::String(replaced)));
         }
         if self.budget.charge_string(v.len()).is_err() {
             return Ok(ElementOutcome::OverBudget);
@@ -335,14 +391,16 @@ impl<'de> Visitor<'de> for BudgetedValueSeed<'_> {
     where
         E: de::Error,
     {
-        if should_replace_media_blob(&v, self.in_binary_data_field) {
-            let orig_len = v.len();
+        if let Some(replaced) = replace_inline_media_blob(&v, self.in_binary_data_field) {
             drop(v);
-            let placeholder = media_blob_placeholder(orig_len);
-            if self.budget.charge_string(placeholder.len()).is_err() {
+            if self
+                .budget
+                .charge_string(replaced.capacity().max(replaced.len()))
+                .is_err()
+            {
                 return Ok(ElementOutcome::OverBudget);
             }
-            return Ok(ElementOutcome::Parsed(Value::String(placeholder)));
+            return Ok(ElementOutcome::Parsed(Value::String(replaced)));
         }
         if self
             .budget
