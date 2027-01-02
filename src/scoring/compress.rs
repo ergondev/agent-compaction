@@ -139,9 +139,16 @@ fn abridge_value_in_place(value: &mut Value, max_chars: usize, is_tool_result: b
                 return;
             }
             if map.contains_key("inlineData") || map.contains_key("inline_data") {
-                *value = serde_json::json!({
+                let mut replacement = serde_json::json!({
                     "text": "[image omitted by compaction]"
                 });
+                if let Some(sig) = map.get("thoughtSignature").cloned() {
+                    replacement["thoughtSignature"] = sig;
+                }
+                if let Some(sig) = map.get("thought_signature").cloned() {
+                    replacement["thought_signature"] = sig;
+                }
+                *value = replacement;
                 return;
             }
 
@@ -311,11 +318,13 @@ pub fn fold_short_narration(
 }
 
 fn is_foldable_short_narration(msg: &Value, max_chars: usize) -> bool {
-    // Never fold protected skill messages, system messages, or tool calls/results.
+    // Never fold protected skill messages, system messages, thought-signature parts,
+    // or tool calls/results.
     if is_skill_protected_message(msg)
         || is_system_message(msg)
         || is_tool_use_message_any(msg)
         || is_tool_result_message_any(msg)
+        || message_has_thought_signature(msg)
     {
         return false;
     }
@@ -445,6 +454,9 @@ pub fn apply_profile_prescore_transform(
     // preserved recent window so neither half of a boundary-straddling or hook-protected pair is
     // ever dropped or stripped.
     let mut preserved_tool_ids: HashSet<String> = protected_tool_ids.clone();
+    // Track id-less Gemini `functionResponse` messages that immediately follow a signed id-less
+    // `functionCall` message so pairing is never broken when the signed call is retained.
+    let mut paired_idless_response_indices: HashSet<usize> = HashSet::new();
     for (idx, msg) in messages.iter().enumerate() {
         if message_has_error_flag(msg) {
             error_tool_ids.extend(extract_tool_result_ids_any(msg));
@@ -453,10 +465,18 @@ pub fn apply_profile_prescore_transform(
             || is_skill_protected_message(msg)
             || is_role_contract_message(msg)
             || is_system_message(msg)
-            || message_references_any_tool_id(msg, protected_tool_ids);
+            || message_references_any_tool_id(msg, protected_tool_ids)
+            || message_has_thought_signature(msg);
         if msg_is_protected || idx >= keep_recent_from {
             preserved_tool_ids.extend(extract_tool_use_ids_any(msg));
             preserved_tool_ids.extend(extract_tool_result_ids_any(msg));
+        }
+        if message_has_thought_signature(msg)
+            && has_idless_gemini_part(msg, "functionCall")
+            && let Some(next_msg) = messages.get(idx + 1)
+            && has_idless_gemini_part(next_msg, "functionResponse")
+        {
+            paired_idless_response_indices.insert(idx + 1);
         }
     }
 
@@ -472,6 +492,7 @@ pub fn apply_profile_prescore_transform(
     let mut original_indices = Vec::with_capacity(n);
     for (idx, msg) in messages.iter().enumerate() {
         let is_protected = protected_indices.contains(&idx)
+            || paired_idless_response_indices.contains(&idx)
             || is_skill_protected_message(msg)
             || is_role_contract_message(msg)
             || is_system_message(msg)
@@ -493,6 +514,7 @@ pub fn apply_profile_prescore_transform(
         if strip_tool_traces
             && idx < keep_recent_from
             && !has_error
+            && !message_has_thought_signature(msg)
             && (is_tool_use_message_any(msg) || is_tool_result_message_any(msg))
             && !has_non_tool_user_text(msg)
             && !is_last_assistant
@@ -520,6 +542,7 @@ pub fn apply_profile_prescore_transform(
             && idx < keep_recent_from
             && !has_error
             && !is_last_assistant
+            && !message_has_thought_signature(&transformed)
             && is_low_signal_chatter_message(&transformed)
         {
             continue;
@@ -653,6 +676,39 @@ fn message_references_any_tool_id(msg: &Value, ids: &HashSet<String>) -> bool {
         .any(|id| ids.contains(&id))
 }
 
+/// Returns true if a Gemini content part carries a non-empty `thoughtSignature` or
+/// `thought_signature` field (required by Gemini/Cloud Code Assist on subsequent turns).
+fn has_thought_signature(part: &Value) -> bool {
+    for key in ["thoughtSignature", "thought_signature"] {
+        if let Some(sig) = part.get(key).and_then(Value::as_str)
+            && !sig.trim().is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn message_has_thought_signature(msg: &Value) -> bool {
+    msg.get("parts")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| parts.iter().any(has_thought_signature))
+}
+
+fn has_idless_gemini_part(msg: &Value, key: &str) -> bool {
+    msg.get("parts")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part.get(key).is_some_and(|v| {
+                    v.get("id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|id| id.trim().is_empty())
+                })
+            })
+        })
+}
+
 fn is_thinking_block(block: &Value) -> bool {
     if let Some(t) = block.get("type").and_then(Value::as_str)
         && matches!(t, "thinking" | "redacted_thinking" | "reasoning")
@@ -700,7 +756,11 @@ fn transform_thinking_in_message(msg: &Value, strip: bool) -> Value {
             let mut next = Vec::with_capacity(parts.len());
             for mut part in std::mem::take(parts) {
                 if is_thinking_block(&part) {
-                    if !strip {
+                    if has_thought_signature(&part) {
+                        // Never drop or mutate Gemini parts carrying thoughtSignature /
+                        // thought_signature.
+                        next.push(part);
+                    } else if !strip {
                         abridge_reasoning_item(&mut part);
                         next.push(part);
                     }
@@ -751,6 +811,9 @@ fn strip_inline_tool_trace_blocks(msg: &mut Value, preserved_tool_ids: &HashSet<
         }
         if let Some(Value::Array(parts)) = obj.get_mut("parts") {
             parts.retain(|p| {
+                if has_thought_signature(p) {
+                    return true;
+                }
                 if p.get("functionCall").is_none() && p.get("functionResponse").is_none() {
                     return true;
                 }
@@ -848,4 +911,232 @@ fn take_utf8_suffix(s: &str, max_bytes: usize) -> &str {
         start += 1;
     }
     &s[start..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_gemini_messages_with_signatures() -> Vec<Value> {
+        let long_thought = "reasoning step ".repeat(40);
+        vec![
+            serde_json::json!({
+                "role": "user",
+                "parts": [{ "text": "Inspect the build failure" }]
+            }),
+            serde_json::json!({
+                "role": "model",
+                "parts": [
+                    {
+                        "thought": true,
+                        "text": long_thought,
+                        "thoughtSignature": "sig-camel-thought-1"
+                    },
+                    {
+                        "thought": true,
+                        "text": long_thought,
+                        "thought_signature": "sig-snake-thought-2"
+                    },
+                    {
+                        "thought": true,
+                        "text": long_thought
+                    },
+                    {
+                        "text": "Checking now."
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "id": "call-1",
+                            "name": "read_file",
+                            "args": { "path": "Cargo.toml" }
+                        },
+                        "thoughtSignature": "sig-camel-fn-1"
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": "call-1",
+                            "name": "read_file",
+                            "response": { "output": "ok" }
+                        }
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "role": "model",
+                "parts": [{ "text": "Build looks good." }]
+            }),
+        ]
+    }
+
+    #[test]
+    fn prescore_transform_preserves_thought_signatures_under_strip_and_abridge() {
+        let messages = sample_gemini_messages_with_signatures();
+        let protected = BTreeSet::new();
+        let protected_tools = HashSet::new();
+
+        for policy in [
+            ReasoningPolicy::Keep,
+            ReasoningPolicy::Abridge,
+            ReasoningPolicy::StripThinkingAndToolTraces,
+        ] {
+            let out = apply_profile_prescore_transform(
+                &messages,
+                policy,
+                true,
+                &protected,
+                &protected_tools,
+                1,
+            );
+            let encoded = serde_json::to_string(&out.messages).unwrap();
+            assert!(
+                encoded.contains("sig-camel-thought-1"),
+                "missing camelCase thoughtSignature under {policy:?}"
+            );
+            assert!(
+                encoded.contains("sig-snake-thought-2"),
+                "missing snake_case thought_signature under {policy:?}"
+            );
+            assert!(
+                encoded.contains("sig-camel-fn-1"),
+                "missing functionCall thoughtSignature under {policy:?}"
+            );
+            assert!(
+                encoded.contains("\"functionCall\"") && encoded.contains("\"functionResponse\""),
+                "functionCall/functionResponse pair must stay intact under {policy:?}"
+            );
+        }
+
+        // Unsigned thinking part is stripped under StripThinkingAndToolTraces.
+        let stripped = apply_profile_prescore_transform(
+            &messages,
+            ReasoningPolicy::StripThinkingAndToolTraces,
+            true,
+            &protected,
+            &protected_tools,
+            1,
+        );
+        let model_parts = stripped.messages[1]["parts"].as_array().unwrap();
+        assert_eq!(model_parts.len(), 3);
+        assert!(
+            model_parts
+                .iter()
+                .all(|p| p.get("thought") != Some(&Value::Bool(true)) || has_thought_signature(p))
+        );
+
+        // Under Abridge, signed thinking part text is preserved verbatim while unsigned thinking
+        // part text is abridged.
+        let abridged = apply_profile_prescore_transform(
+            &messages,
+            ReasoningPolicy::Abridge,
+            false,
+            &protected,
+            &protected_tools,
+            1,
+        );
+        let original_thought_text = messages[1]["parts"][0]["text"].as_str().unwrap();
+        let abridged_camel = &abridged.messages[1]["parts"][0];
+        assert_eq!(abridged_camel["thoughtSignature"], "sig-camel-thought-1");
+        assert_eq!(
+            abridged_camel["text"].as_str().unwrap(),
+            original_thought_text
+        );
+        let abridged_snake = &abridged.messages[1]["parts"][1];
+        assert_eq!(abridged_snake["thought_signature"], "sig-snake-thought-2");
+        assert_eq!(
+            abridged_snake["text"].as_str().unwrap(),
+            original_thought_text
+        );
+        let abridged_unsigned = &abridged.messages[1]["parts"][2];
+        assert!(
+            abridged_unsigned["text"]
+                .as_str()
+                .unwrap()
+                .contains("[... abridged")
+        );
+    }
+
+    #[test]
+    fn prescore_transform_preserves_signed_idless_function_call_and_response() {
+        let messages = vec![
+            serde_json::json!({
+                "role": "user",
+                "parts": [{ "text": "Inspect Cargo.toml" }]
+            }),
+            serde_json::json!({
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "name": "read_file",
+                            "args": { "path": "Cargo.toml" }
+                        },
+                        "thoughtSignature": "sig-idless-fn-1"
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "name": "read_file",
+                            "response": { "output": "ok" }
+                        }
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "role": "model",
+                "parts": [{ "text": "Done checking." }]
+            }),
+        ];
+        let out = apply_profile_prescore_transform(
+            &messages,
+            ReasoningPolicy::StripThinkingAndToolTraces,
+            true,
+            &BTreeSet::new(),
+            &HashSet::new(),
+            1,
+        );
+        let encoded = serde_json::to_string(&out.messages).unwrap();
+        assert!(
+            encoded.contains("sig-idless-fn-1"),
+            "signed id-less functionCall must be preserved"
+        );
+        assert!(
+            encoded.contains("\"functionCall\"") && encoded.contains("\"functionResponse\""),
+            "signed id-less functionCall and its paired id-less functionResponse must both survive"
+        );
+    }
+
+    #[test]
+    fn fold_short_narration_skips_messages_with_thought_signature() {
+        let messages = vec![
+            serde_json::json!({
+                "role": "model",
+                "parts": [{ "text": "Step one.", "thoughtSignature": "sig-keep-narration" }]
+            }),
+            serde_json::json!({
+                "role": "model",
+                "parts": [{ "text": "Step two." }]
+            }),
+            serde_json::json!({
+                "role": "user",
+                "parts": [{ "text": "Continue" }]
+            }),
+        ];
+        let folded = fold_short_narration(messages, &BTreeSet::new(), 1, 200);
+        let encoded = serde_json::to_string(&folded).unwrap();
+        assert!(encoded.contains("sig-keep-narration"));
+    }
 }
