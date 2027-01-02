@@ -13,9 +13,9 @@ use agent_compaction::engine::{
 use agent_compaction::hooks::{CompactionTrigger, HookStatus, PinnedContext, ProviderKind};
 use agent_compaction::scoring::{
     FnScoreCache, HttpSalienceScorer, REASK_MARGIN, SalienceCompactionStrategy, SalienceConfig,
-    SalienceScorer, ScaleCalibrator, ScoreRequest, abridge_message, build_atomic_groups,
-    compact_deterministic_overflow, fnv1a_64, fold_short_narration, is_mutating_tool_name,
-    truncate_tool_result_preserving_failures,
+    SalienceScorer, ScaleCalibrator, ScoreRequest, ScorerConfig, abridge_message,
+    build_atomic_groups, compact_deterministic_overflow, fnv1a_64, fold_short_narration,
+    is_mutating_tool_name, truncate_tool_result_preserving_failures,
 };
 
 #[test]
@@ -598,4 +598,134 @@ fn salience_strategy_preserve_recent_zero_low_score_preserves_last_group() {
         "expected final group to survive even with preserve_recent=0 and score=0.0, got: {:?}",
         out.messages
     );
+}
+
+fn spawn_auth_scorer_mock(
+    expected_token: &'static str,
+    scores_body: &'static str,
+) -> (std::net::SocketAddr, thread::JoinHandle<Option<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut req_buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                        let content_len: usize = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("Content-Length:")
+                                    .or_else(|| l.strip_prefix("content-length:"))
+                                    .and_then(|v| v.trim().parse().ok())
+                            })
+                            .unwrap_or(0);
+                        if req_buf.len() >= pos + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        let headers_end = req_buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(req_buf.len());
+        let headers = String::from_utf8_lossy(&req_buf[..headers_end]);
+        let auth_header = headers.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("authorization") {
+                Some(v.trim().to_owned())
+            } else {
+                None
+            }
+        });
+
+        let expected_auth = format!("Bearer {expected_token}");
+        let (status, body) = if auth_header.as_deref() == Some(expected_auth.as_str()) {
+            ("200 OK", scores_body)
+        } else {
+            ("401 Unauthorized", r#"{"error":"unauthorized"}"#)
+        };
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).expect("write response");
+        let _ = stream.flush();
+        auth_header
+    });
+
+    (addr, handle)
+}
+
+#[test]
+fn scorer_config_with_api_key_file_sends_bearer_header_to_primary_and_fallback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let key_path = dir.path().join("scorer.token");
+    std::fs::write(&key_path, "top-secret-bearer-token\n").expect("write key");
+
+    // Primary returns 200 with scores when Bearer header matches.
+    let (primary_addr, primary_handle) =
+        spawn_auth_scorer_mock("top-secret-bearer-token", r#"{"scores":{"t0":0.91}}"#);
+    let cfg = ScorerConfig::resolve_with_api_key_file(
+        Some(format!("http://{primary_addr}/score")),
+        None,
+        Some(2_000),
+        None,
+        Some(key_path.clone()),
+    )
+    .expect("resolve scorer config");
+    assert!(!format!("{cfg:?}").contains("top-secret-bearer-token"));
+
+    let scorer = cfg.build_scorer(None).expect("build scorer");
+    let scores = scorer
+        .score(&ScoreRequest {
+            goal: "verify bearer auth".to_owned(),
+            candidates: Vec::new(),
+        })
+        .expect("score with auth");
+    let seen_auth = primary_handle.join().expect("primary server");
+    assert_eq!(seen_auth.as_deref(), Some("Bearer top-secret-bearer-token"));
+    assert_eq!(scores.get("t0"), Some(&0.91));
+
+    // Fallback also receives the Bearer header when primary fails.
+    let (bad_primary_addr, bad_primary_handle) =
+        spawn_auth_scorer_mock("different-token", r#"{"scores":{"t0":0.01}}"#);
+    let (fallback_addr, fallback_handle) =
+        spawn_auth_scorer_mock("top-secret-bearer-token", r#"{"scores":{"t0":0.77}}"#);
+    let cfg_fb = ScorerConfig::resolve_with_api_key_file(
+        Some(format!("http://{bad_primary_addr}/score")),
+        Some(format!("http://{fallback_addr}/score")),
+        Some(2_000),
+        None,
+        Some(key_path),
+    )
+    .expect("resolve scorer config with fallback");
+
+    let scorer_fb = cfg_fb.build_scorer(None).expect("build fallback scorer");
+    let scores_fb = scorer_fb
+        .score(&ScoreRequest {
+            goal: "verify fallback bearer auth".to_owned(),
+            candidates: Vec::new(),
+        })
+        .expect("score via fallback");
+    assert_eq!(
+        bad_primary_handle.join().expect("bad primary").as_deref(),
+        Some("Bearer top-secret-bearer-token")
+    );
+    assert_eq!(
+        fallback_handle.join().expect("fallback server").as_deref(),
+        Some("Bearer top-secret-bearer-token")
+    );
+    assert_eq!(scores_fb.get("t0"), Some(&0.77));
 }

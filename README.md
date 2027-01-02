@@ -84,6 +84,7 @@ agent-compaction compact \
   --target-tokens 60000 \
   --scorer-url https://scorer.example.com/score \
   --scorer-fallback-url http://127.0.0.1:9100/score \
+  --scorer-api-key-file /path/to/scorer.token \
   --scorer-timeout-ms 4000 \
   --skill my-skill=/path/to/SKILL.md \
   --stats
@@ -125,6 +126,7 @@ agent-compaction proxy \
   --ca-cert /path/to/custom-ca.pem \
   --scorer-url https://scorer.example.com/score \
   --scorer-fallback-url http://127.0.0.1:9100/score \
+  --scorer-api-key-file /path/to/scorer.token \
   --mode proactive \
   --budget-tier frontier \
   --threshold-tokens 400000 \
@@ -288,6 +290,8 @@ Hooks are discovered from `$AGENT_COMPACTION_HOOKS` (inline JSON or path to a JS
 | `AGENT_COMPACTION_SCORER_URL` | Optional primary HTTP/HTTPS salience scorer endpoint URL |
 | `AGENT_COMPACTION_SCORER_FALLBACK_URL` | Optional secondary HTTP/HTTPS salience scorer endpoint URL used on primary failure |
 | `AGENT_COMPACTION_SCORER_TIMEOUT_MS` | Timeout in milliseconds for HTTP salience scorer calls (default `4000`) |
+| `AGENT_COMPACTION_SCORER_API_KEY_FILE` | Optional file containing a bearer API key sent as `Authorization: Bearer <token>` to HTTP salience scorers (overridden by `--scorer-api-key-file`) |
+| `AGENT_COMPACTION_SCORER_API_KEY` | Optional inline bearer API key fallback for HTTP salience scorers when neither `--scorer-api-key-file` nor `AGENT_COMPACTION_SCORER_API_KEY_FILE` is set |
 | `AGENT_COMPACTION_AGY_MIN_BYTES` | Minimum transcript byte size before `pre-compact --format agy` fires (default `1600000`) |
 | `AGENT_COMPACTION_AGY_STEP_BYTES` | Byte growth step between subsequent `pre-compact --format agy` runs (default `600000`) |
 

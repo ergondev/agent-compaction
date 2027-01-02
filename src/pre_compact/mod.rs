@@ -105,6 +105,7 @@ pub struct PreCompactOptions {
     pub scorer_url: Option<String>,
     pub scorer_fallback_url: Option<String>,
     pub scorer_timeout_ms: Option<u64>,
+    pub scorer_api_key_file: Option<PathBuf>,
     pub ca_cert: Option<PathBuf>,
     pub log_file: Option<PathBuf>,
     pub log_schema: Option<String>,
@@ -126,6 +127,7 @@ impl Default for PreCompactOptions {
             scorer_url: None,
             scorer_fallback_url: None,
             scorer_timeout_ms: None,
+            scorer_api_key_file: None,
             ca_cert: None,
             log_file: None,
             log_schema: None,
@@ -1266,11 +1268,12 @@ fn score_and_select_turns(turns: &[ExtractedTurn], options: &PreCompactOptions) 
 
     let request = ScoreRequest { goal, candidates };
 
-    let scorer: Box<dyn SalienceScorer> = ScorerConfig::resolve(
+    let scorer: Box<dyn SalienceScorer> = ScorerConfig::resolve_with_api_key_file(
         options.scorer_url.clone(),
         options.scorer_fallback_url.clone(),
         options.scorer_timeout_ms,
         options.ca_cert.clone(),
+        options.scorer_api_key_file.clone(),
     )
     .and_then(|cfg| cfg.build_scorer(None))
     .unwrap_or_else(|_| Box::new(HeuristicScorer));

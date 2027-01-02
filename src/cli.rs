@@ -265,6 +265,10 @@ pub struct PreCompactArgs {
     #[arg(long)]
     pub scorer_timeout_ms: Option<u64>,
 
+    /// Optional file containing the bearer API key for HTTP salience scorers (or `$AGENT_COMPACTION_SCORER_API_KEY_FILE` / `$AGENT_COMPACTION_SCORER_API_KEY`).
+    #[arg(long)]
+    pub scorer_api_key_file: Option<PathBuf>,
+
     /// Optional PEM root CA certificate bundle for HTTPS scorer endpoints (or `$AGENT_COMPACTION_CA_CERT`).
     #[arg(long)]
     pub ca_cert: Option<PathBuf>,
@@ -350,6 +354,10 @@ pub struct CompactArgs {
     #[arg(long)]
     pub scorer_timeout_ms: Option<u64>,
 
+    /// Optional file containing the bearer API key for HTTP salience scorers (or `$AGENT_COMPACTION_SCORER_API_KEY_FILE` / `$AGENT_COMPACTION_SCORER_API_KEY`).
+    #[arg(long)]
+    pub scorer_api_key_file: Option<PathBuf>,
+
     /// Optional PEM root CA certificate bundle for HTTPS scorer endpoints (or `$AGENT_COMPACTION_CA_CERT`).
     #[arg(long)]
     pub ca_cert: Option<PathBuf>,
@@ -396,6 +404,10 @@ pub struct ProxyArgs {
     /// HTTP salience scorer timeout in milliseconds (or `$AGENT_COMPACTION_SCORER_TIMEOUT_MS`, default `4000`).
     #[arg(long)]
     pub scorer_timeout_ms: Option<u64>,
+
+    /// Optional file containing the bearer API key for HTTP salience scorers (or `$AGENT_COMPACTION_SCORER_API_KEY_FILE` / `$AGENT_COMPACTION_SCORER_API_KEY`).
+    #[arg(long)]
+    pub scorer_api_key_file: Option<PathBuf>,
 
     /// Default provider identifier when not inferred from wire format.
     #[arg(long, default_value = "generic")]
@@ -577,6 +589,7 @@ pub fn run(cli: Cli) -> Result<String, String> {
                 scorer_url: args.scorer_url,
                 scorer_fallback_url: args.scorer_fallback_url,
                 scorer_timeout_ms: args.scorer_timeout_ms,
+                scorer_api_key_file: args.scorer_api_key_file,
                 ca_cert: args.ca_cert,
                 log_file: args.log_file,
                 log_schema: args.log_schema,
@@ -879,11 +892,12 @@ fn run_compact(args: CompactArgs, discovery_cfg: &HookDiscoveryConfig) -> Result
     let active_skills = parse_skill_args(&args.skills)?;
     let runner = HookRunner::from_config(discovery_cfg);
     let encode_adapter = resolve_adapter(detected_format, args.provider, &decoded.envelope);
-    let scorer_cfg = ScorerConfig::resolve(
+    let scorer_cfg = ScorerConfig::resolve_with_api_key_file(
         args.scorer_url,
         args.scorer_fallback_url,
         args.scorer_timeout_ms,
         args.ca_cert,
+        args.scorer_api_key_file,
     )?;
     let scorer = scorer_cfg.build_scorer(None)?;
     let profile = CompactionProfile::resolve_optional(args.profile.as_deref())?;
@@ -998,11 +1012,12 @@ fn run_proxy(args: ProxyArgs, discovery_cfg: &HookDiscoveryConfig) -> Result<Str
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     });
-    let scorer_cfg = ScorerConfig::resolve(
+    let scorer_cfg = ScorerConfig::resolve_with_api_key_file(
         args.scorer_url,
         args.scorer_fallback_url,
         args.scorer_timeout_ms,
         ca_cert.clone(),
+        args.scorer_api_key_file,
     )?;
 
     let active_skills = parse_skill_args(&args.skills)?;
@@ -1654,6 +1669,62 @@ mod tests {
             Err(_) => {
                 // Rejecting at CLI parse time is also acceptable.
             }
+        }
+    }
+
+    #[test]
+    fn cli_parses_scorer_api_key_file_for_proxy_compact_and_pre_compact() {
+        let proxy = Cli::try_parse_from([
+            "agent-compaction",
+            "proxy",
+            "--upstream",
+            "http://127.0.0.1:8080",
+            "--scorer-api-key-file",
+            "/path/to/proxy.token",
+        ])
+        .unwrap();
+        match proxy.command {
+            Commands::Proxy(args) => {
+                assert_eq!(
+                    args.scorer_api_key_file,
+                    Some(PathBuf::from("/path/to/proxy.token"))
+                );
+            }
+            _ => panic!("expected proxy subcommand"),
+        }
+
+        let compact = Cli::try_parse_from([
+            "agent-compaction",
+            "compact",
+            "--scorer-api-key-file",
+            "/path/to/compact.token",
+        ])
+        .unwrap();
+        match compact.command {
+            Commands::Compact(args) => {
+                assert_eq!(
+                    args.scorer_api_key_file,
+                    Some(PathBuf::from("/path/to/compact.token"))
+                );
+            }
+            _ => panic!("expected compact subcommand"),
+        }
+
+        let pre = Cli::try_parse_from([
+            "agent-compaction",
+            "pre-compact",
+            "--scorer-api-key-file",
+            "/path/to/pre.token",
+        ])
+        .unwrap();
+        match pre.command {
+            Commands::PreCompact(args) => {
+                assert_eq!(
+                    args.scorer_api_key_file,
+                    Some(PathBuf::from("/path/to/pre.token"))
+                );
+            }
+            _ => panic!("expected pre-compact subcommand"),
         }
     }
 }

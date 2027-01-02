@@ -45,9 +45,10 @@ pub use pinned_context::{
 };
 pub use profiles::{CompactionLevel, CompactionProfile, ReasoningPolicy};
 pub use scoring::{
-    ChainedSalienceScorer, DEFAULT_SCORER_TIMEOUT_MS, FnScoreCache, GatewayScorer,
-    GatewayScorerConfig, HeuristicScorer, HttpSalienceScorer, SalienceCompactionStrategy,
-    SalienceConfig, SalienceScorer, ScaleCalibrator, ScoreCandidate, ScoreRequest, ScorerConfig,
+    ChainedSalienceScorer, DEFAULT_SCORER_TIMEOUT_MS, ENV_AGENT_COMPACTION_SCORER_API_KEY,
+    ENV_AGENT_COMPACTION_SCORER_API_KEY_FILE, FnScoreCache, GatewayScorer, GatewayScorerConfig,
+    HeuristicScorer, HttpSalienceScorer, SalienceCompactionStrategy, SalienceConfig,
+    SalienceScorer, ScaleCalibrator, ScoreCandidate, ScoreRequest, ScorerConfig,
 };
 pub use state_blocks::{
     LiveStateEntry, StateKeyMatch, StateKeySource, SupersedeOutput, SupersededRecord,

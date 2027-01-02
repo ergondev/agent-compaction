@@ -596,6 +596,7 @@ fn pluggable_http_salience_scorer_primary_fallback_and_heuristic_fail_open() {
         scorer_fallback_url: None,
         timeout_ms: 2_000,
         ca_cert: None,
+        api_key: None,
     });
     let handle = ProxyServer::start(cfg).expect("start proxy with primary scorer");
 
@@ -620,6 +621,7 @@ fn pluggable_http_salience_scorer_primary_fallback_and_heuristic_fail_open() {
         scorer_fallback_url: Some(format!("{}/fallback", fallback_scorer.url_str())),
         timeout_ms: 2_000,
         ca_cert: None,
+        api_key: None,
     });
     let handle_fb = ProxyServer::start(cfg_fb).expect("start proxy with fallback scorer");
     let (status_fb, _, _) = send_post_json(
@@ -643,6 +645,7 @@ fn pluggable_http_salience_scorer_primary_fallback_and_heuristic_fail_open() {
         scorer_fallback_url: Some(format!("{}/bad", bad_json_scorer.url_str())),
         timeout_ms: 2_000,
         ca_cert: None,
+        api_key: None,
     });
     let handle_local = ProxyServer::start(cfg_local).expect("start proxy with fail-open scorer");
     let (status_local, _, _) = send_post_json(
