@@ -291,8 +291,8 @@ Hooks are discovered from `$AGENT_COMPACTION_HOOKS` (inline JSON or path to a JS
 | `AGENT_COMPACTION_SCORER_FALLBACK_URL` | Optional secondary HTTP/HTTPS salience scorer endpoint URL used on primary failure |
 | `AGENT_COMPACTION_SCORER_MODEL` | Optional model name sent to SubQ `/systemone` salience scorer endpoints (default `subq-snap-latest`) |
 | `AGENT_COMPACTION_SCORER_TIMEOUT_MS` | Timeout in milliseconds for HTTP salience scorer calls (default `4000`) |
-| `AGENT_COMPACTION_SCORER_API_KEY_FILE` | Optional file containing a bearer API key sent as `Authorization: Bearer <token>` to HTTP salience scorers (overridden by `--scorer-api-key-file`) |
-| `AGENT_COMPACTION_SCORER_API_KEY` | Optional inline bearer API key fallback for HTTP salience scorers when neither `--scorer-api-key-file` nor `AGENT_COMPACTION_SCORER_API_KEY_FILE` is set |
+| `AGENT_COMPACTION_SCORER_API_KEY_FILE` | Optional file containing a bearer API key sent as `Authorization: Bearer <token>` to `--scorer-url`, and to `--scorer-fallback-url` only when both share the same origin (scheme, host, and port). Overridden by `--scorer-api-key-file` |
+| `AGENT_COMPACTION_SCORER_API_KEY` | Optional inline bearer API key fallback for `--scorer-url` (and same-origin `--scorer-fallback-url`) when neither `--scorer-api-key-file` nor `AGENT_COMPACTION_SCORER_API_KEY_FILE` is set |
 | `AGENT_COMPACTION_AGY_MIN_BYTES` | Minimum transcript byte size before `pre-compact --format agy` fires (default `1600000`) |
 | `AGENT_COMPACTION_AGY_STEP_BYTES` | Byte growth step between subsequent `pre-compact --format agy` runs (default `600000`) |
 
